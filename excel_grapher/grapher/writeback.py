@@ -9,6 +9,7 @@ clean-room new-file output and in-place / template-patched writeback.
 from __future__ import annotations
 
 import os
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -16,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from fastpyxl import Workbook, load_workbook
+from fastpyxl.cell.cell import MergedCell
 from fastpyxl.utils.cell import (
     column_index_from_string,
     coordinate_from_string,
@@ -73,6 +75,16 @@ from .shared_formulas import (
 )
 
 _DYNAMIC_OVERLAY_FNS = frozenset({"OFFSET", "INDIRECT"})
+_3D_QUOTED_REF_RE = re.compile(
+    r"'(?P<s1>(?:[^']|'')+?):(?P<s2>(?:[^']|'')+?)'!"
+    r"\$?(?P<c1>[A-Z]{1,3})\$?(?P<r1>\d+)"
+    r"(?:\s*:\s*\$?(?P<c2>[A-Z]{1,3})\$?(?P<r2>\d+))?"
+)
+_3D_UNQUOTED_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9_'])(?P<s1>[A-Za-z][A-Za-z0-9_]*):(?P<s2>[A-Za-z][A-Za-z0-9_]*)!"
+    r"\$?(?P<c1>[A-Z]{1,3})\$?(?P<r1>\d+)"
+    r"(?:\s*:\s*\$?(?P<c2>[A-Z]{1,3})\$?(?P<r2>\d+))?"
+)
 
 if TYPE_CHECKING:
     from excel_grapher.series_bindings.types import WorkbookSeriesBindings
@@ -99,13 +111,16 @@ def write_workbook(
     Accepts any `GraphReadView`: a mutable `DependencyGraph` (the workbook
     after `set_node_ast` / `set_node_value` / `replace_node_formula` /
     `move_node` / in-place `compress_*`) or a non-mutating `ProjectionResult`.
+    Formula rewriting is an intended write-back use case; compressed or
+    projected views are written as they are.
 
     Two output modes share this surface:
 
     - **Clean-room new file** (default, `in_place=False` and `template=None`):
       writes a brand-new `.xlsx` containing only sheets and cells from the
       view (plus optional bound labels). Styles, charts, VBA, and cells
-      outside the view are omitted.
+      outside the view are omitted. Vacated `move_node` addresses are simply
+      absent; there is no template to clear.
     - **In-place / template patch** (`in_place=True` or `template=...`):
       loads the existing `.xlsx` / `.xlsm` (`destination` when `in_place=True`,
       or `template` otherwise), preserves styles, number formats, merged
@@ -115,18 +130,48 @@ def write_workbook(
       longer present after `move_node`, `remove_node`, `compress_*`, or
       `ProjectionResult` have their values cleared while keeping cell borders
       and fills intact. Fails closed if a new or moved cell would overwrite an
-      occupied off-closure cell or array block, or if vacating a cell leaves a
-      dangling reference in an off-closure formula or defined name. Sets
-      `wb.calculation.fullCalcOnLoad = True` so desktop Excel recalculates
-      downstream formulas on open.
+      occupied off-closure cell, merged non-anchor cell, or array block, or if
+      vacating a cell leaves a dangling reference in an off-closure formula or
+      defined name. When `graph.extracted_keys` is `None` (for example, a
+      manually constructed patch `DependencyGraph` or a legacy pickle), the
+      graph's current keys are treated as baseline-owned so explicit cells can
+      be patched directly without vacated-cell clearing (array-spill,
+      off-closure array-block, and merged-cell guards still apply; set
+      `graph.extracted_keys = frozenset()` to opt into strict empty-baseline
+      collision checks). Sets `wb.calculation.fullCalcOnLoad = True` so desktop
+      Excel recalculates downstream formulas on open.
+
+    Two write orders: move then write persists current keys on this
+    `DependencyGraph` (relatives already rewritten so resolved targets
+    match the pre-move meaning). Project then write exports the projected
+    clone. A `ProjectionResult` is a snapshot from `project()`; a later
+    `move_node` or `replace_node_formula` on the original graph does not
+    update it. Re-run projection after geometry edits to include them in a
+    projected workbook.
 
     Formula cells are spelled from current `formula_ast` via `render_formula`
     (never from the opt-in raw `Node.formula` audit string). Defined names are
     expanded to A1 before parse, so written formulas are expanded A1 (for
-    example `=A1*Settings!$B$2`, not `=A1*TaxRate`). When
-    `include_defined_names` is True (default), workbook-global names from
-    `graph.named_ranges` and `graph.named_range_ranges` are written (upserted
-    in patch mode so existing unrelated defined names remain).
+    example `=A1*Settings!$B$2`, not `=A1*TaxRate`). That is expected, not a
+    bug. When `include_defined_names` is True (default), workbook-global names
+    from `graph.named_ranges` and `graph.named_range_ranges` are written
+    (upserted in patch mode so existing unrelated defined names remain). Names
+    the writer cannot express as a cell or rectangle are refused. Scope is not
+    stored on the graph maps, so graph names are emitted workbook-global. The
+    writer does not invent a name from an expanded AST.
+
+    Leaves write `node.value`. Formula cells do not receive
+    evaluator-computed cached results. Cells extracted as `ArrayFormula` are
+    written back as `ArrayFormula(text, ref=...)` using the observed spill /
+    CSE `ref`. fastpyxl does not distinguish legacy CSE from dynamic-array
+    spills, so write-back emits `t="array"` for both. A flagged array cell
+    with no observed `ref` is refused rather than written as a scalar formula.
+
+    When `graph.formula_shapes` is warm, contiguous autofill runs that share
+    an interned relative shape become one Excel shared formula (`t="shared"`).
+    The overlay is opt-in and is not rewarmed here; missing or stale shapes,
+    gaps, mixed axes, array formulas, and `INDIRECT` stay per-cell A1. See
+    `shared_formulas`.
 
     Args:
         graph: Read view whose cells are written.
@@ -138,15 +183,28 @@ def write_workbook(
             than `destination` when `in_place` is True.
         formula_style: Reference spelling. Default `A1_EXCEL` keeps `$` on
             absolute axes and omits the host sheet prefix. `R1C1` is not
-            persisted for normal formula cells.
+            persisted for normal formula cells; shared-formula groups use
+            interned relative shapes (the R1C1 dialect) and store the master
+            cell in A1, which is what Excel and fastpyxl persist on disk.
         coerce_relative_refs: If True, bind relative axes to absolute
             indexes before spelling (`$` on both axes in `A1_EXCEL`).
+            Shared-formula grouping is skipped (absolute fills are not a
+            shared relative shape).
         overwrite: If False (default) and `in_place` is False, raise when
             `destination` exists.
         include_defined_names: If True (default), write `named_ranges` and
-            `named_range_ranges` as workbook-global defined names.
+            `named_range_ranges` as workbook-global defined names. Set False
+            to omit the name table (or skip upserting in patch mode).
         shared_formulas: Group interned autofill runs into Excel shared
-            formulas (`t="shared"`): `auto`, `off`, or `require`.
+            formulas (`t="shared"`). `auto` (default) groups when
+            `graph.formula_shapes` is warm and skips grouping when it is
+            missing. `off` always writes per-cell A1. `require` fails if the
+            overlay is missing. The writer does not auto-rewarm (GitHub
+            #560). `project()` drops the overlay on the clone; rewarm
+            `projection.projected_graph.formula_shapes` before writing a
+            `ProjectionResult` if you want grouping. Stale shapes,
+            non-contiguous or mixed-axis leftovers, array formulas, and
+            `INDIRECT` emit per-cell rather than an invalid shared formula.
         series_bindings: Optional sidecar used to locate bound labels and
             input domains for cell validation.
         bindings_workbook: Workbook the sidecar describes. Defaults to the
@@ -154,10 +212,18 @@ def write_workbook(
             in clean-room mode when bound labels or input relations are used.
         include_bound_labels: If True (default) and `series_bindings` is
             set, include `row_label` / `column_header` / `kind: cell` /
-            attribute source cells missing from `graph`.
+            attribute source cells missing from `graph`. Formula labels whose
+            static deps are not already in the view or bound labels are
+            refused. The original graph is not mutated.
         include_cell_validation: If True (default), write Excel data
-            validations for constrained inputs. In patch mode, vacated cells
-            always have their validations stripped. When
+            validations for constrained inputs. With `series_bindings`, rules
+            come from input-series `enum`, `between`, `real_between`,
+            `from_workbook`, `value_map` needles, and `relations`, unioned
+            with `cell_type_env` domains on unbound value leaves (conflicts
+            fail closed). Constants, outputs, and internals are skipped.
+            Without bindings, value cells in `cell_type_env` (including a
+            projection's projected graph) are used. In patch mode, vacated
+            cells always have their validations stripped. When
             `graph.validations_extracted` is False (default), only governed
             retained cells (cells belonging to `series_bindings` series or
             present in `graph.cell_type_env`) have existing validation ranges
@@ -205,18 +271,34 @@ def write_workbook(
         coerce_relative_refs=coerce_relative_refs,
         shared_formulas=shared_mode,
     )
+    bound_label_planned_keys: frozenset[str] = frozenset()
+    preserved_bound_label_keys: frozenset[str] = frozenset()
     if series_bindings is not None and include_bound_labels:
         assert effective_bindings_wb is not None
         same_as_base = (
             base_path is not None and Path(effective_bindings_wb).resolve() == base_path.resolve()
         )
-        if not same_as_base:
+        if same_as_base:
+            from excel_grapher.series_bindings.resolve import bound_label_addresses
+
+            preserved_bound_label_keys = frozenset(
+                normalize_key(address)
+                for address in bound_label_addresses(
+                    series_bindings,
+                    workbook=effective_bindings_wb,
+                    graph=graph,
+                )
+            )
+        else:
             extra_planned = _plan_bound_label_cells(
                 graph,
                 series_bindings=series_bindings,
                 bindings_workbook=effective_bindings_wb,
                 style=style,
                 coerce_relative_refs=coerce_relative_refs,
+            )
+            bound_label_planned_keys = frozenset(
+                format_key(sheet, coord) for sheet, coord, _value in extra_planned
             )
             planned = _merge_planned_cells(extra_planned, planned)
     planned_names = _plan_defined_names(graph) if include_defined_names else []
@@ -243,6 +325,8 @@ def write_workbook(
         include_cell_validation=include_cell_validation,
         series_bindings=series_bindings,
         bindings_workbook=effective_bindings_wb,
+        bound_label_planned_keys=bound_label_planned_keys,
+        preserved_bound_label_keys=preserved_bound_label_keys,
     )
 
 
@@ -345,6 +429,22 @@ class _ArrayBlock:
         return self.min_col <= col_idx <= self.max_col and self.min_row <= row_idx <= self.max_row
 
 
+@dataclass(frozen=True, slots=True)
+class _MergedBlock:
+    ref: str
+    min_col: int
+    min_row: int
+    max_col: int
+    max_row: int
+
+    def contains_non_anchor(self, col_idx: int, row_idx: int) -> bool:
+        return (
+            self.min_col <= col_idx <= self.max_col
+            and self.min_row <= row_idx <= self.max_row
+            and (col_idx, row_idx) != (self.min_col, self.min_row)
+        )
+
+
 def _is_true_array_formula(value: object) -> bool:
     return isinstance(value, ArrayFormula) and not isinstance(value, SharedFormula)
 
@@ -372,6 +472,159 @@ def _expand_rect_keys(
     return out
 
 
+def _close_workbook(wb: Workbook) -> None:
+    """Close `wb` and any attached `vba_archive` idempotently."""
+    vba_archive = getattr(wb, "vba_archive", None)
+    if vba_archive is not None:
+        fp = getattr(vba_archive, "fp", None)
+        if fp is not None:
+            if not fp.closed:
+                vba_archive.close()
+            else:
+                vba_archive.fp = None
+    wb.close()
+
+
+def _collect_workbook_blocks(
+    wb: Workbook,
+    baseline_keys: set[str],
+) -> tuple[set[str], dict[str, list[_ArrayBlock]], dict[str, list[_MergedBlock]]]:
+    """Expand baseline-owned array cells and index off-closure arrays and merged ranges."""
+    baseline_owned_keys = set(baseline_keys)
+    off_closure_arrays: dict[str, list[_ArrayBlock]] = defaultdict(list)
+    merged_blocks_by_sheet: dict[str, list[_MergedBlock]] = defaultdict(list)
+    for sheet_name in wb.sheetnames:
+        ws = wb[sheet_name]
+        for rng in ws.merged_cells.ranges:
+            if (
+                rng.min_col is not None
+                and rng.min_row is not None
+                and rng.max_col is not None
+                and rng.max_row is not None
+            ):
+                merged_blocks_by_sheet[sheet_name].append(
+                    _MergedBlock(
+                        ref=str(rng),
+                        min_col=int(rng.min_col),
+                        min_row=int(rng.min_row),
+                        max_col=int(rng.max_col),
+                        max_row=int(rng.max_row),
+                    )
+                )
+        for anchor_coord, ref_str in ws.array_formulae.items():
+            c1, r1, c2, r2 = _parse_a1_rect_bounds(str(ref_str))
+            anchor_key = format_key(sheet_name, anchor_coord)
+            if anchor_key in baseline_keys:
+                baseline_owned_keys.update(_expand_rect_keys(sheet_name, c1, r1, c2, r2))
+            else:
+                off_closure_arrays[sheet_name].append(
+                    _ArrayBlock(
+                        sheet=sheet_name,
+                        anchor_coord=anchor_coord,
+                        ref=str(ref_str),
+                        min_col=c1,
+                        min_row=r1,
+                        max_col=c2,
+                        max_row=r2,
+                    )
+                )
+    return baseline_owned_keys, off_closure_arrays, merged_blocks_by_sheet
+
+
+def _validate_no_off_closure_collisions(
+    wb: Workbook,
+    *,
+    planned: list[tuple[str, str, object]],
+    baseline_owned_keys: set[str],
+    bound_label_planned_keys: frozenset[str],
+    off_closure_arrays: dict[str, list[_ArrayBlock]],
+    merged_blocks_by_sheet: dict[str, list[_MergedBlock]],
+) -> set[str]:
+    """Fail closed on off-closure cell, array-block, or merged-cell write collisions.
+
+    Returns the set of canonical keys covered by planned `ArrayFormula` rects.
+    """
+    covered_by_planned_arrays: set[str] = set()
+    for sheet_name, coord, value in planned:
+        cell_key = format_key(sheet_name, coord)
+        col_str, row_i = coordinate_from_string(coord)
+        col_i = int(column_index_from_string(col_str))
+        for mblock in merged_blocks_by_sheet.get(sheet_name, ()):
+            if mblock.contains_non_anchor(col_i, int(row_i)):
+                raise ValueError(
+                    f"Cannot write {cell_key} during in-place writeback: overlaps "
+                    f"merged cell range {mblock.ref}"
+                )
+        if sheet_name in wb.sheetnames and isinstance(
+            wb[sheet_name]._cells.get((int(row_i), col_i)), MergedCell
+        ):
+            raise ValueError(
+                f"Cannot write {cell_key} during in-place writeback: target cell is a "
+                "read-only merged cell"
+            )
+        for block in off_closure_arrays.get(sheet_name, ()):
+            if block.contains(col_i, int(row_i)):
+                raise ValueError(
+                    f"Cannot write {cell_key} during in-place writeback: overlaps "
+                    f"off-graph array formula at {format_key(sheet_name, block.anchor_coord)} "
+                    f"({block.ref})"
+                )
+        if (
+            cell_key not in baseline_owned_keys
+            and cell_key not in bound_label_planned_keys
+            and sheet_name in wb.sheetnames
+        ):
+            ws = wb[sheet_name]
+            if (int(row_i), col_i) in ws._cells and ws[coord].value is not None:
+                raise ValueError(
+                    f"Cannot write {cell_key} during in-place writeback: "
+                    "off-graph cell is already occupied"
+                )
+        if _is_true_array_formula(value):
+            assert isinstance(value, ArrayFormula)
+            if value.ref:
+                ac1, ar1, ac2, ar2 = _parse_a1_rect_bounds(str(value.ref))
+                covered_by_planned_arrays.update(_expand_rect_keys(sheet_name, ac1, ar1, ac2, ar2))
+                if sheet_name in wb.sheetnames:
+                    ws = wb[sheet_name]
+                    for r_idx in range(ar1, ar2 + 1):
+                        for c_idx in range(ac1, ac2 + 1):
+                            member_coord = f"{get_column_letter(c_idx)}{r_idx}"
+                            member_key = format_key(sheet_name, member_coord)
+                            for mblock in merged_blocks_by_sheet.get(sheet_name, ()):
+                                if mblock.contains_non_anchor(c_idx, r_idx):
+                                    raise ValueError(
+                                        f"Cannot write array formula at {cell_key} ({value.ref}) "
+                                        f"during in-place writeback: spill cell {member_key} "
+                                        f"overlaps merged cell range {mblock.ref}"
+                                    )
+                            if isinstance(ws._cells.get((r_idx, c_idx)), MergedCell):
+                                raise ValueError(
+                                    f"Cannot write array formula at {cell_key} ({value.ref}) "
+                                    f"during in-place writeback: spill cell {member_key} "
+                                    "is a read-only merged cell"
+                                )
+                            for block in off_closure_arrays.get(sheet_name, ()):
+                                if block.contains(c_idx, r_idx):
+                                    raise ValueError(
+                                        f"Cannot write array formula at {cell_key} ({value.ref}) "
+                                        "during in-place writeback: overlaps off-graph array "
+                                        f"formula at {format_key(sheet_name, block.anchor_coord)} "
+                                        f"({block.ref})"
+                                    )
+                            if (
+                                member_key not in baseline_owned_keys
+                                and (r_idx, c_idx) in ws._cells
+                                and ws[member_coord].value is not None
+                            ):
+                                raise ValueError(
+                                    f"Cannot write array formula at {cell_key} ({value.ref}) "
+                                    f"during in-place writeback: spill cell {member_key} "
+                                    "is occupied by an off-graph value"
+                                )
+    return covered_by_planned_arrays
+
+
 def _write_patched_workbook(
     graph: GraphReadView,
     dest: Path,
@@ -383,6 +636,8 @@ def _write_patched_workbook(
     include_cell_validation: bool,
     series_bindings: WorkbookSeriesBindings | None,
     bindings_workbook: Path | str | None,
+    bound_label_planned_keys: frozenset[str] = frozenset(),
+    preserved_bound_label_keys: frozenset[str] = frozenset(),
 ) -> None:
     from .cell_validation import (
         apply_constrained_input_validations,
@@ -402,82 +657,25 @@ def _write_patched_workbook(
             else set(current_keys)
         )
 
-        baseline_owned_keys = set(baseline_keys)
-        off_closure_arrays: dict[str, list[_ArrayBlock]] = defaultdict(list)
-        for sheet_name in wb.sheetnames:
-            ws = wb[sheet_name]
-            for anchor_coord, ref_str in ws.array_formulae.items():
-                c1, r1, c2, r2 = _parse_a1_rect_bounds(str(ref_str))
-                anchor_key = format_key(sheet_name, anchor_coord)
-                if anchor_key in baseline_keys:
-                    baseline_owned_keys.update(_expand_rect_keys(sheet_name, c1, r1, c2, r2))
-                else:
-                    off_closure_arrays[sheet_name].append(
-                        _ArrayBlock(
-                            sheet=sheet_name,
-                            anchor_coord=anchor_coord,
-                            ref=str(ref_str),
-                            min_col=c1,
-                            min_row=r1,
-                            max_col=c2,
-                            max_row=r2,
-                        )
-                    )
-
+        baseline_owned_keys, off_closure_arrays, merged_blocks_by_sheet = _collect_workbook_blocks(
+            wb, baseline_keys
+        )
         planned_keys = {format_key(sheet, coord) for sheet, coord, _ in planned}
-        covered_by_planned_arrays: set[str] = set()
+        covered_by_planned_arrays = _validate_no_off_closure_collisions(
+            wb,
+            planned=planned,
+            baseline_owned_keys=baseline_owned_keys,
+            bound_label_planned_keys=bound_label_planned_keys,
+            off_closure_arrays=off_closure_arrays,
+            merged_blocks_by_sheet=merged_blocks_by_sheet,
+        )
 
-        for sheet_name, coord, value in planned:
-            cell_key = format_key(sheet_name, coord)
-            col_str, row_i = coordinate_from_string(coord)
-            col_i = int(column_index_from_string(col_str))
-            for block in off_closure_arrays.get(sheet_name, ()):
-                if block.contains(col_i, int(row_i)):
-                    raise ValueError(
-                        f"Cannot write {cell_key} during in-place writeback: overlaps "
-                        f"off-graph array formula at {format_key(sheet_name, block.anchor_coord)} "
-                        f"({block.ref})"
-                    )
-            if cell_key not in baseline_owned_keys and sheet_name in wb.sheetnames:
-                ws = wb[sheet_name]
-                if (int(row_i), col_i) in ws._cells and ws[coord].value is not None:
-                    raise ValueError(
-                        f"Cannot write {cell_key} during in-place writeback: "
-                        "off-graph cell is already occupied"
-                    )
-            if _is_true_array_formula(value):
-                assert isinstance(value, ArrayFormula)
-                if value.ref:
-                    ac1, ar1, ac2, ar2 = _parse_a1_rect_bounds(str(value.ref))
-                    covered_by_planned_arrays.update(
-                        _expand_rect_keys(sheet_name, ac1, ar1, ac2, ar2)
-                    )
-                    if sheet_name in wb.sheetnames:
-                        ws = wb[sheet_name]
-                        for r_idx in range(ar1, ar2 + 1):
-                            for c_idx in range(ac1, ac2 + 1):
-                                for block in off_closure_arrays.get(sheet_name, ()):
-                                    if block.contains(c_idx, r_idx):
-                                        raise ValueError(
-                                            f"Cannot write array formula at {cell_key} ({value.ref}) "
-                                            "during in-place writeback: overlaps off-graph array "
-                                            f"formula at {format_key(sheet_name, block.anchor_coord)} "
-                                            f"({block.ref})"
-                                        )
-                                member_coord = f"{get_column_letter(c_idx)}{r_idx}"
-                                member_key = format_key(sheet_name, member_coord)
-                                if (
-                                    member_key not in baseline_owned_keys
-                                    and (r_idx, c_idx) in ws._cells
-                                    and ws[member_coord].value is not None
-                                ):
-                                    raise ValueError(
-                                        f"Cannot write array formula at {cell_key} ({value.ref}) "
-                                        f"during in-place writeback: spill cell {member_key} "
-                                        "is occupied by an off-graph value"
-                                    )
-
-        dangling_candidates = baseline_owned_keys - planned_keys - covered_by_planned_arrays
+        dangling_candidates = (
+            baseline_owned_keys
+            - planned_keys
+            - covered_by_planned_arrays
+            - preserved_bound_label_keys
+        )
         if dangling_candidates:
             _validate_no_dangling_off_closure_refs(
                 wb,
@@ -494,7 +692,7 @@ def _write_patched_workbook(
                 wb.create_sheet(sheet_name)
         sheets: dict[str, Worksheet] = {name: wb[name] for name in wb.sheetnames}
 
-        cells_to_clear = baseline_owned_keys - planned_keys
+        cells_to_clear = baseline_owned_keys - planned_keys - preserved_bound_label_keys
         for clear_key in sorted(cells_to_clear):
             c_sheet, c_coord = parse_address(clear_key)
             if c_sheet not in sheets:
@@ -502,7 +700,10 @@ def _write_patched_workbook(
             ws = sheets[c_sheet]
             col_str, row_i = coordinate_from_string(c_coord)
             col_i = int(column_index_from_string(col_str))
-            if (int(row_i), col_i) in ws._cells or c_coord in ws.array_formulae:
+            existing_cell = ws._cells.get((int(row_i), col_i))
+            if isinstance(existing_cell, MergedCell):
+                continue
+            if existing_cell is not None or c_coord in ws.array_formulae:
                 ws[c_coord] = None
 
         for sheet_name, coord, value in planned:
@@ -543,19 +744,23 @@ def _write_patched_workbook(
         wb.calculation.fullCalcOnLoad = True
         tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
         wb.save(tmp)
+        _close_workbook(wb)
         os.replace(tmp, dest)
         tmp = None
     finally:
-        vba_archive = getattr(wb, "vba_archive", None)
-        if (
-            vba_archive is not None
-            and getattr(vba_archive, "fp", None) is not None
-            and not vba_archive.fp.closed
-        ):
-            vba_archive.close()
-        wb.close()
+        _close_workbook(wb)
         if tmp is not None:
             tmp.unlink(missing_ok=True)
+
+
+def _defined_name_formula(attr_text: str) -> str | None:
+    """Normalize a `DefinedName.attr_text` into a formula string, or None to skip."""
+    body = attr_text.strip()
+    if body.startswith("="):
+        body = body[1:].lstrip()
+    if not body or body.startswith(("{", '"', "#")):
+        return None
+    return f"={body}"
 
 
 def _validate_no_dangling_off_closure_refs(
@@ -572,7 +777,9 @@ def _validate_no_dangling_off_closure_refs(
     for vkey in sorted(vacated_keys):
         v_sheet, v_coord = parse_address(vkey)
         c_str, r_int = coordinate_from_string(v_coord)
-        vacated_by_sheet[v_sheet].append((int(column_index_from_string(c_str)), int(r_int), vkey))
+        vacated_by_sheet[v_sheet.casefold()].append(
+            (int(column_index_from_string(c_str)), int(r_int), vkey)
+        )
 
     wb_maps = build_named_range_map(wb)
     cell_names = dict(wb_maps.cell_map)
@@ -595,10 +802,11 @@ def _validate_no_dangling_off_closure_refs(
 
     default_sheet = wb.sheetnames[0] if wb.sheetnames else "Sheet1"
     for name, attr_text in sorted(effective_global_names.items()):
-        if attr_text.startswith(("{", '"', "#")):
+        dn_formula = _defined_name_formula(attr_text)
+        if dn_formula is None:
             continue
         _check_formula_against_vacated(
-            f"={attr_text}",
+            dn_formula,
             host_sheet=default_sheet,
             host_coord="A1",
             source_label=f"defined name {name!r}",
@@ -612,14 +820,13 @@ def _validate_no_dangling_off_closure_refs(
         ws = wb[sheet_name]
         for name, defn in ws.defined_names.items():
             attr_text = getattr(defn, "attr_text", None)
-            if (
-                not isinstance(attr_text, str)
-                or not attr_text
-                or attr_text.startswith(("{", '"', "#"))
-            ):
+            if not isinstance(attr_text, str):
+                continue
+            dn_formula = _defined_name_formula(attr_text)
+            if dn_formula is None:
                 continue
             _check_formula_against_vacated(
-                f"={attr_text}",
+                dn_formula,
                 host_sheet=sheet_name,
                 host_coord="A1",
                 source_label=f"sheet defined name {sheet_name}!{name}",
@@ -688,17 +895,21 @@ def _check_formula_against_vacated(
         host_sheet=host_sheet,
         source_label=source_label,
         vacated_by_sheet=vacated_by_sheet,
+        sheetnames=sheetnames,
         named_ranges=named_ranges,
         named_range_ranges=named_range_ranges,
     )
 
 
 def _sheets_in_span(start_sheet: str, end_sheet: str, sheetnames: list[str]) -> list[str]:
-    if start_sheet == end_sheet:
+    start_cf = start_sheet.casefold()
+    end_cf = end_sheet.casefold()
+    if start_cf == end_cf:
         return [start_sheet]
-    if start_sheet in sheetnames and end_sheet in sheetnames:
-        i1 = sheetnames.index(start_sheet)
-        i2 = sheetnames.index(end_sheet)
+    folded = [name.casefold() for name in sheetnames]
+    if start_cf in folded and end_cf in folded:
+        i1 = folded.index(start_cf)
+        i2 = folded.index(end_cf)
         lo, hi = min(i1, i2), max(i1, i2)
         return sheetnames[lo : hi + 1]
     return [start_sheet, end_sheet]
@@ -715,7 +926,7 @@ def _raise_if_rect_hits_vacated(
     vacated_by_sheet: dict[str, list[tuple[int, int, str]]],
 ) -> None:
     for sheet in sheets:
-        for v_col, v_row, v_key in vacated_by_sheet.get(sheet, ()):
+        for v_col, v_row, v_key in vacated_by_sheet.get(sheet.casefold(), ()):
             if c_lo <= v_col <= c_hi and r_lo <= v_row <= r_hi:
                 raise ValueError(
                     f"Cannot vacate {v_key} during in-place writeback: "
@@ -822,6 +1033,7 @@ def _check_unparsed_formula_for_vacated(
     host_sheet: str,
     source_label: str,
     vacated_by_sheet: dict[str, list[tuple[int, int, str]]],
+    sheetnames: list[str],
     named_ranges: dict[str, tuple[str, str]],
     named_range_ranges: dict[str, tuple[str, str, str]],
 ) -> None:
@@ -837,12 +1049,30 @@ def _check_unparsed_formula_for_vacated(
     masked = mask_ref_only_function_calls(formula_text)
     norm = normalizer.normalize(masked, host_sheet)
 
+    for pattern, unescape in ((_3D_QUOTED_REF_RE, True), (_3D_UNQUOTED_REF_RE, False)):
+        for match in pattern.finditer(norm):
+            s1 = match.group("s1").replace("''", "'") if unescape else match.group("s1")
+            s2 = match.group("s2").replace("''", "'") if unescape else match.group("s2")
+            c1 = int(column_index_from_string(match.group("c1")))
+            r1 = int(match.group("r1"))
+            c2 = int(column_index_from_string(match.group("c2"))) if match.group("c2") else c1
+            r2 = int(match.group("r2")) if match.group("r2") else r1
+            _raise_if_rect_hits_vacated(
+                _sheets_in_span(s1, s2, sheetnames),
+                c_lo=min(c1, c2),
+                r_lo=min(r1, r2),
+                c_hi=max(c1, c2),
+                r_hi=max(r1, r2),
+                source_label=source_label,
+                vacated_by_sheet=vacated_by_sheet,
+            )
+
     range_spans: list[tuple[int, int]] = []
     for start, end, span in parse_range_refs_with_spans(norm):
         range_spans.append(span)
         sh = start.sheet if start.sheet is not None else host_sheet
         end_sh = end.sheet if end.sheet is not None else sh
-        sheets = [sh] if sh == end_sh else [sh, end_sh]
+        sheets = _sheets_in_span(sh, end_sh, sheetnames)
         if start.range_kind == "whole_column":
             c1 = int(column_index_from_string(start.column))
             c2 = int(column_index_from_string(end.column))

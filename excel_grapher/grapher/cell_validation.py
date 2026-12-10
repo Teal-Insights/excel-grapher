@@ -16,6 +16,7 @@ import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -156,7 +157,10 @@ def strip_validation_coords(
                 r1 = int(rng.min_row) if rng.min_row is not None else 1
                 c2 = int(rng.max_col) if rng.max_col is not None else _EXCEL_MAX_COL
                 r2 = int(rng.max_row) if rng.max_row is not None else _EXCEL_MAX_ROW
-                hits = [(col, row) for col, row in points if c1 <= col <= c2 and r1 <= row <= r2]
+                hits = sorted(
+                    ((col, row) for col, row in points if c1 <= col <= c2 and r1 <= row <= r2),
+                    key=lambda pt: (pt[1], pt[0]),
+                )
                 if not hits:
                     next_ranges.append(rng)
                     continue
@@ -171,9 +175,35 @@ def strip_validation_coords(
                 continue
             if changed:
                 next_ranges.sort(key=lambda item: (item.min_row or 1, item.min_col or 1))
-                dv.sqref = MultiCellRange(next_ranges)
-            kept.append(dv)
+                chunks = _chunk_cell_ranges(next_ranges)
+                dv.sqref = MultiCellRange(chunks[0])
+                kept.append(dv)
+                for extra_chunk in chunks[1:]:
+                    dv_copy = copy(dv)
+                    dv_copy.sqref = MultiCellRange(extra_chunk)
+                    kept.append(dv_copy)
+            else:
+                kept.append(dv)
         worksheet.data_validations.dataValidation = kept
+
+
+def _chunk_cell_ranges(ranges: Sequence[CellRange]) -> list[list[CellRange]]:
+    chunks: list[list[CellRange]] = []
+    current: list[CellRange] = []
+    length = 0
+    for rng in ranges:
+        token = str(rng)
+        extra = len(token) if not current else len(token) + 1
+        if current and length + extra > _SQREF_LIMIT:
+            chunks.append(current)
+            current = [rng]
+            length = len(token)
+        else:
+            current.append(rng)
+            length += extra
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 def _subtract_points_from_rect(
