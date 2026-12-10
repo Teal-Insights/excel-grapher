@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v24.2.0 (2026-12-10)
+
+### Bug Fixes
+
+- **grapher**: Harden in-place writeback guards and validation chunking
+  ([`dd7fd74`](https://github.com/Teal-Insights/excel-grapher/commit/dd7fd742d8add8fc0f3667b4f6d1e513f6c55d65))
+
+- **grapher**: Scope in-place validation stripping via validations_extracted
+  ([`59efe68`](https://github.com/Teal-Insights/excel-grapher/commit/59efe68618cf1ec9ccaa16690052c25e00f4f356))
+
+### Documentation
+
+- **license**: Keep attribution on the copyright line
+  ([`3faad2b`](https://github.com/Teal-Insights/excel-grapher/commit/3faad2bb2f69131ef2caef29184fb21c97b8514f))
+
+- **license**: Name NatureFinance as holder and Teal Insights as author
+  ([`06c4f28`](https://github.com/Teal-Insights/excel-grapher/commit/06c4f2806d9222a4fd8e01f54d18694dca3a4784))
+
+### Features
+
+- **grapher**: Support in-place and template workbook writeback
+  ([`9d05d72`](https://github.com/Teal-Insights/excel-grapher/commit/9d05d7283f178ac0ca3f3751c4bc36799ea2caa9))
+
+
 ## v24.1.21 (2026-11-17)
 
 ### Bug Fixes
