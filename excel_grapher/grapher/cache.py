@@ -4,7 +4,7 @@ import gzip
 import hashlib
 import importlib.metadata
 import json
-from datetime import datetime
+from datetime import date, datetime, time
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal, TypedDict, cast
@@ -19,12 +19,13 @@ from .guard import And, Arith, CellRef, Compare, GuardExpr, Neg, Not, Or, intern
 from .guard import Literal as GuardLiteral
 from .node import Node, NodeKey
 
+# 13: persist tri-state `data_validations` (`null` vs list) and drop `validations_extracted`.
 # 12: persist extracted worksheet data validations (`data_validations`).
 # 11: persist `extracted_keys` and `validations_extracted` for in-place write-back.
 # 9: persist `is_array_formula` / `array_formula_ref` for CSE and spill write-back.
 # 8: drop stored `normalized_formula`; strings are derived via `render_formula`.
 # 7: interned `formula_asts` pool as encoded trees; nodes store `formula_ast_id`.
-GRAPH_CACHE_SCHEMA_VERSION = 12
+GRAPH_CACHE_SCHEMA_VERSION = 13
 
 
 class GraphCacheMeta(TypedDict):
@@ -402,13 +403,65 @@ def _formula_ast_from_node_payload(
     return pool[intern_id]
 
 
+def _domain_value_to_json(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, datetime):
+        return {"__t__": "datetime", "v": value.isoformat()}
+    if isinstance(value, date):
+        return {"__t__": "date", "v": value.isoformat()}
+    if isinstance(value, time):
+        return {"__t__": "time", "v": value.isoformat()}
+    raise TypeError(f"Unsupported validation domain value type for JSON cache: {type(value)!r}")
+
+
+def _domain_value_from_json(value: Any) -> Any:
+    if isinstance(value, dict) and "__t__" in value:
+        tag = value.get("__t__")
+        raw = value.get("v")
+        if not isinstance(raw, str):
+            raise TypeError(f"validation domain {tag} payload must be str")
+        if tag == "datetime":
+            return datetime.fromisoformat(raw)
+        if tag == "date":
+            return date.fromisoformat(raw)
+        if tag == "time":
+            return time.fromisoformat(raw)
+        raise TypeError(f"Unknown validation domain value tag: {tag!r}")
+    return value
+
+
+def _domain_to_json(domain: dict[str, Any] | None) -> dict[str, Any] | None:
+    if domain is None:
+        return None
+    out: dict[str, Any] = {}
+    for key, val in domain.items():
+        if key == "enum" and isinstance(val, list):
+            out[key] = [_domain_value_to_json(member) for member in val]
+        else:
+            out[key] = val
+    return out
+
+
+def _domain_from_json(domain: dict[str, Any] | None) -> dict[str, Any] | None:
+    if domain is None:
+        return None
+    out: dict[str, Any] = {}
+    for key, val in domain.items():
+        if key == "enum" and isinstance(val, list):
+            out[key] = [_domain_value_from_json(member) for member in val]
+        else:
+            out[key] = val
+    return out
+
+
 def _suggestion_to_json(item: Any) -> dict[str, Any]:
     rule = item.validation
     return {
         "address": item.address,
         "rule_id": item.rule_id,
         "status": item.status,
-        "domain": item.domain,
+        "domain": _domain_to_json(item.domain),
         "allow_blank": item.allow_blank,
         "reason": item.reason,
         "validation": {
@@ -429,11 +482,11 @@ def _suggestion_to_json(item: Any) -> dict[str, Any]:
     }
 
 
-def _suggestions_from_json(payload: object) -> tuple[Any, ...]:
+def _suggestions_from_json(payload: object) -> tuple[Any, ...] | None:
     if payload is None:
-        return ()
+        return None
     if not isinstance(payload, list):
-        raise TypeError("data_validations must be a list")
+        raise TypeError("data_validations must be a list or null")
     from excel_grapher.series_bindings.validation_domains import (
         UNSUPPORTED_REASONS,
         DataValidationRule,
@@ -458,6 +511,10 @@ def _suggestions_from_json(payload: object) -> tuple[Any, ...]:
             raise TypeError(f"data validation status must be domain or unsupported, got {status!r}")
         if domain is not None and not isinstance(domain, dict):
             raise TypeError("data validation domain must be an object or null")
+        if status == "domain" and domain is None:
+            raise TypeError("data validation with status='domain' requires a domain object")
+        if status == "unsupported" and domain is not None:
+            raise TypeError("data validation with status='unsupported' must have null domain")
         if reason is not None and reason not in UNSUPPORTED_REASONS:
             raise TypeError(f"unknown data validation reason {reason!r}")
         if not isinstance(rule, dict):
@@ -465,7 +522,7 @@ def _suggestions_from_json(payload: object) -> tuple[Any, ...]:
         if not isinstance(allow_blank, bool):
             raise TypeError("data validation allow_blank must be a bool")
         rule_payload = cast(dict[str, Any], rule)
-        domain_payload = cast(dict[str, Any] | None, domain)
+        domain_payload = _domain_from_json(cast(dict[str, Any] | None, domain))
         suggestions.append(
             ValidationDomainSuggestion(
                 address=address,
@@ -596,8 +653,11 @@ def dependency_graph_to_json(graph: DependencyGraph) -> dict[str, Any]:
         "extracted_keys": (
             sorted(graph.extracted_keys) if graph.extracted_keys is not None else None
         ),
-        "validations_extracted": graph.validations_extracted,
-        "data_validations": [_suggestion_to_json(item) for item in graph.data_validations],
+        "data_validations": (
+            [_suggestion_to_json(item) for item in graph.data_validations]
+            if graph.data_validations is not None
+            else None
+        ),
         "formula_asts": formula_asts,
         "domains_handle": _json_domains_handle(graph),
     }
@@ -624,10 +684,6 @@ def dependency_graph_from_json(payload: dict[str, Any]) -> DependencyGraph:
         ):
             raise TypeError("extracted_keys must be list[str] or null")
         g.extracted_keys = frozenset(cast(list[NodeKey], extracted_keys))
-    validations_extracted = payload.get("validations_extracted", False)
-    if not isinstance(validations_extracted, bool):
-        raise TypeError("validations_extracted must be bool")
-    g.validations_extracted = validations_extracted
     g.data_validations = _suggestions_from_json(payload.get("data_validations"))
     if leaf_cls is not None:
         if not isinstance(leaf_cls, dict) or not all(

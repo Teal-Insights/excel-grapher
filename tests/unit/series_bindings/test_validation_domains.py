@@ -149,6 +149,31 @@ def test_address_filter_keeps_multi_cell_relative_list_unsupported(tmp_path: Pat
     assert picked[0].reason == "list_formula"
 
 
+def test_multi_cell_rule_evaluates_domain_once_per_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A range-backed validation evaluates its domain once per rule, not once per cell."""
+    import excel_grapher.series_bindings.validation_domains as vd
+
+    path = _book(
+        tmp_path / "wb.xlsx",
+        _dv("A1:A10", type="list", formula1="='My Lists'!$A$1:$A$3"),
+    )
+    calls = 0
+    original = vd._domain_for
+
+    def counting(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(vd, "_domain_for", counting)
+    picked = suggest_validation_domains(path, addresses=[f"Dash!A{i}" for i in range(1, 11)])
+    assert len(picked) == 10
+    assert calls == 1
+    assert all(item.domain == {"enum": ["North", "South"]} for item in picked)
+
+
 def test_suggestions_compile_through_existing_env_path(tmp_path: Path) -> None:
     path = _book(
         tmp_path / "wb.xlsx",

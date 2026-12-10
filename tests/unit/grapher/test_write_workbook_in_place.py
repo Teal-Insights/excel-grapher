@@ -667,38 +667,36 @@ def test_in_place_shared_formulas_coexist_with_off_closure_shared_formulas(
         wb_after.close()
 
 
-def test_validations_extracted_defaults_false_and_persists_across_copy_projection_and_caches(
+def test_data_validations_none_vs_tuple_persists_across_copy_projection_and_caches(
     tmp_path: Path,
 ) -> None:
     source = tmp_path / "chain.xlsx"
     _write_chain_workbook(source)
 
-    assert DependencyGraph().validations_extracted is False
+    assert DependencyGraph().data_validations is None
 
     targets = ["Sheet1!C1"]
     graph = create_dependency_graph(source, targets, capture_dependency_provenance=True)
-    assert graph.validations_extracted is False
-
-    graph.validations_extracted = True
-    assert graph.copy().validations_extracted is True
+    assert graph.data_validations == ()
+    assert graph.copy().data_validations == ()
 
     projection = IdentityTransitCompression().project(graph)
-    assert projection.validations_extracted is True
+    assert projection.data_validations == ()
 
     cache_path = tmp_path / "graph.json"
     meta = build_graph_cache_meta(source, targets)
     save_graph_cache(cache_path, graph, meta)
     from_json = try_load_graph_cache(cache_path, expected_meta=meta)
     assert from_json is not None
-    assert from_json.validations_extracted is True
+    assert from_json.data_validations == ()
 
     pkl_path = tmp_path / "graph.pkl"
     dump_graph(graph, pkl_path)
     from_pkl = load_graph(pkl_path)
-    assert from_pkl.validations_extracted is True
+    assert from_pkl.data_validations == ()
 
 
-def test_in_place_preserves_ungoverned_validations_by_default_and_strips_vacated(
+def test_in_place_preserves_extracted_validations_and_relocates_moved_cell(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "preserve_dv.xlsx"
@@ -747,16 +745,17 @@ def test_in_place_preserves_ungoverned_validations_by_default_and_strips_vacated
             str(dv.sqref): (dv.type, dv.formula1, dv.formula2)
             for dv in ws_after.data_validations.dataValidation
         }
-        # Retained ungoverned A1 and B1 keep their hand-authored validations; vacated C1 is stripped.
+        # Retained A1 and B1 keep their validations; moved C1 relocates to C3 and vacates C1.
         assert sqrefs == {
             "A1": ("decimal", "0", "100"),
             "B1": ("list", '"Yes,No"', None),
+            "C3": ("whole", "1", "50"),
         }
     finally:
         wb_after.close()
 
 
-def test_in_place_sparse_cell_type_env_only_reconciles_governed_cells(
+def test_in_place_cell_type_env_overrides_constrained_only_and_never_deletes_unconstrained(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "sparse_env.xlsx"
@@ -791,7 +790,8 @@ def test_in_place_sparse_cell_type_env_only_reconciles_governed_cells(
     wb.close()
 
     graph = create_dependency_graph(path, ["Sheet1!D1"])
-    # Sparse cell_type_env: update A1, explicitly clear C1 via unconstrained CellType, leave B1 unmentioned.
+    # Constrained A1 overrides; unconstrained C1 does NOT delete C1's worksheet validation;
+    # B1 stays intact. Explicit removal happens on graph.data_validations.
     graph.cell_type_env = {
         "Sheet1!A1": CellType(
             kind=CellKind.NUMBER,
@@ -811,12 +811,13 @@ def test_in_place_sparse_cell_type_env_only_reconciles_governed_cells(
         assert sqrefs == {
             "A1": ("decimal", "1", "20"),
             "B1": ("list", '"Yes,No"', None),
+            "C1": ("decimal", "1", "50"),
         }
     finally:
         wb_after.close()
 
 
-def test_in_place_series_bindings_reconciles_bound_series_and_preserves_unbound_in_closure(
+def test_in_place_series_bindings_overlay_default_and_authoritative_opt_in(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "bindings_governed.xlsx"
@@ -904,9 +905,33 @@ def test_in_place_series_bindings_reconciles_bound_series_and_preserves_unbound_
     finally:
         wb_mid.close()
 
-    # Second save: removing domain from bound input series clears A1's validation while keeping A2:A3 and B1.
+    # Second save (default "overlay"): undomained bound input preserves extracted A1 rule.
     g2 = create_dependency_graph(path, ["Sheet1!C1"], load_values=True)
     write_workbook(g2, path, in_place=True, series_bindings=_bindings(with_domain=False))
+
+    wb_overlay = fastpyxl.load_workbook(path)
+    try:
+        sqrefs_overlay = {
+            str(dv.sqref): (dv.type, dv.formula1, dv.formula2)
+            for dv in wb_overlay["Sheet1"].data_validations.dataValidation
+        }
+        assert sqrefs_overlay == {
+            "A2:A3": ("decimal", "0", "100"),
+            "A1": ("decimal", "1", "20"),
+            "B1": ("list", '"Yes,No"', None),
+        }
+    finally:
+        wb_overlay.close()
+
+    # Third save (opt-in "authoritative"): removing domain from bound input clears A1 while keeping A2:A3 and B1.
+    g3 = create_dependency_graph(path, ["Sheet1!C1"], load_values=True)
+    write_workbook(
+        g3,
+        path,
+        in_place=True,
+        series_bindings=_bindings(with_domain=False),
+        bindings_validation_mode="authoritative",
+    )
 
     wb_after = fastpyxl.load_workbook(path)
     try:
@@ -922,7 +947,7 @@ def test_in_place_series_bindings_reconciles_bound_series_and_preserves_unbound_
         wb_after.close()
 
 
-def test_in_place_validations_extracted_true_treats_graph_as_authoritative(
+def test_in_place_dropping_data_validations_clears_omitted_cells_and_honors_opt_out(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "authoritative_dv.xlsx"
@@ -956,9 +981,9 @@ def test_in_place_validations_extracted_true_treats_graph_as_authoritative(
     wb.save(path)
     wb.close()
 
-    # With include_cell_validation=False, even validations_extracted=True preserves retained validations.
+    # With include_cell_validation=False, even clearing graph.data_validations preserves retained validations.
     g_opt_out = create_dependency_graph(path, ["Sheet1!C1"])
-    g_opt_out.validations_extracted = True
+    g_opt_out.data_validations = ()
     write_workbook(g_opt_out, path, in_place=True, include_cell_validation=False)
 
     wb_opt_out = fastpyxl.load_workbook(path)
@@ -975,10 +1000,10 @@ def test_in_place_validations_extracted_true_treats_graph_as_authoritative(
     finally:
         wb_opt_out.close()
 
-    # With include_cell_validation=True and validations_extracted=True, omitting B1 removes its rule;
+    # Clearing graph.data_validations = () removes B1 while authored cell_type_env writes A1;
     # off-closure Z9 stays intact.
     g_auth = create_dependency_graph(path, ["Sheet1!C1"])
-    g_auth.validations_extracted = True
+    g_auth.data_validations = ()
     g_auth.cell_type_env = {
         "Sheet1!A1": CellType(
             kind=CellKind.NUMBER,

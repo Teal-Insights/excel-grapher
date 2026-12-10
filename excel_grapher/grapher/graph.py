@@ -166,8 +166,7 @@ class GraphReadView(Protocol):
     named_ranges: dict[str, tuple[str, str]] | None
     named_range_ranges: dict[str, tuple[str, str, str]] | None
     extracted_keys: frozenset[NodeKey] | None
-    validations_extracted: bool
-    data_validations: tuple[ValidationDomainSuggestion, ...]
+    data_validations: tuple[ValidationDomainSuggestion, ...] | None
 
     def __contains__(self, key: NodeKey) -> bool: ...
 
@@ -236,11 +235,16 @@ class DependencyGraph:
     `FormulaEvaluator` does not pick up a rewarm automatically.
 
     `data_validations` is the worksheet data-validation set extracted for
-    cells this graph materialized. Compiled rules keep the domain from
-    `suggest_validation_domains`; unsupported rules keep the original
-    worksheet rule so write-back can emit them. Removing an entry drops
-    that rule on the next `write_workbook`. `remove_node` and `move_node`
-    do not drop entries, including after the cell is vacated.
+    cells this graph materialized (`None` when validations were not extracted,
+    such as on a manually constructed `DependencyGraph()`). Compiled rules
+    keep the domain from `suggest_validation_domains`; unsupported rules keep
+    the original worksheet rule so write-back can emit them. Removing an entry
+    drops that rule on the next `write_workbook` (both clean-room and
+    in-place/template), and setting `data_validations = ()` clears all
+    on-graph worksheet validations. `remove_node` drops the vacated cell's
+    stored validations (`extracted_keys` still tracks the vacated cell so
+    in-place write-back clears it on disk), and `move_node` relocates stored
+    validations to the destination cell.
     """
 
     _nodes: dict[NodeKey, Node] = field(default_factory=dict)
@@ -289,17 +293,14 @@ class DependencyGraph:
     # cells). Used by in-place `write_workbook` to distinguish vacated cells
     # from unextracted workbook cells.
     extracted_keys: frozenset[NodeKey] | None = field(default=None, repr=False, compare=False)
-    # Whether worksheet data validations were extracted onto this graph.
-    # When False (default), in-place / template `write_workbook` strips only
-    # vacated cells plus governed cells (`series_bindings` series cells and
-    # keys in `cell_type_env`), preserving hand-authored workbook validations
-    # on unmentioned cells. Set True manually (or via future workbook
-    # validation extraction) to treat the graph's validations as authoritative
-    # over all on-graph cells so missing entries are written as removals.
-    validations_extracted: bool = field(default=False, repr=False, compare=False)
-    # Extracted worksheet rules, keyed by cell. Survives node removal so a
-    # vacated cell's validation is still persisted and available to write-back.
-    data_validations: tuple[ValidationDomainSuggestion, ...] = ()
+    # Extracted worksheet data validations covering materialized cells.
+    # `None` means validations were not extracted (e.g. a manual patch graph or
+    # legacy cache), so in-place/template `write_workbook` preserves existing
+    # worksheet validations except on vacated or overridden cells. A tuple
+    # (including `()`) makes the graph authoritative over on-graph cells.
+    data_validations: tuple[ValidationDomainSuggestion, ...] | None = field(
+        default=None, repr=False
+    )
     # Bumped by `set_node_value` so FormulaEvaluator can skip a full leaf poll
     # when no durable value write has happened since the last eager scan.
     _value_generation: int = field(default=0, repr=False, compare=False)
@@ -373,8 +374,9 @@ class DependencyGraph:
             cloned.domains = None
         cloned._domains_handle = self._domains_handle
         cloned.extracted_keys = self.extracted_keys
-        cloned.validations_extracted = self.validations_extracted
-        cloned.data_validations = copy.deepcopy(self.data_validations)
+        cloned.data_validations = (
+            copy.deepcopy(self.data_validations) if self.data_validations is not None else None
+        )
         cloned._value_generation = self._value_generation
         return cloned
 
@@ -1063,6 +1065,15 @@ class DependencyGraph:
         self._nodes.pop(nk, None)
         self._edges.pop(nk, None)
         self._reverse_edges.pop(nk, None)
+        if self.data_validations:
+            from excel_grapher.core.cell_types import normalize_cell_type_env_key
+
+            target_addr = normalize_cell_type_env_key(nk)
+            self.data_validations = tuple(
+                item
+                for item in self.data_validations
+                if normalize_cell_type_env_key(item.address) != target_addr
+            )
         self.rebuild_adjacency()
 
     def consistency_issues(self) -> tuple[GraphConsistencyIssue, ...]:
@@ -1163,6 +1174,23 @@ class DependencyGraph:
         self._relocate_graph_identity(
             old_nk, new_nk, node, rewritten_dependents=frozenset(rewritten_dependents)
         )
+        if self.data_validations:
+            from dataclasses import replace as dc_replace
+
+            from excel_grapher.core.cell_types import normalize_cell_type_env_key
+
+            old_addr = normalize_cell_type_env_key(old_nk)
+            new_addr = normalize_cell_type_env_key(new_nk)
+            relocated: list[ValidationDomainSuggestion] = []
+            for item in self.data_validations:
+                item_addr = normalize_cell_type_env_key(item.address)
+                if item_addr == new_addr:
+                    continue
+                if item_addr == old_addr:
+                    relocated.append(dc_replace(item, address=new_addr))
+                else:
+                    relocated.append(item)
+            self.data_validations = tuple(relocated)
         self._refresh_move_provenance(new_nk, rewritten_dependents)
         self._reintern_moved_formula_shapes(old_nk, new_nk, rewritten_dependents)
         self.rebuild_adjacency()
