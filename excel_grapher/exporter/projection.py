@@ -509,11 +509,7 @@ class ProjectionResult:
         return frozenset(self.original_graph)
 
     @property
-    def validations_extracted(self) -> bool:
-        return self.projected_graph.validations_extracted
-
-    @property
-    def data_validations(self) -> tuple[ValidationDomainSuggestion, ...]:
+    def data_validations(self) -> tuple[ValidationDomainSuggestion, ...] | None:
         """Worksheet data validations stored on the projected graph."""
         return self.projected_graph.data_validations
 

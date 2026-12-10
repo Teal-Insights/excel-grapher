@@ -239,6 +239,7 @@ def _merge_extracted_subgraph(
     for dep in list(graph.get_dependencies(host)):
         graph._remove_edge(host, dep)
 
+    previously_extracted = graph.extracted_keys
     for key in new_keys:
         graph.add_node(copy_node(extracted._nodes[key]))
     if new_keys and graph.extracted_keys is not None:
@@ -267,29 +268,42 @@ def _merge_extracted_subgraph(
         graph.sheet_bounds = merged_bounds
     if graph.sheet_order is None and extracted.sheet_order:
         graph.sheet_order = list(extracted.sheet_order)
-    _merge_extracted_validations(graph, extracted, new_keys)
+    _merge_extracted_validations(
+        graph, extracted, new_keys, previously_extracted=previously_extracted
+    )
 
 
 def _merge_extracted_validations(
     graph: DependencyGraph,
     extracted: DependencyGraph,
     new_keys: list[NodeKey],
+    *,
+    previously_extracted: frozenset[NodeKey] | None,
 ) -> None:
-    """Add validations for cells this replace materialized.
+    """Add validations for cells this replace materialized for the first time.
 
-    Cells already on `graph` keep the stored set, including rules the caller
-    removed. Only addresses introduced by this extraction are appended.
+    Graphs whose validations were never extracted (`data_validations is None`)
+    stay `None`. Cells already on `graph` or previously extracted (including
+    vacated cells whose rules the caller dropped) keep the stored set.
     """
-    if not new_keys or not extracted.data_validations:
+    if graph.data_validations is None or not new_keys or not extracted.data_validations:
         return
     from excel_grapher.core.cell_types import normalize_cell_type_env_key
 
-    new_addresses = {normalize_cell_type_env_key(key) for key in new_keys}
-    have = {item.address for item in graph.data_validations}
+    prev_addresses = (
+        {normalize_cell_type_env_key(key) for key in previously_extracted}
+        if previously_extracted is not None
+        else set()
+    )
+    new_addresses = {normalize_cell_type_env_key(key) for key in new_keys} - prev_addresses
+    if not new_addresses:
+        return
+    have = {normalize_cell_type_env_key(item.address) for item in graph.data_validations}
     extra = tuple(
         item
         for item in extracted.data_validations
-        if item.address in new_addresses and item.address not in have
+        if normalize_cell_type_env_key(item.address) in new_addresses
+        and normalize_cell_type_env_key(item.address) not in have
     )
     if extra:
         graph.data_validations = graph.data_validations + extra

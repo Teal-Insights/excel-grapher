@@ -213,8 +213,9 @@ def _write_graph_frames(graph: Any, buf: BinaryIO) -> None:
             "extracted_keys": (
                 sorted(graph.extracted_keys) if graph.extracted_keys is not None else None
             ),
-            "validations_extracted": bool(graph.validations_extracted),
-            "data_validations": tuple(graph.data_validations),
+            "data_validations": (
+                tuple(graph.data_validations) if graph.data_validations is not None else None
+            ),
             "domains_handle": _domains_handle_payload(graph),
         },
         buf,
@@ -268,9 +269,8 @@ def _read_graph_frames(buf: BinaryIO, *, version: int) -> Any:
         )
     else:
         graph.extracted_keys = None
-    graph.validations_extracted = bool(part1.get("validations_extracted", False))
     stored_validations = part1.get("data_validations")
-    graph.data_validations = tuple(stored_validations) if stored_validations else ()
+    graph.data_validations = tuple(stored_validations) if stored_validations is not None else None
     graph.sheet_bounds = None
     graph.preparsed_formulas = None
     graph.formula_shapes = None

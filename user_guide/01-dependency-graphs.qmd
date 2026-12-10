@@ -146,43 +146,44 @@ Set `include_bound_labels=False` to keep the strict target-closure file in
 clean-room mode.
 
 `create_dependency_graph` stores worksheet data validations that cover
-materialized cells on `graph.data_validations`. Inline lists and
-inclusive whole/decimal bounds are also compiled to `enum` / `between` /
-`real_between`. Other rules (`custom`, `date`, `textLength`, formula
-lists, one-sided bounds, and the rest of that table) stay as the original
-worksheet rule. `write_workbook` emits that stored set on the new file.
-Removing an entry omits the rule. A cell with no stored validation is
-written without one. Removing a node does not drop its stored validation.
+materialized cells on `graph.data_validations` (always a `tuple`, even `()`
+when none apply; manually constructed graphs default to `None`). Inline lists
+and inclusive whole/decimal bounds are also compiled to `enum` / `between` /
+`real_between`. Other rules (`custom`, `date`, `textLength`, formula lists,
+one-sided bounds, and the rest of that table) stay as the original worksheet
+rule. `write_workbook` emits that stored set in both clean-room and
+`in_place` / `template` modes: removing an entry omits the rule on disk,
+setting `graph.data_validations = ()` clears all on-graph worksheet
+validations, `remove_node` clears the vacated cell's validation (tracked via
+`extracted_keys`), and `move_node` relocates the cell's validation to the
+destination address. On a hand-built patch `DependencyGraph()` where
+`graph.data_validations is None`, `in_place` / `template` mode leaves existing
+template validations intact except on vacated cells and cells receiving
+authored constraints.
 
-Constrained inputs are written back as Excel data validations.
-`series_bindings` supplies input domains: input `enum` and `value_map`
-needles become dropdown lists (or custom formulas when a member cannot
-be an inline list), `between` / `real_between` become whole or decimal
-rules, and `greater_than` / `not_equal` become custom formulas combined
-with any numeric bounds. Integer bounds keep an `INT(cell)=cell` clause
-when folded into a custom formula so decimals stay rejected. Constants,
-outputs, and internals are not inputs, so they do not receive rules.
-Extract-time `cell_type_env` domains still apply to unbound value leaves
-when a sidecar is present; a cell covered by both sources must agree or
-write-back fails closed. Without a sidecar, value cells in
-`cell_type_env` are used alone, including when the view is a
-`ProjectionResult`. Pass `include_cell_validation=False` to omit the
-rules. An authored domain on the same cell replaces the stored worksheet
-rule. A formula longer than 255 characters, a relation partner that is
-not in the written view, or a `from_workbook` input with no cached value
-fails closed.
-
-In `in_place` / `template` mode, vacated cells always have their existing
-worksheet data validations stripped. By default
-(`graph.validations_extracted = False`), only **governed** retained cells —
-cells belonging to series in `series_bindings` or present in
-`graph.cell_type_env` (including an unconstrained `CellType` to clear a
-single cell's rule) — have existing validations split and replaced, leaving
-hand-authored workbook validations on unmentioned cells intact. Set
-`graph.validations_extracted = True` as a manual knob if you want the graph's
-validations treated as authoritative over all on-graph cells (so omitted
-entries are written as removals) until automatic workbook validation
-extraction is enabled.
+Constrained inputs are written back as Excel data validations on top of any
+stored worksheet rules. `series_bindings` supplies input domains: input `enum`
+and `value_map` needles become dropdown lists (or custom formulas when a member
+cannot be an inline list), `between` / `real_between` become whole or decimal
+rules, and `greater_than` / `not_equal` become custom formulas combined with
+any numeric bounds. Integer bounds keep an `INT(cell)=cell` clause when folded
+into a custom formula so decimals stay rejected. Constants, outputs, and
+internals are not inputs, so they do not receive authored rules. Extract-time
+`cell_type_env` domains still apply to unbound value leaves when a sidecar is
+present (unconstrained `CellType` entries do not delete worksheet validations);
+a cell covered by both sources must agree or write-back fails closed. Without a
+sidecar, value cells in `cell_type_env` are used alone, including when the view
+is a `ProjectionResult`. An authored domain on the same cell replaces the
+stored worksheet rule. By default (`bindings_validation_mode="overlay"`), bound
+series without an authored `domain` preserve any extracted worksheet
+validation; pass `bindings_validation_mode="authoritative"` to treat
+`series_bindings` as the complete validation spec for bound series cells
+(clearing validations on bound series with no `domain` while leaving unbound
+and off-closure cells intact). Pass `include_cell_validation=False` to skip
+writing validations (in `in_place` / `template` mode, vacated cells are still
+stripped while retained validations stay intact). A formula longer than 255
+characters, a relation partner that is not in the written view, or a
+`from_workbook` input with no cached value fails closed.
 
 See [Exporting standalone Python](06-export.qmd) for projection as the
 non-mutating helper shared with Python codegen.

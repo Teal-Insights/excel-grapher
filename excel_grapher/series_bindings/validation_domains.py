@@ -363,13 +363,14 @@ def _suggest(
     rows: list[tuple[tuple[int, int, int, int], ValidationDomainSuggestion]] = []
     expanded = 0
     for sheet_index, ws in enumerate(wb.worksheets):
-        sheet_wanted: set[tuple[int, int]] | None
+        sheet_wanted: tuple[tuple[int, int], ...] | None
         if wanted_by_sheet is None:
             sheet_wanted = None
         else:
-            sheet_wanted = wanted_by_sheet.get(ws.title)
-            if not sheet_wanted:
+            raw_wanted = wanted_by_sheet.get(ws.title)
+            if not raw_wanted:
                 continue
+            sheet_wanted = tuple(sorted(raw_wanted))
         for rule_index, dv in enumerate(ws.data_validations.dataValidation):
             try:
                 count = _sqref_cell_count(dv)
@@ -383,26 +384,28 @@ def _suggest(
                     raise ValueError(
                         f"Data validations cover more than {max_cells} cells; pass addresses"
                     )
+            if not cells:
+                continue
             # `multi_cell` follows the worksheet sqref, not the filtered subset.
             # A relative list over A1:A2 stays `list_formula` when the caller
             # asks only for A1.
             multi_cell = count != 1
             base = _rule(dv)
+            try:
+                rule_domain: dict[str, Any] | None = _domain_for(wb, ws, dv, multi_cell=multi_cell)
+                status: SuggestionStatus = "domain"
+                reason: UnsupportedReason | None = None
+            except _Unsupported as exc:
+                rule_domain, status, reason = None, "unsupported", exc.reason
             for row, col in cells:
                 address = normalize_cell_type_env_key(f"{ws.title}!{_coord(row, col)}")
                 if wanted is not None and address not in wanted:
                     continue
-                try:
-                    domain = _domain_for(wb, ws, dv, multi_cell=multi_cell)
-                    status: SuggestionStatus = "domain"
-                    reason: UnsupportedReason | None = None
-                except _Unsupported as exc:
-                    domain, status, reason = None, "unsupported", exc.reason
                 suggestion = ValidationDomainSuggestion(
                     address=address,
                     rule_id=f"{ws.title}#{rule_index}",
                     status=status,
-                    domain=domain,
+                    domain=_clone_domain(rule_domain),
                     allow_blank=bool(dv.allowBlank),
                     validation=base,
                     reason=reason,
@@ -410,6 +413,20 @@ def _suggest(
                 rows.append(((sheet_index, row, col, rule_index), suggestion))
     rows.sort(key=lambda item: item[0])
     return tuple(s for _, s in rows)
+
+
+def _clone_domain(domain: dict[str, Any] | None) -> dict[str, Any] | None:
+    if domain is None:
+        return None
+    out: dict[str, Any] = {}
+    for key, val in domain.items():
+        if isinstance(val, list):
+            out[key] = list(val)
+        elif isinstance(val, dict):
+            out[key] = dict(val)
+        else:
+            out[key] = val
+    return out
 
 
 def _wanted_by_sheet(
@@ -434,13 +451,13 @@ def _sqref_cell_count(dv: DataValidation) -> int:
     return total
 
 
-def _sqref_hits(dv: DataValidation, wanted: set[tuple[int, int]]) -> list[tuple[int, int]]:
+def _sqref_hits(dv: DataValidation, wanted: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
     """Return `wanted` cells covered by `dv`, without expanding the sqref."""
     if dv.sqref is None or not wanted:
         return []
     areas = list(dv.sqref.ranges)
     hits: list[tuple[int, int]] = []
-    for row, col in sorted(wanted):
+    for row, col in wanted:
         if any(
             area.min_row <= row <= area.max_row and area.min_col <= col <= area.max_col
             for area in areas

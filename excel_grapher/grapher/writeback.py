@@ -89,6 +89,8 @@ _3D_UNQUOTED_REF_RE = re.compile(
 if TYPE_CHECKING:
     from excel_grapher.series_bindings.types import WorkbookSeriesBindings
 
+    from .cell_validation import BindingsValidationMode
+
 
 def write_workbook(
     graph: GraphReadView,
@@ -105,6 +107,7 @@ def write_workbook(
     bindings_workbook: Path | str | None = None,
     include_bound_labels: bool = True,
     include_cell_validation: bool = True,
+    bindings_validation_mode: BindingsValidationMode = "overlay",
 ) -> None:
     """Write `graph` to a new `.xlsx` or patch an existing workbook at `destination`.
 
@@ -220,29 +223,37 @@ def write_workbook(
             static deps are not already in the view or bound labels are
             refused. The original graph is not mutated.
         include_cell_validation: If True (default), write `data_validations`
-            stored on the graph (clean-room mode) and Excel data validations
-            for constrained inputs. Stored rules are the worksheet rules
-            extracted for materialized cells; removing one omits it. With
+            stored on the graph and Excel data validations for constrained
+            inputs. Stored rules are the worksheet rules extracted for
+            materialized cells; removing one omits it in both clean-room and
+            patch modes, and setting `graph.data_validations = ()` clears all
+            on-graph worksheet rules. When `graph.data_validations` is `None`
+            (for example, on a hand-built patch `DependencyGraph()`), patch
+            mode preserves existing template validations except on vacated
+            cells and cells receiving authored constraints. With
             `series_bindings`, authored rules come from input-series `enum`,
             `between`, `real_between`, `from_workbook`, `value_map` needles,
-            and `relations`, unioned with `cell_type_env` domains on unbound
-            value leaves (conflicts fail closed). An authored rule replaces a
-            stored worksheet rule on the same cell. Constants, outputs, and
-            internals are skipped. Without bindings, value cells in
-            `cell_type_env` (including a projection's projected graph) are
-            used for that authored layer. Enum members that cannot form an
-            inline list fall back to a custom formula. Formulas longer than
-            255 characters, relation partners missing from the written view,
-            and `from_workbook` inputs with no cached value fail closed. In
-            patch mode, vacated cells always have their validations stripped.
-            When `graph.validations_extracted` is False (default), only
-            governed retained cells (cells belonging to `series_bindings`
-            series or present in `graph.cell_type_env`) have existing
-            validation ranges split and replaced, preserving hand-authored
-            workbook validations on unmentioned cells. Set
-            `graph.validations_extracted = True` to treat the graph's
-            validations as authoritative over all on-graph cells so omitted
-            entries are written as removals.
+            and `relations`, unioned with constrained `cell_type_env` domains
+            on unbound value leaves (conflicts fail closed; unconstrained
+            `CellType` entries do not delete validations). An authored rule
+            replaces a stored worksheet rule on the same cell. Constants,
+            outputs, and internals are skipped from authored constraints.
+            Enum members that cannot form an inline list fall back to a custom
+            formula. Formulas longer than 255 characters, relation partners
+            missing from the written view, and `from_workbook` inputs with no
+            cached value fail closed. Set `include_cell_validation=False` to
+            skip writing validations (patch mode still strips vacated cells
+            while preserving retained validations).
+        bindings_validation_mode: How `series_bindings` interacts with
+            existing/stored worksheet validations on bound series cells.
+            `'overlay'` (default) only replaces validations on cells where
+            `series_bindings` declares an authored constraint, preserving
+            worksheet validations on bound series without a `domain`.
+            `'authoritative'` treats `series_bindings` as the complete
+            validation spec for every cell in a bound series (clearing stored
+            or existing worksheet validations when a bound series has no
+            `domain`, while leaving unbound and off-closure cells intact);
+            requires `series_bindings`.
 
     Raises:
         FileNotFoundError: If `in_place=True` and `destination` does not exist,
@@ -257,6 +268,12 @@ def write_workbook(
     dest = Path(destination)
     style = FormulaStyle(formula_style)
     shared_mode = parse_shared_formulas_mode(shared_formulas)
+    from .cell_validation import parse_bindings_validation_mode
+
+    validation_mode = parse_bindings_validation_mode(
+        bindings_validation_mode,
+        series_bindings=series_bindings,
+    )
     base_path = _resolve_base_workbook(
         dest, in_place=in_place, template=template, overwrite=overwrite
     )
@@ -324,6 +341,7 @@ def write_workbook(
             include_cell_validation=include_cell_validation,
             series_bindings=series_bindings,
             bindings_workbook=effective_bindings_wb,
+            bindings_validation_mode=validation_mode,
         )
         return
 
@@ -337,6 +355,7 @@ def write_workbook(
         include_cell_validation=include_cell_validation,
         series_bindings=series_bindings,
         bindings_workbook=effective_bindings_wb,
+        bindings_validation_mode=validation_mode,
         bound_label_planned_keys=bound_label_planned_keys,
         preserved_bound_label_keys=preserved_bound_label_keys,
     )
@@ -394,6 +413,7 @@ def _write_clean_workbook(
     include_cell_validation: bool,
     series_bindings: WorkbookSeriesBindings | None,
     bindings_workbook: Path | str | None,
+    bindings_validation_mode: BindingsValidationMode = "overlay",
 ) -> None:
     sheet_names = _ordered_sheet_names(
         graph,
@@ -414,6 +434,7 @@ def _write_clean_workbook(
                 planned=planned,
                 series_bindings=series_bindings,
                 bindings_workbook=bindings_workbook,
+                bindings_validation_mode=bindings_validation_mode,
             )
         for name, attr_text in planned_names:
             wb.defined_names.add(DefinedName(name=name, attr_text=attr_text))
@@ -648,12 +669,13 @@ def _write_patched_workbook(
     include_cell_validation: bool,
     series_bindings: WorkbookSeriesBindings | None,
     bindings_workbook: Path | str | None,
+    bindings_validation_mode: BindingsValidationMode = "overlay",
     bound_label_planned_keys: frozenset[str] = frozenset(),
     preserved_bound_label_keys: frozenset[str] = frozenset(),
 ) -> None:
     from .cell_validation import (
-        apply_constrained_input_validations,
-        governed_validation_coords,
+        apply_workbook_cell_validations,
+        patch_strip_validation_coords,
         strip_validation_coords,
     )
 
@@ -722,7 +744,7 @@ def _write_patched_workbook(
             sheets[sheet_name][coord] = value
 
         strip_by_sheet: dict[str, set[str]] = defaultdict(set)
-        if include_cell_validation and getattr(graph, "validations_extracted", False):
+        if include_cell_validation and graph.data_validations is not None:
             for vkey in baseline_owned_keys | planned_keys:
                 v_sheet, v_coord = parse_address(vkey)
                 strip_by_sheet[v_sheet].add(v_coord)
@@ -731,22 +753,24 @@ def _write_patched_workbook(
                 v_sheet, v_coord = parse_address(vkey)
                 strip_by_sheet[v_sheet].add(v_coord)
             if include_cell_validation:
-                for g_sheet, g_coords in governed_validation_coords(
+                for g_sheet, g_coords in patch_strip_validation_coords(
                     graph,
                     planned=planned,
                     series_bindings=series_bindings,
                     bindings_workbook=bindings_workbook,
+                    bindings_validation_mode=bindings_validation_mode,
                 ).items():
                     strip_by_sheet[g_sheet].update(g_coords)
         strip_validation_coords(sheets, strip_by_sheet)
 
         if include_cell_validation:
-            apply_constrained_input_validations(
+            apply_workbook_cell_validations(
                 sheets,
                 graph,
                 planned=planned,
                 series_bindings=series_bindings,
                 bindings_workbook=bindings_workbook,
+                bindings_validation_mode=bindings_validation_mode,
             )
 
         if include_defined_names:
