@@ -120,7 +120,11 @@ def write_workbook(
       writes a brand-new `.xlsx` containing only sheets and cells from the
       view (plus optional bound labels). Styles, charts, VBA, and cells
       outside the view are omitted. Vacated `move_node` addresses are simply
-      absent; there is no template to clear.
+      absent; there is no template to clear. When `include_cell_validation` is
+      True (default), `graph.data_validations` are written for cells in the
+      view (compiled and unsupported rules are both emitted from the stored
+      worksheet rule; authored input-series domains and `cell_type_env`
+      constraints win on the same cell).
     - **In-place / template patch** (`in_place=True` or `template=...`):
       loads the existing `.xlsx` / `.xlsm` (`destination` when `in_place=True`,
       or `template` otherwise), preserves styles, number formats, merged
@@ -215,22 +219,30 @@ def write_workbook(
             attribute source cells missing from `graph`. Formula labels whose
             static deps are not already in the view or bound labels are
             refused. The original graph is not mutated.
-        include_cell_validation: If True (default), write Excel data
-            validations for constrained inputs. With `series_bindings`, rules
-            come from input-series `enum`, `between`, `real_between`,
-            `from_workbook`, `value_map` needles, and `relations`, unioned
-            with `cell_type_env` domains on unbound value leaves (conflicts
-            fail closed). Constants, outputs, and internals are skipped.
-            Without bindings, value cells in `cell_type_env` (including a
-            projection's projected graph) are used. In patch mode, vacated
-            cells always have their validations stripped. When
-            `graph.validations_extracted` is False (default), only governed
-            retained cells (cells belonging to `series_bindings` series or
-            present in `graph.cell_type_env`) have existing validation ranges
-            split and replaced, preserving hand-authored workbook validations
-            on unmentioned cells. Set `graph.validations_extracted = True` to
-            treat the graph's validations as authoritative over all on-graph
-            cells so omitted entries are written as removals.
+        include_cell_validation: If True (default), write `data_validations`
+            stored on the graph (clean-room mode) and Excel data validations
+            for constrained inputs. Stored rules are the worksheet rules
+            extracted for materialized cells; removing one omits it. With
+            `series_bindings`, authored rules come from input-series `enum`,
+            `between`, `real_between`, `from_workbook`, `value_map` needles,
+            and `relations`, unioned with `cell_type_env` domains on unbound
+            value leaves (conflicts fail closed). An authored rule replaces a
+            stored worksheet rule on the same cell. Constants, outputs, and
+            internals are skipped. Without bindings, value cells in
+            `cell_type_env` (including a projection's projected graph) are
+            used for that authored layer. Enum members that cannot form an
+            inline list fall back to a custom formula. Formulas longer than
+            255 characters, relation partners missing from the written view,
+            and `from_workbook` inputs with no cached value fail closed. In
+            patch mode, vacated cells always have their validations stripped.
+            When `graph.validations_extracted` is False (default), only
+            governed retained cells (cells belonging to `series_bindings`
+            series or present in `graph.cell_type_env`) have existing
+            validation ranges split and replaced, preserving hand-authored
+            workbook validations on unmentioned cells. Set
+            `graph.validations_extracted = True` to treat the graph's
+            validations as authoritative over all on-graph cells so omitted
+            entries are written as removals.
 
     Raises:
         FileNotFoundError: If `in_place=True` and `destination` does not exist,
@@ -394,9 +406,9 @@ def _write_clean_workbook(
         for sheet_name, coord, value in planned:
             sheets[sheet_name][coord] = value
         if include_cell_validation:
-            from .cell_validation import apply_constrained_input_validations
+            from .cell_validation import apply_workbook_cell_validations
 
-            apply_constrained_input_validations(
+            apply_workbook_cell_validations(
                 sheets,
                 graph,
                 planned=planned,
