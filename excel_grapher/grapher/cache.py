@@ -19,7 +19,7 @@ from .guard import And, Arith, CellRef, Compare, GuardExpr, Neg, Not, Or, intern
 from .guard import Literal as GuardLiteral
 from .node import Node, NodeKey
 
-# 11: persist `extracted_keys` for in-place write-back vacated-cell tracking.
+# 11: persist `extracted_keys` and `validations_extracted` for in-place write-back.
 # 9: persist `is_array_formula` / `array_formula_ref` for CSE and spill write-back.
 # 8: drop stored `normalized_formula`; strings are derived via `render_formula`.
 # 7: interned `formula_asts` pool as encoded trees; nodes store `formula_ast_id`.
@@ -471,6 +471,7 @@ def dependency_graph_to_json(graph: DependencyGraph) -> dict[str, Any]:
         "extracted_keys": (
             sorted(graph.extracted_keys) if graph.extracted_keys is not None else None
         ),
+        "validations_extracted": graph.validations_extracted,
         "formula_asts": formula_asts,
         "domains_handle": _json_domains_handle(graph),
     }
@@ -497,6 +498,10 @@ def dependency_graph_from_json(payload: dict[str, Any]) -> DependencyGraph:
         ):
             raise TypeError("extracted_keys must be list[str] or null")
         g.extracted_keys = frozenset(cast(list[NodeKey], extracted_keys))
+    validations_extracted = payload.get("validations_extracted", False)
+    if not isinstance(validations_extracted, bool):
+        raise TypeError("validations_extracted must be bool")
+    g.validations_extracted = validations_extracted
     if leaf_cls is not None:
         if not isinstance(leaf_cls, dict) or not all(
             isinstance(k, str) and isinstance(v, str) for k, v in leaf_cls.items()

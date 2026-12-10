@@ -11,6 +11,7 @@ from fastpyxl.workbook.defined_name import DefinedName
 from fastpyxl.worksheet.datavalidation import DataValidation
 from fastpyxl.worksheet.formula import ArrayFormula
 
+from excel_grapher.core.cell_types import CellKind, CellType, RealIntervalDomain
 from excel_grapher.core.formula_ast import parse_preserving_axes
 from excel_grapher.exporter.projection import IdentityTransitCompression
 from excel_grapher.grapher import (
@@ -662,5 +663,339 @@ def test_in_place_shared_formulas_coexist_with_off_closure_shared_formulas(
         assert ws_after["B3"].value == "=A3*2"
         assert ws_after["D1"].value == "=A1+10"
         assert ws_after["D2"].value == "=A2+10"
+    finally:
+        wb_after.close()
+
+
+def test_validations_extracted_defaults_false_and_persists_across_copy_projection_and_caches(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "chain.xlsx"
+    _write_chain_workbook(source)
+
+    assert DependencyGraph().validations_extracted is False
+
+    targets = ["Sheet1!C1"]
+    graph = create_dependency_graph(source, targets, capture_dependency_provenance=True)
+    assert graph.validations_extracted is False
+
+    graph.validations_extracted = True
+    assert graph.copy().validations_extracted is True
+
+    projection = IdentityTransitCompression().project(graph)
+    assert projection.validations_extracted is True
+
+    cache_path = tmp_path / "graph.json"
+    meta = build_graph_cache_meta(source, targets)
+    save_graph_cache(cache_path, graph, meta)
+    from_json = try_load_graph_cache(cache_path, expected_meta=meta)
+    assert from_json is not None
+    assert from_json.validations_extracted is True
+
+    pkl_path = tmp_path / "graph.pkl"
+    dump_graph(graph, pkl_path)
+    from_pkl = load_graph(pkl_path)
+    assert from_pkl.validations_extracted is True
+
+
+def test_in_place_preserves_ungoverned_validations_by_default_and_strips_vacated(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "preserve_dv.xlsx"
+    wb = fastpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Sheet1"
+    ws["A1"] = 5
+    ws["B1"] = "Yes"
+    ws["C1"] = 10
+    ws["D1"] = '=IF(B1="Yes",A1+C1,0)'
+    ws.add_data_validation(
+        DataValidation(
+            type="decimal",
+            operator="between",
+            formula1="0",
+            formula2="100",
+            sqref="A1",
+        )
+    )
+    ws.add_data_validation(DataValidation(type="list", formula1='"Yes,No"', sqref="B1"))
+    ws.add_data_validation(
+        DataValidation(
+            type="whole",
+            operator="between",
+            formula1="1",
+            formula2="50",
+            sqref="C1",
+        )
+    )
+    wb.save(path)
+    wb.close()
+
+    graph = create_dependency_graph(path, ["Sheet1!D1"])
+    graph.set_node_value("Sheet1!A1", 8)
+    graph.move_node("Sheet1!C1", "Sheet1!C3")
+    write_workbook(graph, path, in_place=True)
+
+    wb_after = fastpyxl.load_workbook(path)
+    try:
+        ws_after = wb_after["Sheet1"]
+        assert ws_after["A1"].value == 8
+        assert ws_after["C1"].value is None
+        assert ws_after["C3"].value == 10
+        sqrefs = {
+            str(dv.sqref): (dv.type, dv.formula1, dv.formula2)
+            for dv in ws_after.data_validations.dataValidation
+        }
+        # Retained ungoverned A1 and B1 keep their hand-authored validations; vacated C1 is stripped.
+        assert sqrefs == {
+            "A1": ("decimal", "0", "100"),
+            "B1": ("list", '"Yes,No"', None),
+        }
+    finally:
+        wb_after.close()
+
+
+def test_in_place_sparse_cell_type_env_only_reconciles_governed_cells(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "sparse_env.xlsx"
+    wb = fastpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Sheet1"
+    ws["A1"] = 5.0
+    ws["B1"] = "Yes"
+    ws["C1"] = 10.0
+    ws["D1"] = '=IF(B1="Yes",A1+C1,0)'
+    ws.add_data_validation(
+        DataValidation(
+            type="decimal",
+            operator="between",
+            formula1="0",
+            formula2="100",
+            sqref="A1",
+        )
+    )
+    ws.add_data_validation(DataValidation(type="list", formula1='"Yes,No"', sqref="B1"))
+    ws.add_data_validation(
+        DataValidation(
+            type="decimal",
+            operator="between",
+            formula1="1",
+            formula2="50",
+            sqref="C1",
+        )
+    )
+    wb.save(path)
+    wb.close()
+
+    graph = create_dependency_graph(path, ["Sheet1!D1"])
+    # Sparse cell_type_env: update A1, explicitly clear C1 via unconstrained CellType, leave B1 unmentioned.
+    graph.cell_type_env = {
+        "Sheet1!A1": CellType(
+            kind=CellKind.NUMBER,
+            real_interval=RealIntervalDomain(min=1.0, max=20.0),
+        ),
+        "Sheet1!C1": CellType(kind=CellKind.NUMBER),
+    }
+    write_workbook(graph, path, in_place=True)
+
+    wb_after = fastpyxl.load_workbook(path)
+    try:
+        ws_after = wb_after["Sheet1"]
+        sqrefs = {
+            str(dv.sqref): (dv.type, dv.formula1, dv.formula2)
+            for dv in ws_after.data_validations.dataValidation
+        }
+        assert sqrefs == {
+            "A1": ("decimal", "1", "20"),
+            "B1": ("list", '"Yes,No"', None),
+        }
+    finally:
+        wb_after.close()
+
+
+def test_in_place_series_bindings_reconciles_bound_series_and_preserves_unbound_in_closure(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "bindings_governed.xlsx"
+    wb = fastpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Sheet1"
+    ws["A1"] = 5.0
+    ws["A2"] = 6.0
+    ws["A3"] = 7.0
+    ws["B1"] = "Yes"
+    ws["C1"] = '=IF(B1="Yes",A1*2,0)'
+    ws.add_data_validation(
+        DataValidation(
+            type="decimal",
+            operator="between",
+            formula1="0",
+            formula2="100",
+            sqref="A1:A3",
+        )
+    )
+    ws.add_data_validation(DataValidation(type="list", formula1='"Yes,No"', sqref="B1"))
+    wb.save(path)
+    wb.close()
+
+    def _bindings(*, with_domain: bool):
+        rate_series: dict[str, object] = {
+            "id": "rate",
+            "sheet": "Sheet1",
+            "data_range": "Sheet1!A1",
+            "layout": "scalar",
+            "input": {},
+            "structure": {
+                "measure": {
+                    "concept": "OBS_VALUE",
+                    "dtype": "float",
+                    "bind": {"kind": "data_cell", "read": "float"},
+                },
+                "dimensions": [],
+            },
+            "key": [],
+        }
+        if with_domain:
+            rate_series["domain"] = {"real_between": {"min": 1.0, "max": 20.0}}
+        return validate_bindings_document(
+            {
+                "schema_version": "1.21.0",
+                "series": [
+                    rate_series,
+                    {
+                        "id": "out",
+                        "sheet": "Sheet1",
+                        "data_range": "Sheet1!C1",
+                        "layout": "scalar",
+                        "output": {"compute": {"name": "compute_out"}},
+                        "structure": {
+                            "measure": {
+                                "concept": "OBS_VALUE",
+                                "dtype": "float",
+                                "bind": {"kind": "data_cell", "read": "float"},
+                            },
+                            "dimensions": [],
+                        },
+                        "key": [],
+                    },
+                ],
+            }
+        )
+
+    # First save: bound A1 gets 1..20; off-closure A2:A3 stays 0..100; unbound in-closure B1 stays Yes/No.
+    g1 = create_dependency_graph(path, ["Sheet1!C1"], load_values=True)
+    write_workbook(g1, path, in_place=True, series_bindings=_bindings(with_domain=True))
+
+    wb_mid = fastpyxl.load_workbook(path)
+    try:
+        sqrefs_mid = {
+            str(dv.sqref): (dv.type, dv.formula1, dv.formula2)
+            for dv in wb_mid["Sheet1"].data_validations.dataValidation
+        }
+        assert sqrefs_mid == {
+            "A2:A3": ("decimal", "0", "100"),
+            "A1": ("decimal", "1", "20"),
+            "B1": ("list", '"Yes,No"', None),
+        }
+    finally:
+        wb_mid.close()
+
+    # Second save: removing domain from bound input series clears A1's validation while keeping A2:A3 and B1.
+    g2 = create_dependency_graph(path, ["Sheet1!C1"], load_values=True)
+    write_workbook(g2, path, in_place=True, series_bindings=_bindings(with_domain=False))
+
+    wb_after = fastpyxl.load_workbook(path)
+    try:
+        sqrefs_after = {
+            str(dv.sqref): (dv.type, dv.formula1, dv.formula2)
+            for dv in wb_after["Sheet1"].data_validations.dataValidation
+        }
+        assert sqrefs_after == {
+            "A2:A3": ("decimal", "0", "100"),
+            "B1": ("list", '"Yes,No"', None),
+        }
+    finally:
+        wb_after.close()
+
+
+def test_in_place_validations_extracted_true_treats_graph_as_authoritative(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "authoritative_dv.xlsx"
+    wb = fastpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Sheet1"
+    ws["A1"] = 5.0
+    ws["B1"] = "Yes"
+    ws["C1"] = '=IF(B1="Yes",A1*2,0)'
+    ws["Z9"] = 3
+    ws.add_data_validation(
+        DataValidation(
+            type="decimal",
+            operator="between",
+            formula1="0",
+            formula2="100",
+            sqref="A1",
+        )
+    )
+    ws.add_data_validation(DataValidation(type="list", formula1='"Yes,No"', sqref="B1"))
+    ws.add_data_validation(
+        DataValidation(
+            type="whole",
+            operator="between",
+            formula1="1",
+            formula2="10",
+            sqref="Z9",
+        )
+    )
+    wb.save(path)
+    wb.close()
+
+    # With include_cell_validation=False, even validations_extracted=True preserves retained validations.
+    g_opt_out = create_dependency_graph(path, ["Sheet1!C1"])
+    g_opt_out.validations_extracted = True
+    write_workbook(g_opt_out, path, in_place=True, include_cell_validation=False)
+
+    wb_opt_out = fastpyxl.load_workbook(path)
+    try:
+        sqrefs_opt_out = {
+            str(dv.sqref): (dv.type, dv.formula1, dv.formula2)
+            for dv in wb_opt_out["Sheet1"].data_validations.dataValidation
+        }
+        assert sqrefs_opt_out == {
+            "A1": ("decimal", "0", "100"),
+            "B1": ("list", '"Yes,No"', None),
+            "Z9": ("whole", "1", "10"),
+        }
+    finally:
+        wb_opt_out.close()
+
+    # With include_cell_validation=True and validations_extracted=True, omitting B1 removes its rule;
+    # off-closure Z9 stays intact.
+    g_auth = create_dependency_graph(path, ["Sheet1!C1"])
+    g_auth.validations_extracted = True
+    g_auth.cell_type_env = {
+        "Sheet1!A1": CellType(
+            kind=CellKind.NUMBER,
+            real_interval=RealIntervalDomain(min=1.0, max=20.0),
+        ),
+    }
+    write_workbook(g_auth, path, in_place=True)
+
+    wb_after = fastpyxl.load_workbook(path)
+    try:
+        sqrefs_after = {
+            str(dv.sqref): (dv.type, dv.formula1, dv.formula2)
+            for dv in wb_after["Sheet1"].data_validations.dataValidation
+        }
+        assert sqrefs_after == {
+            "A1": ("decimal", "1", "20"),
+            "Z9": ("whole", "1", "10"),
+        }
     finally:
         wb_after.close()

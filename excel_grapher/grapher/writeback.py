@@ -156,9 +156,15 @@ def write_workbook(
             set, include `row_label` / `column_header` / `kind: cell` /
             attribute source cells missing from `graph`.
         include_cell_validation: If True (default), write Excel data
-            validations for constrained inputs. In patch mode, existing
-            validation ranges on rewritten or vacated cells are split and
-            replaced without duplicating rules.
+            validations for constrained inputs. In patch mode, vacated cells
+            always have their validations stripped. When
+            `graph.validations_extracted` is False (default), only governed
+            retained cells (cells belonging to `series_bindings` series or
+            present in `graph.cell_type_env`) have existing validation ranges
+            split and replaced, preserving hand-authored workbook validations
+            on unmentioned cells. Set `graph.validations_extracted = True` to
+            treat the graph's validations as authoritative over all on-graph
+            cells so omitted entries are written as removals.
 
     Raises:
         FileNotFoundError: If `in_place=True` and `destination` does not exist,
@@ -378,7 +384,11 @@ def _write_patched_workbook(
     series_bindings: WorkbookSeriesBindings | None,
     bindings_workbook: Path | str | None,
 ) -> None:
-    from .cell_validation import apply_constrained_input_validations, strip_validation_coords
+    from .cell_validation import (
+        apply_constrained_input_validations,
+        governed_validation_coords,
+        strip_validation_coords,
+    )
 
     keep_vba = base_path.suffix.lower() == ".xlsm"
     wb = load_workbook(base_path, data_only=False, keep_vba=keep_vba)
@@ -498,13 +508,23 @@ def _write_patched_workbook(
         for sheet_name, coord, value in planned:
             sheets[sheet_name][coord] = value
 
-        validation_strip_keys = (
-            baseline_owned_keys | planned_keys if include_cell_validation else cells_to_clear
-        )
         strip_by_sheet: dict[str, set[str]] = defaultdict(set)
-        for vkey in validation_strip_keys:
-            v_sheet, v_coord = parse_address(vkey)
-            strip_by_sheet[v_sheet].add(v_coord)
+        if include_cell_validation and getattr(graph, "validations_extracted", False):
+            for vkey in baseline_owned_keys | planned_keys:
+                v_sheet, v_coord = parse_address(vkey)
+                strip_by_sheet[v_sheet].add(v_coord)
+        else:
+            for vkey in cells_to_clear:
+                v_sheet, v_coord = parse_address(vkey)
+                strip_by_sheet[v_sheet].add(v_coord)
+            if include_cell_validation:
+                for g_sheet, g_coords in governed_validation_coords(
+                    graph,
+                    planned=planned,
+                    series_bindings=series_bindings,
+                    bindings_workbook=bindings_workbook,
+                ).items():
+                    strip_by_sheet[g_sheet].update(g_coords)
         strip_validation_coords(sheets, strip_by_sheet)
 
         if include_cell_validation:
