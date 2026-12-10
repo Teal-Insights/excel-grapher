@@ -162,6 +162,18 @@ rules. A formula longer than 255 characters, a relation partner that is
 not in the written view, or a `from_workbook` input with no cached value
 fails closed.
 
+In `in_place` / `template` mode, vacated cells always have their existing
+worksheet data validations stripped. By default
+(`graph.validations_extracted = False`), only **governed** retained cells —
+cells belonging to series in `series_bindings` or present in
+`graph.cell_type_env` (including an unconstrained `CellType` to clear a
+single cell's rule) — have existing validations split and replaced, leaving
+hand-authored workbook validations on unmentioned cells intact. Set
+`graph.validations_extracted = True` as a manual knob if you want the graph's
+validations treated as authoritative over all on-graph cells (so omitted
+entries are written as removals) until automatic workbook validation
+extraction is enabled.
+
 See [Exporting standalone Python](06-export.qmd) for projection as the
 non-mutating helper shared with Python codegen.
 

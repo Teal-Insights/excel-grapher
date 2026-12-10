@@ -507,6 +507,10 @@ class ProjectionResult:
             return self.original_graph.extracted_keys
         return frozenset(self.original_graph)
 
+    @property
+    def validations_extracted(self) -> bool:
+        return self.projected_graph.validations_extracted
+
     def __contains__(self, key: NodeKey) -> bool:
         return key in self.projected_graph
 

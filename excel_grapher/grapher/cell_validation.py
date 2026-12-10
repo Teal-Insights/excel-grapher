@@ -201,6 +201,78 @@ def _subtract_points_from_rect(
     return rects
 
 
+def governed_validation_coords(
+    graph: GraphReadView,
+    *,
+    planned: Sequence[tuple[str, str, object]],
+    series_bindings: WorkbookSeriesBindings | None,
+    bindings_workbook: Path | str | None,
+) -> dict[str, set[str]]:
+    """Return `(sheet -> coords)` among `planned` governed for validation write-back.
+
+    Used by in-place / template `write_workbook` when
+    `graph.validations_extracted` is False so only governed cells have their
+    existing worksheet data validations stripped and reconciled, preserving
+    hand-authored validations on unmentioned cells.
+
+    A cell in `planned` is governed when either:
+
+    - It belongs to a series declared in `series_bindings` (so adding, editing,
+      or removing a series `domain`, or changing direction from input to
+      constant/output, reconciles cleanly), or
+    - It has an entry in `graph.cell_type_env` (including an unconstrained
+      `CellType`, which acts as an explicit per-cell removal).
+
+    Args:
+        graph: Read view being written.
+        planned: Cells this write will persist, as `(sheet, coord, value)`.
+        series_bindings: Optional bindings sidecar governing bound series cells.
+        bindings_workbook: Workbook the sidecar describes.
+
+    Returns:
+        Mapping from sheet title to A1 cell coordinates governed by the graph
+        or sidecar.
+    """
+    written = {
+        normalize_cell_type_env_key(f"{sheet}!{coord}"): (sheet, coord)
+        for sheet, coord, _value in planned
+    }
+    governed: dict[str, set[str]] = defaultdict(set)
+
+    if series_bindings is not None:
+        for series in series_bindings["series"]:
+            if not isinstance(series, dict):
+                continue
+            for address in expand_bound_series_addresses(
+                series,
+                workbook=bindings_workbook,
+                named_ranges=graph.named_ranges,
+                named_range_ranges=graph.named_range_ranges,
+            ):
+                norm = normalize_cell_type_env_key(address)
+                target = written.get(norm)
+                if target is not None:
+                    governed[target[0]].add(target[1])
+
+    env = _cell_type_env(graph)
+    if env is not None:
+        for key in graph:
+            node = graph.get_node(key)
+            if node is None:
+                continue
+            try:
+                norm = normalize_cell_type_env_key(str(key))
+            except (IndexError, ValueError):
+                continue
+            target = written.get(norm)
+            if target is None:
+                continue
+            if _lookup_cell_type(env, norm) is not None:
+                governed[target[0]].add(target[1])
+
+    return governed
+
+
 def _constraint_cells(
     graph: GraphReadView,
     *,

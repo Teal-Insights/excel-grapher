@@ -165,6 +165,7 @@ class GraphReadView(Protocol):
     named_ranges: dict[str, tuple[str, str]] | None
     named_range_ranges: dict[str, tuple[str, str, str]] | None
     extracted_keys: frozenset[NodeKey] | None
+    validations_extracted: bool
 
     def __contains__(self, key: NodeKey) -> bool: ...
 
@@ -279,6 +280,14 @@ class DependencyGraph:
     # cells). Used by in-place `write_workbook` to distinguish vacated cells
     # from unextracted workbook cells.
     extracted_keys: frozenset[NodeKey] | None = field(default=None, repr=False, compare=False)
+    # Whether worksheet data validations were extracted onto this graph.
+    # When False (default), in-place / template `write_workbook` strips only
+    # vacated cells plus governed cells (`series_bindings` series cells and
+    # keys in `cell_type_env`), preserving hand-authored workbook validations
+    # on unmentioned cells. Set True manually (or via future workbook
+    # validation extraction) to treat the graph's validations as authoritative
+    # over all on-graph cells so missing entries are written as removals.
+    validations_extracted: bool = field(default=False, repr=False, compare=False)
     # Bumped by `set_node_value` so FormulaEvaluator can skip a full leaf poll
     # when no durable value write has happened since the last eager scan.
     _value_generation: int = field(default=0, repr=False, compare=False)
@@ -352,6 +361,7 @@ class DependencyGraph:
             cloned.domains = None
         cloned._domains_handle = self._domains_handle
         cloned.extracted_keys = self.extracted_keys
+        cloned.validations_extracted = self.validations_extracted
         cloned._value_generation = self._value_generation
         return cloned
 
