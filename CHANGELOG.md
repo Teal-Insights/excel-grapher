@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v24.3.0 (2026-12-10)
+
+### Features
+
+- **grapher**: Store extracted data validations on the graph
+  ([`4b47d2d`](https://github.com/Teal-Insights/excel-grapher/commit/4b47d2d883d157cb8bff2cb32fb8f88dd9420a71))
+
+
 ## v24.2.0 (2026-12-10)
 
 ### Bug Fixes

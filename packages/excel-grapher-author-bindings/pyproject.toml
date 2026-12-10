@@ -1,6 +1,6 @@
 [project]
 name = "excel-grapher-author-bindings"
-version = "24.2.0"
+version = "24.3.0"
 description = "Agent skill for authoring excel-grapher series-binding sidecars"
 readme = "README.md"
 license = "MIT"
