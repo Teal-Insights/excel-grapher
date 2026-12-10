@@ -4,7 +4,7 @@ import gzip
 import hashlib
 import importlib.metadata
 import json
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal, TypedDict, cast
@@ -412,6 +412,8 @@ def _domain_value_to_json(value: Any) -> Any:
         return {"__t__": "date", "v": value.isoformat()}
     if isinstance(value, time):
         return {"__t__": "time", "v": value.isoformat()}
+    if isinstance(value, timedelta):
+        return {"__t__": "timedelta", "v": [value.days, value.seconds, value.microseconds]}
     raise TypeError(f"Unsupported validation domain value type for JSON cache: {type(value)!r}")
 
 
@@ -419,6 +421,14 @@ def _domain_value_from_json(value: Any) -> Any:
     if isinstance(value, dict) and "__t__" in value:
         tag = value.get("__t__")
         raw = value.get("v")
+        if tag == "timedelta":
+            if (
+                not isinstance(raw, list)
+                or len(raw) != 3
+                or not all(isinstance(part, int) and not isinstance(part, bool) for part in raw)
+            ):
+                raise TypeError("validation domain timedelta payload must be [days, seconds, us]")
+            return timedelta(days=raw[0], seconds=raw[1], microseconds=raw[2])
         if not isinstance(raw, str):
             raise TypeError(f"validation domain {tag} payload must be str")
         if tag == "datetime":
@@ -513,8 +523,12 @@ def _suggestions_from_json(payload: object) -> tuple[Any, ...] | None:
             raise TypeError("data validation domain must be an object or null")
         if status == "domain" and domain is None:
             raise TypeError("data validation with status='domain' requires a domain object")
+        if status == "domain" and reason is not None:
+            raise TypeError("data validation with status='domain' must have null reason")
         if status == "unsupported" and domain is not None:
             raise TypeError("data validation with status='unsupported' must have null domain")
+        if status == "unsupported" and reason is None:
+            raise TypeError("data validation with status='unsupported' requires a reason")
         if reason is not None and reason not in UNSUPPORTED_REASONS:
             raise TypeError(f"unknown data validation reason {reason!r}")
         if not isinstance(rule, dict):

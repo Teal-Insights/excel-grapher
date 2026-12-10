@@ -299,14 +299,13 @@ def _merge_extracted_validations(
     if not new_addresses:
         return
     have = {normalize_cell_type_env_key(item.address) for item in graph.data_validations}
-    extra = tuple(
-        item
-        for item in extracted.data_validations
-        if normalize_cell_type_env_key(item.address) in new_addresses
-        and normalize_cell_type_env_key(item.address) not in have
-    )
-    if extra:
-        graph.data_validations = graph.data_validations + extra
+    extra_items = []
+    for item in extracted.data_validations:
+        addr = normalize_cell_type_env_key(item.address)
+        if addr in new_addresses and addr not in have:
+            extra_items.append(item)
+    if extra_items:
+        graph.data_validations = graph.data_validations + tuple(extra_items)
 
 
 def _graph_only_edges(

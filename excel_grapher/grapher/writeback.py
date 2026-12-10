@@ -675,7 +675,7 @@ def _write_patched_workbook(
 ) -> None:
     from .cell_validation import (
         apply_workbook_cell_validations,
-        patch_strip_validation_coords,
+        plan_workbook_cell_validations,
         strip_validation_coords,
     )
 
@@ -743,27 +743,38 @@ def _write_patched_workbook(
         for sheet_name, coord, value in planned:
             sheets[sheet_name][coord] = value
 
+        validation_plan = (
+            plan_workbook_cell_validations(
+                graph,
+                planned=planned,
+                series_bindings=series_bindings,
+                bindings_workbook=bindings_workbook,
+                bindings_validation_mode=bindings_validation_mode,
+            )
+            if include_cell_validation
+            else None
+        )
+
         strip_by_sheet: dict[str, set[str]] = defaultdict(set)
-        if include_cell_validation and graph.data_validations is not None:
-            for vkey in baseline_owned_keys | planned_keys:
+        if validation_plan is not None and graph.data_validations is not None:
+            owned_validation_keys = (baseline_owned_keys - preserved_bound_label_keys) | (
+                planned_keys - bound_label_planned_keys
+            )
+            for vkey in owned_validation_keys:
                 v_sheet, v_coord = parse_address(vkey)
                 strip_by_sheet[v_sheet].add(v_coord)
+            for g_sheet, g_coords in validation_plan.patch_strip_coords().items():
+                strip_by_sheet[g_sheet].update(g_coords)
         else:
             for vkey in cells_to_clear:
                 v_sheet, v_coord = parse_address(vkey)
                 strip_by_sheet[v_sheet].add(v_coord)
-            if include_cell_validation:
-                for g_sheet, g_coords in patch_strip_validation_coords(
-                    graph,
-                    planned=planned,
-                    series_bindings=series_bindings,
-                    bindings_workbook=bindings_workbook,
-                    bindings_validation_mode=bindings_validation_mode,
-                ).items():
+            if validation_plan is not None:
+                for g_sheet, g_coords in validation_plan.patch_strip_coords().items():
                     strip_by_sheet[g_sheet].update(g_coords)
         strip_validation_coords(sheets, strip_by_sheet)
 
-        if include_cell_validation:
+        if validation_plan is not None:
             apply_workbook_cell_validations(
                 sheets,
                 graph,
@@ -771,6 +782,7 @@ def _write_patched_workbook(
                 series_bindings=series_bindings,
                 bindings_workbook=bindings_workbook,
                 bindings_validation_mode=bindings_validation_mode,
+                plan=validation_plan,
             )
 
         if include_defined_names:

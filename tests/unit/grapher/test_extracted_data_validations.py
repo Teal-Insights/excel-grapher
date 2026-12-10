@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import pickle
 from dataclasses import replace
-from datetime import datetime
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -14,13 +15,16 @@ from fastpyxl.worksheet.datavalidation import DataValidation, expand_cell_ranges
 from excel_grapher.core.cell_types import (
     CellKind,
     CellType,
+    EnumDomain,
     RealIntervalDomain,
 )
-from excel_grapher.exporter.projection import IdentityTransitCompression
+from excel_grapher.exporter.projection import IdentityTransitCompression, OptimalCompression
 from excel_grapher.grapher import (
     DependencyGraph,
     create_dependency_graph,
     make_cell_node,
+    select_path_induced_subgraph,
+    select_shortest_path_subgraph,
     write_workbook,
 )
 from excel_grapher.grapher.cache import (
@@ -588,6 +592,114 @@ def test_bindings_validation_mode_overlay_vs_authoritative_clean_and_in_place(
     )
 
 
+def test_bindings_validation_mode_authoritative_overrides_cell_type_env_on_bound_inputs(
+    tmp_path: Path,
+) -> None:
+    """In authoritative mode, series_bindings owns bound input cells even if cell_type_env is set."""
+    source = _book(tmp_path / "source.xlsx")
+    graph = create_dependency_graph(source, ["Sheet1!B1", "Sheet1!C1"], load_values=True)
+    # Simulate extract-time cell_type_env (e.g. from DynamicRefConfig or validation_cell_type_env)
+    # covering both bound input A1 and unbound input C1.
+    graph.cell_type_env = {
+        "Sheet1!A1": CellType(
+            kind=CellKind.STRING,
+            enum=EnumDomain(values=frozenset({"x", "y"})),
+        ),
+        "Sheet1!C1": CellType(
+            kind=CellKind.NUMBER,
+            real_interval=RealIntervalDomain(min=10.0, max=20.0),
+        ),
+    }
+
+    # 1. Bound input A1 with NO domain in series_bindings: authoritative clears A1 (must not
+    #    resurrect the stale cell_type_env domain), while unbound C1 keeps its cell_type_env rule.
+    bindings_no_domain = _choice_bindings(with_domain=False)
+    clean_cleared = tmp_path / "clean_cleared.xlsx"
+    write_workbook(
+        graph,
+        clean_cleared,
+        series_bindings=bindings_no_domain,
+        bindings_workbook=source,
+        bindings_validation_mode="authoritative",
+    )
+    cc_rows = _rows(clean_cleared)
+    assert _covers(cc_rows, "A1") == []
+    c1_clean = _covers(cc_rows, "C1")
+    assert len(c1_clean) == 1
+    assert c1_clean[0]["type"] == "decimal"
+    assert c1_clean[0]["formula1"] == "10"
+    assert c1_clean[0]["formula2"] == "20"
+
+    patched_cleared = tmp_path / "patched_cleared.xlsx"
+    write_workbook(
+        graph,
+        patched_cleared,
+        template=source,
+        series_bindings=bindings_no_domain,
+        bindings_validation_mode="authoritative",
+    )
+    pc_rows = _rows(patched_cleared)
+    assert _covers(pc_rows, "A1") == []
+    c1_patched = _covers(pc_rows, "C1")
+    assert len(c1_patched) == 1
+    assert c1_patched[0]["type"] == "decimal"
+    assert c1_patched[0]["formula1"] == "10"
+    assert c1_patched[0]["formula2"] == "20"
+    assert any(
+        row["type"] == "list" and row["formula1"] == '"keep"' for row in _covers(pc_rows, "D1")
+    )
+
+    # 2. Bound input A1 with an UPDATED domain that differs from stale cell_type_env:
+    #    authoritative writes the new series_bindings domain without raising a conflict
+    #    (both on extracted graphs and on manual data_validations=None patch graphs).
+    bindings_updated = _choice_bindings(with_domain=True)
+    clean_updated = tmp_path / "clean_updated.xlsx"
+    write_workbook(
+        graph,
+        clean_updated,
+        series_bindings=bindings_updated,
+        bindings_workbook=source,
+        bindings_validation_mode="authoritative",
+    )
+    cu_a1 = _covers(_rows(clean_updated), "A1")
+    assert len(cu_a1) == 1
+    assert cu_a1[0]["type"] == "list"
+    assert cu_a1[0]["formula1"] == '"c,d"'
+
+    manual = DependencyGraph()
+    manual.add_node(make_cell_node("Sheet1", "A", 1, value="c"))
+    manual.add_node(make_cell_node("Sheet1", "C", 1, value=15))
+    manual.cell_type_env = dict(graph.cell_type_env)
+    assert manual.data_validations is None
+    manual_updated = tmp_path / "manual_updated.xlsx"
+    write_workbook(
+        manual,
+        manual_updated,
+        template=source,
+        series_bindings=bindings_updated,
+        bindings_validation_mode="authoritative",
+    )
+    mu_rows = _rows(manual_updated)
+    mu_a1 = _covers(mu_rows, "A1")
+    assert len(mu_a1) == 1
+    assert mu_a1[0]["type"] == "list"
+    assert mu_a1[0]["formula1"] == '"c,d"'
+    mu_c1 = _covers(mu_rows, "C1")
+    assert len(mu_c1) == 1
+    assert mu_c1[0]["formula1"] == "10"
+    assert mu_c1[0]["formula2"] == "20"
+
+    # 3. Overlay mode continues to fail closed when cell_type_env and series_bindings conflict.
+    with pytest.raises(ValueError, match="conflicting input constraints"):
+        write_workbook(
+            graph,
+            tmp_path / "overlay_conflict.xlsx",
+            series_bindings=bindings_updated,
+            bindings_workbook=source,
+            bindings_validation_mode="overlay",
+        )
+
+
 def test_bindings_validation_mode_invalid_options_fail_closed(tmp_path: Path) -> None:
     source = _book(tmp_path / "source.xlsx")
     graph = create_dependency_graph(source, ["Sheet1!A1"], load_values=True)
@@ -687,3 +799,370 @@ def test_stored_validation_with_unnormalized_address_is_emitted(tmp_path: Path) 
     write_workbook(graph, dest)
     rows = _rows(dest, sheet="My Sheet")
     assert any(row["type"] == "list" and row["formula1"] == '"x,y"' for row in _covers(rows, "A1"))
+
+
+def test_compression_projection_and_subgraph_prune_data_validations(tmp_path: Path) -> None:
+    """Compression, projections, and path subgraphs drop validations for excluded nodes."""
+    path = tmp_path / "compress_dv.xlsx"
+    wb = fastpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Sheet1"
+    ws["A1"] = 5
+    ws["B1"] = "=A1"
+    ws["C1"] = "=B1+1"
+    ws["D1"] = "=C1*2"
+    ws.add_data_validation(_dv("A1", type="whole", operator="between", formula1="1", formula2="10"))
+    ws.add_data_validation(_dv("B1", type="custom", formula1="B1<>0"))
+    ws.add_data_validation(_dv("C1", type="custom", formula1="C1>0"))
+    ws.add_data_validation(_dv("D1", type="custom", formula1="D1>0"))
+    wb.save(path)
+    wb.close()
+
+    graph = create_dependency_graph(
+        path,
+        ["Sheet1!D1"],
+        load_values=True,
+        capture_dependency_provenance=True,
+    )
+    assert graph.data_validations is not None
+    assert {item.address for item in graph.data_validations} == {
+        "Sheet1!A1",
+        "Sheet1!B1",
+        "Sheet1!C1",
+        "Sheet1!D1",
+    }
+
+    # IdentityTransitCompression drops transit B1 and prunes its validation on the clone only.
+    id_proj = IdentityTransitCompression().project(graph)
+    assert "Sheet1!B1" not in id_proj
+    assert id_proj.data_validations is not None
+    assert {item.address for item in id_proj.data_validations} == {
+        "Sheet1!A1",
+        "Sheet1!C1",
+        "Sheet1!D1",
+    }
+    assert {item.address for item in graph.data_validations} == {
+        "Sheet1!A1",
+        "Sheet1!B1",
+        "Sheet1!C1",
+        "Sheet1!D1",
+    }
+
+    # OptimalCompression drops both transit B1 and single-call-site C1.
+    opt_proj = OptimalCompression().project(graph)
+    assert "Sheet1!B1" not in opt_proj
+    assert "Sheet1!C1" not in opt_proj
+    assert opt_proj.data_validations is not None
+    assert {item.address for item in opt_proj.data_validations} == {"Sheet1!A1", "Sheet1!D1"}
+
+    # In-place compression methods also prune data_validations.
+    g_id = graph.copy()
+    g_id.compress_identity_transits()
+    assert g_id.data_validations is not None
+    assert {item.address for item in g_id.data_validations} == {
+        "Sheet1!A1",
+        "Sheet1!C1",
+        "Sheet1!D1",
+    }
+
+    g_opt = graph.copy()
+    g_opt.compress_optimal()
+    assert g_opt.data_validations is not None
+    assert {item.address for item in g_opt.data_validations} == {"Sheet1!A1", "Sheet1!D1"}
+
+    # Path subgraphs slice extracted validations to kept nodes and keep None for manual graphs.
+    short_sub = select_shortest_path_subgraph(graph, source_key="Sheet1!C1", target_key="Sheet1!A1")
+    assert short_sub.data_validations is not None
+    assert {item.address for item in short_sub.data_validations} == {
+        "Sheet1!A1",
+        "Sheet1!B1",
+        "Sheet1!C1",
+    }
+    induced_sub = select_path_induced_subgraph(
+        graph, source_keys=["Sheet1!D1"], target_keys=["Sheet1!B1"]
+    )
+    assert induced_sub.data_validations is not None
+    assert {item.address for item in induced_sub.data_validations} == {
+        "Sheet1!B1",
+        "Sheet1!C1",
+        "Sheet1!D1",
+    }
+
+    manual = DependencyGraph()
+    manual.add_node(make_cell_node("Sheet1", "A", 1, value=1))
+    manual.add_node(
+        make_cell_node("Sheet1", "B", 1, formula="=A1", normalized_formula="=Sheet1!A1")
+    )
+    manual.add_edge("Sheet1!B1", "Sheet1!A1")
+    assert (
+        select_shortest_path_subgraph(
+            manual, source_key="Sheet1!B1", target_key="Sheet1!A1"
+        ).data_validations
+        is None
+    )
+
+
+def test_patch_mode_preserves_bound_label_cell_validations(tmp_path: Path) -> None:
+    """Preserved and extra bound-label cells keep their template validations in patch mode."""
+    label_bindings = validate_bindings_document(
+        {
+            "schema_version": "1.21.0",
+            "series": [
+                {
+                    "id": "val",
+                    "sheet": "Sheet1",
+                    "data_range": "Sheet1!A1",
+                    "layout": "scalar",
+                    "input": {},
+                    "structure": {
+                        "measure": {
+                            "concept": "OBS_VALUE",
+                            "dtype": "float",
+                            "bind": {"kind": "data_cell", "read": "float"},
+                        },
+                        "dimensions": [
+                            {
+                                "concept": "METRIC",
+                                "role": "key",
+                                "scope": "series",
+                                "dtype": "string",
+                                "bind": {"kind": "cell", "address": "Sheet1!B1", "read": "string"},
+                            }
+                        ],
+                    },
+                    "key": ["METRIC"],
+                },
+                {
+                    "id": "out",
+                    "sheet": "Sheet1",
+                    "data_range": "Sheet1!C1",
+                    "layout": "scalar",
+                    "output": {"compute": {"name": "compute_out"}},
+                    "structure": {
+                        "measure": {
+                            "concept": "OBS_VALUE",
+                            "dtype": "float",
+                            "bind": {"kind": "data_cell", "read": "float"},
+                        },
+                        "dimensions": [],
+                    },
+                    "key": [],
+                },
+            ],
+        }
+    )
+
+    # Case 1 (same_as_base=True): B1 is a bound label that was extracted and then removed
+    # from the graph; its value AND data validation must be preserved in place.
+    in_place_path = tmp_path / "label_in_place.xlsx"
+    wb = fastpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Sheet1"
+    ws["A1"] = 5.0
+    ws["B1"] = "Revenue"
+    ws["C1"] = '=IF(B1="Revenue",A1*2,0)'
+    ws.add_data_validation(_dv("B1", type="list", formula1='"Revenue,Cost"'))
+    wb.save(in_place_path)
+    wb.close()
+
+    g_in_place = create_dependency_graph(in_place_path, ["Sheet1!C1"], load_values=True)
+    g_in_place.replace_node_formula("Sheet1!C1", "=A1*3", None)
+    g_in_place.remove_node("Sheet1!B1")
+    write_workbook(
+        g_in_place,
+        in_place_path,
+        in_place=True,
+        series_bindings=label_bindings,
+        include_bound_labels=True,
+    )
+    assert any(
+        row["type"] == "list" and row["formula1"] == '"Revenue,Cost"'
+        for row in _covers(_rows(in_place_path), "B1")
+    )
+
+    # Case 2 (same_as_base=False): B1 is NOT in graph._nodes, so it is copied from
+    # bindings_workbook via bound_label_planned_keys; template's validation on B1 stays intact.
+    template_path = tmp_path / "label_template.xlsx"
+    bindings_wb_path = tmp_path / "label_bindings_src.xlsx"
+    for p, label_val in ((template_path, "OldLabel"), (bindings_wb_path, "Revenue")):
+        wb2 = fastpyxl.Workbook()
+        ws2 = wb2.active
+        assert ws2 is not None
+        ws2.title = "Sheet1"
+        ws2["A1"] = 5.0
+        ws2["B1"] = label_val
+        ws2["C1"] = "=A1*2"
+        if p == template_path:
+            ws2.add_data_validation(_dv("B1", type="list", formula1='"OldLabel,Revenue"'))
+        wb2.save(p)
+        wb2.close()
+
+    g_tpl = create_dependency_graph(template_path, ["Sheet1!C1"], load_values=True)
+    assert "Sheet1!B1" not in g_tpl
+    out_tpl = tmp_path / "label_out.xlsx"
+    write_workbook(
+        g_tpl,
+        out_tpl,
+        template=template_path,
+        series_bindings=label_bindings,
+        bindings_workbook=bindings_wb_path,
+        include_bound_labels=True,
+    )
+    assert any(
+        row["type"] == "list" and row["formula1"] == '"OldLabel,Revenue"'
+        for row in _covers(_rows(out_tpl), "B1")
+    )
+
+
+def test_pickle_v8_and_legacy_v7_tri_state_data_validations(tmp_path: Path) -> None:
+    """Pickle blobs use v8 and map legacy v7 unextracted empty tuples back to None."""
+    from excel_grapher.grapher.graph import _collect_graph_keys
+    from excel_grapher.grapher.graph_pickle import _GRAPH_BLOB_MAGIC, _GRAPH_BLOB_VERSION
+
+    assert _GRAPH_BLOB_VERSION == 8
+
+    manual = DependencyGraph()
+    manual.add_node(make_cell_node("Sheet1", "A", 1, value=1))
+    manual.rebuild_adjacency()
+
+    def _write_v7(
+        path: Path, *, validations_extracted: bool, data_validations: tuple[Any, ...]
+    ) -> None:
+        keys_sorted = _collect_graph_keys(manual)
+        node_keys = list(manual._csr_keys)
+        nodes = [manual._nodes[k] for k in node_keys]
+        with path.open("wb") as handle:
+            handle.write(_GRAPH_BLOB_MAGIC)
+            handle.write((7).to_bytes(4, "little"))
+            pickle.dump(
+                {
+                    "keys": keys_sorted,
+                    "node_keys": node_keys,
+                    "nodes": nodes,
+                    "_hooks": [],
+                    "leaf_classification": None,
+                    "sheet_order": None,
+                    "named_ranges": None,
+                    "named_range_ranges": None,
+                    "extracted_keys": None,
+                    "validations_extracted": validations_extracted,
+                    "data_validations": data_validations,
+                    "domains_handle": None,
+                },
+                handle,
+                protocol=pickle.HIGHEST_PROTOCOL,
+            )
+            pickle.dump(
+                {
+                    "row_ptr": manual._row_ptr,
+                    "col_idx": manual._col_idx,
+                    "col_ptr": manual._col_ptr,
+                    "row_idx": manual._row_idx,
+                    "guard_id": manual._guard_id,
+                    "prov_id": manual._prov_id,
+                    "guard_exprs": manual._guard_exprs[1:],
+                    "provenances": manual._provenances[1:],
+                },
+                handle,
+                protocol=pickle.HIGHEST_PROTOCOL,
+            )
+
+    v7_manual_path = tmp_path / "v7_manual.egdg"
+    _write_v7(v7_manual_path, validations_extracted=False, data_validations=())
+    assert load_graph(v7_manual_path).data_validations is None
+
+    v7_extracted_empty_path = tmp_path / "v7_extracted_empty.egdg"
+    _write_v7(v7_extracted_empty_path, validations_extracted=True, data_validations=())
+    assert load_graph(v7_extracted_empty_path).data_validations == ()
+
+
+def test_json_cache_roundtrips_temporal_enums_and_rejects_inconsistent_status() -> None:
+    """JSON cache roundtrips date/time/datetime/timedelta enums and rejects bad status/reason."""
+    graph = DependencyGraph()
+    graph.add_node(make_cell_node("Sheet1", "A", 1, value="x"))
+    graph.data_validations = (
+        ValidationDomainSuggestion(
+            address="Sheet1!A1",
+            rule_id="Sheet1#0",
+            status="domain",
+            domain={
+                "enum": [
+                    date(2025, 3, 15),
+                    time(9, 30, 15),
+                    datetime(2025, 3, 15, 9, 30),
+                    timedelta(days=1, seconds=3661, microseconds=500),
+                ]
+            },
+            allow_blank=True,
+            validation=DataValidationRule(
+                type="list",
+                operator=None,
+                formula1="=$B$1:$B$4",
+                formula2=None,
+                error_style="stop",
+            ),
+        ),
+    )
+    payload = dependency_graph_to_json(graph)
+    restored = dependency_graph_from_json(payload)
+    assert restored.data_validations == graph.data_validations
+
+    # Reject inconsistent status/domain/reason combinations.
+    bad_domain_none = dependency_graph_to_json(graph)
+    bad_domain_none["data_validations"][0]["domain"] = None
+    with pytest.raises(TypeError, match="status='domain'"):
+        dependency_graph_from_json(bad_domain_none)
+
+    bad_domain_with_reason = dependency_graph_to_json(graph)
+    bad_domain_with_reason["data_validations"][0]["reason"] = "list_formula"
+    with pytest.raises(TypeError, match="status='domain'"):
+        dependency_graph_from_json(bad_domain_with_reason)
+
+    bad_unsupported_with_domain = dependency_graph_to_json(graph)
+    bad_unsupported_with_domain["data_validations"][0]["status"] = "unsupported"
+    bad_unsupported_with_domain["data_validations"][0]["reason"] = "list_formula"
+    with pytest.raises(TypeError, match="status='unsupported'"):
+        dependency_graph_from_json(bad_unsupported_with_domain)
+
+    bad_unsupported_no_reason = dependency_graph_to_json(graph)
+    bad_unsupported_no_reason["data_validations"][0]["status"] = "unsupported"
+    bad_unsupported_no_reason["data_validations"][0]["domain"] = None
+    bad_unsupported_no_reason["data_validations"][0]["reason"] = None
+    with pytest.raises(TypeError, match="status='unsupported'"):
+        dependency_graph_from_json(bad_unsupported_no_reason)
+
+
+def test_patch_write_with_none_data_validations_resolves_constraints_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Manual patch writes share a single constraint plan across strip and apply phases."""
+    import excel_grapher.grapher.cell_validation as cv
+
+    assert not hasattr(cv, "apply_constrained_input_validations")
+
+    source = _book(tmp_path / "source.xlsx")
+    manual = DependencyGraph()
+    manual.add_node(make_cell_node("Sheet1", "A", 1, value="c"))
+    manual.add_node(make_cell_node("Sheet1", "C", 1, value=4))
+    assert manual.data_validations is None
+
+    calls = 0
+    original = cv._constraint_cells
+
+    def counting(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(cv, "_constraint_cells", counting)
+    write_workbook(
+        manual,
+        tmp_path / "out.xlsx",
+        template=source,
+        series_bindings=_choice_bindings(with_domain=True),
+        bindings_validation_mode="authoritative",
+    )
+    assert calls == 1
