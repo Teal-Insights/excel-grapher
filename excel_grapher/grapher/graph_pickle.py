@@ -29,7 +29,7 @@ from .node import Node, NodeKey
 # Logical payload: magic + little-endian version + two pickle frames.
 # `dumps_graph_blob` gzip-compresses that payload for the pickle reduce path.
 _GRAPH_BLOB_MAGIC = b"EGDG"
-_GRAPH_BLOB_VERSION = 7
+_GRAPH_BLOB_VERSION = 8
 _GRAPH_BLOB_MIN_VERSION = 5
 _GRAPH_BLOB_HEADER = _GRAPH_BLOB_MAGIC + _GRAPH_BLOB_VERSION.to_bytes(4, "little")
 _GZIP_MAGIC = b"\x1f\x8b"
@@ -270,7 +270,17 @@ def _read_graph_frames(buf: BinaryIO, *, version: int) -> Any:
     else:
         graph.extracted_keys = None
     stored_validations = part1.get("data_validations")
-    graph.data_validations = tuple(stored_validations) if stored_validations is not None else None
+    if version < 8:
+        if stored_validations is None or (
+            len(stored_validations) == 0 and not part1.get("validations_extracted", False)
+        ):
+            graph.data_validations = None
+        else:
+            graph.data_validations = tuple(stored_validations)
+    else:
+        graph.data_validations = (
+            tuple(stored_validations) if stored_validations is not None else None
+        )
     graph.sheet_bounds = None
     graph.preparsed_formulas = None
     graph.formula_shapes = None

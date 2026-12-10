@@ -1048,10 +1048,12 @@ class DependencyGraph:
         """Remove a node and all of its incident edges.
 
         Both outgoing dependency edges and incoming dependent edges are dropped,
-        along with their guards and provenance. Dependent formulas are not
-        rewritten; callers collapsing nodes must update dependents explicitly.
-        Node hooks are not invoked. Absent keys are a no-op. Does not
-        validate remaining formulas; call `validate_consistency` after
+        along with their guards and provenance. Stored `data_validations` for
+        `key` are also dropped (`extracted_keys` continues to track the vacated
+        cell so in-place write-back clears it on disk). Dependent formulas are
+        not rewritten; callers collapsing nodes must update dependents
+        explicitly. Node hooks are not invoked. Absent keys are a no-op. Does
+        not validate remaining formulas; call `validate_consistency` after
         collapsing nodes.
         """
         nk = normalize_key(key)
@@ -1065,16 +1067,22 @@ class DependencyGraph:
         self._nodes.pop(nk, None)
         self._edges.pop(nk, None)
         self._reverse_edges.pop(nk, None)
-        if self.data_validations:
-            from excel_grapher.core.cell_types import normalize_cell_type_env_key
-
-            target_addr = normalize_cell_type_env_key(nk)
-            self.data_validations = tuple(
-                item
-                for item in self.data_validations
-                if normalize_cell_type_env_key(item.address) != target_addr
-            )
+        self._drop_validations_for((nk,))
         self.rebuild_adjacency()
+
+    def _drop_validations_for(self, keys: Iterable[NodeKey]) -> None:
+        if not self.data_validations:
+            return
+        from excel_grapher.core.cell_types import normalize_cell_type_env_key
+
+        targets = {normalize_cell_type_env_key(key) for key in keys}
+        if not targets:
+            return
+        self.data_validations = tuple(
+            item
+            for item in self.data_validations
+            if normalize_cell_type_env_key(item.address) not in targets
+        )
 
     def consistency_issues(self) -> tuple[GraphConsistencyIssue, ...]:
         """Return structured formula/edge/flag disagreements (empty if consistent)."""
@@ -1112,6 +1120,13 @@ class DependencyGraph:
         and `RangeRef` endpoints. If the destination already has an incoming
         edge from the same dependent, guards merge with `or_guard` (`None`
         unconditional wins) and provenance merges with `merge_edge_provenance`.
+
+        Stored `data_validations` on `old_key` are relocated to `new_key` (and
+        any stale entries at `new_key` are dropped). `ValidationDomainSuggestion`
+        entries are moved with their `address` updated verbatim: `formula1`,
+        `formula2`, and `rule_id` on `DataValidationRule` are not rewritten, so
+        self-referential custom rules or unqualified same-sheet list references
+        moved across sheets are not automatically rebased.
 
         Assigning `Node.address` directly raises; geometry edits must go
         through this method.
@@ -1658,6 +1673,8 @@ class DependencyGraph:
                 removed.append(t_key)
                 for d_key in dependents_before:
                     heapq.heappush(heap, d_key)
+            if removed:
+                self._drop_validations_for(removed)
             self.rebuild_adjacency()
             return removed
         finally:
@@ -1775,6 +1792,8 @@ class DependencyGraph:
                     record.note_inline(t_key, d_key, snapshot)
                 removed.append(t_key)
                 heapq.heappush(heap, d_key)
+            if removed:
+                self._drop_validations_for(removed)
             self.rebuild_adjacency()
             return removed
         finally:

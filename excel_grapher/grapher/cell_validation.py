@@ -1,14 +1,19 @@
 """Excel data-validation rules on write-back.
 
-Stored worksheet rules on `DependencyGraph.data_validations` are written
-for cells in the view. Input domains (`enum`, `between`, `real_between`,
-`from_workbook`, an enum unioned with one interval, `value_map` needles,
-and series relations) are written too, and win on a cell that also has a
-stored rule. When `series_bindings` is set, input-series domains are
-applied and constant/output/internal cells are skipped; extract-time
-`cell_type_env` domains still apply to unbound value leaves, and matching
-cells must agree. Without bindings, value cells in `cell_type_env` are
-the sole authored constraint source.
+Stored worksheet rules on `DependencyGraph.data_validations` (`tuple` on
+extracted graphs, `None` on unextracted/manual graphs) are written for cells in
+the view. Input domains (`enum`, `between`, `real_between`, `from_workbook`, an
+enum unioned with one interval, `value_map` needles, and series relations) are
+written too, and win on a cell that also has a stored rule. When
+`series_bindings` is set, input-series domains are applied and
+constant/output/internal cells are skipped; in `'overlay'` mode (default),
+bound series without an authored domain preserve stored/template rules and
+constrained `cell_type_env` entries apply to unbound value leaves (with
+overlapping input conflicts failing closed), whereas in `'authoritative'` mode,
+`series_bindings` is the complete validation spec for every bound series cell
+(clearing omitted domains and suppressing both stored rules and `cell_type_env`
+on bound series cells). Without bindings, constrained value cells in
+`cell_type_env` are the sole authored constraint source.
 """
 
 from __future__ import annotations
@@ -84,43 +89,66 @@ class _Rule:
     error: str
 
 
-def apply_constrained_input_validations(
-    sheets: Mapping[str, Worksheet],
+@dataclass(frozen=True, slots=True)
+class WorkbookValidationPlan:
+    """Precomputed authored constraints and bound-series addresses for one write."""
+
+    written: dict[str, tuple[str, str]]
+    constraints: dict[str, CellType]
+    bound_addresses: frozenset[str] | None
+
+    def patch_strip_coords(self) -> dict[str, set[str]]:
+        """Return `(sheet -> coords)` among `written` governed by authored overrides."""
+        strip: dict[str, set[str]] = defaultdict(set)
+        for norm in self.constraints:
+            sheet, coord = self.written[norm]
+            strip[sheet].add(coord)
+        if self.bound_addresses is not None:
+            for norm in self.bound_addresses:
+                sheet, coord = self.written[norm]
+                strip[sheet].add(coord)
+        return strip
+
+
+def plan_workbook_cell_validations(
     graph: GraphReadView,
     *,
     planned: Sequence[tuple[str, str, object]],
     series_bindings: WorkbookSeriesBindings | None,
     bindings_workbook: Path | str | None,
-) -> None:
-    """Attach Excel data validations for constrained inputs on `sheets`.
-
-    Args:
-        sheets: Worksheets already created for this write, keyed by name.
-        graph: Read view being written.
-        planned: Cells this write will persist, as `(sheet, coord, value)`.
-        series_bindings: Sidecar whose input domains contribute constraints
-            when set. Constants and non-input series are ignored; unbound
-            value leaves still take `cell_type_env` domains.
-        bindings_workbook: Workbook the sidecar describes. Required when an
-            input series declares relations.
-
-    Raises:
-        ValueError: A constraint cannot be expressed as one Excel data
-            validation, a relation partner is absent from `planned`, a
-            `from_workbook` input has no cached value, or relations need
-            `bindings_workbook`.
-    """
+    bindings_validation_mode: BindingsValidationMode = "overlay",
+) -> WorkbookValidationPlan:
+    """Resolve authored constraints and bound-series addresses once for a write."""
     written = {
         normalize_cell_type_env_key(f"{sheet}!{coord}"): (sheet, coord)
         for sheet, coord, _value in planned
     }
+    written_keys = set(written)
+    bound_addresses = (
+        frozenset(
+            _bound_series_addresses(
+                graph,
+                written=written_keys,
+                series_bindings=series_bindings,
+                bindings_workbook=bindings_workbook,
+            )
+        )
+        if bindings_validation_mode == "authoritative" and series_bindings is not None
+        else None
+    )
     constraints = _constraint_cells(
         graph,
-        written=set(written),
+        written=written_keys,
         series_bindings=series_bindings,
         bindings_workbook=bindings_workbook,
+        bindings_validation_mode=bindings_validation_mode,
+        bound_addresses=bound_addresses,
     )
-    _emit_constraint_rules(sheets, constraints, written)
+    return WorkbookValidationPlan(
+        written=written,
+        constraints=constraints,
+        bound_addresses=bound_addresses,
+    )
 
 
 def apply_workbook_cell_validations(
@@ -131,6 +159,7 @@ def apply_workbook_cell_validations(
     series_bindings: WorkbookSeriesBindings | None,
     bindings_workbook: Path | str | None,
     bindings_validation_mode: BindingsValidationMode = "overlay",
+    plan: WorkbookValidationPlan | None = None,
 ) -> None:
     """Write stored worksheet rules, then authored input constraints.
 
@@ -139,7 +168,10 @@ def apply_workbook_cell_validations(
     a stored rule. When `bindings_validation_mode` is `'overlay'` (default),
     bound series without an authored domain preserve any stored worksheet rule;
     when `'authoritative'`, all cells belonging to series in `series_bindings`
-    suppress stored worksheet rules so omitted domains clear those cells.
+    suppress both stored worksheet rules and `cell_type_env` entries so
+    `series_bindings` is the complete validation spec for every bound series
+    cell (clearing omitted domains while unbound leaves still use
+    `cell_type_env`).
 
     Raises:
         ValueError: A constraint cannot be expressed as one Excel data
@@ -147,34 +179,28 @@ def apply_workbook_cell_validations(
             `from_workbook` input has no cached value, or relations need
             `bindings_workbook`.
     """
-    written = {
-        normalize_cell_type_env_key(f"{sheet}!{coord}"): (sheet, coord)
-        for sheet, coord, _value in planned
-    }
-    constraints = _constraint_cells(
-        graph,
-        written=set(written),
-        series_bindings=series_bindings,
-        bindings_workbook=bindings_workbook,
-    )
-    skip = set(constraints)
-    if bindings_validation_mode == "authoritative" and series_bindings is not None:
-        skip.update(
-            _bound_series_addresses(
-                graph,
-                written=written,
-                series_bindings=series_bindings,
-                bindings_workbook=bindings_workbook,
-            )
+    resolved = (
+        plan
+        if plan is not None
+        else plan_workbook_cell_validations(
+            graph,
+            planned=planned,
+            series_bindings=series_bindings,
+            bindings_workbook=bindings_workbook,
+            bindings_validation_mode=bindings_validation_mode,
         )
+    )
     if graph.data_validations is not None:
+        skip = set(resolved.constraints)
+        if resolved.bound_addresses is not None:
+            skip.update(resolved.bound_addresses)
         _apply_stored_data_validations(
             sheets,
             graph.data_validations,
             skip=skip,
-            limit=set(written),
+            limit=set(resolved.written),
         )
-    _emit_constraint_rules(sheets, constraints, written)
+    _emit_constraint_rules(sheets, resolved.constraints, resolved.written)
 
 
 def _apply_stored_data_validations(
@@ -404,7 +430,7 @@ def _subtract_points_from_rect(
 def _bound_series_addresses(
     graph: GraphReadView,
     *,
-    written: Mapping[str, tuple[str, str]],
+    written: AbstractSet[str],
     series_bindings: WorkbookSeriesBindings,
     bindings_workbook: Path | str | None,
 ) -> set[str]:
@@ -454,30 +480,13 @@ def patch_strip_validation_coords(
     Returns:
         Mapping from sheet title to A1 cell coordinates to strip.
     """
-    written = {
-        normalize_cell_type_env_key(f"{sheet}!{coord}"): (sheet, coord)
-        for sheet, coord, _value in planned
-    }
-    strip: dict[str, set[str]] = defaultdict(set)
-    constraints = _constraint_cells(
+    return plan_workbook_cell_validations(
         graph,
-        written=set(written),
+        planned=planned,
         series_bindings=series_bindings,
         bindings_workbook=bindings_workbook,
-    )
-    for norm in constraints:
-        sheet, coord = written[norm]
-        strip[sheet].add(coord)
-    if bindings_validation_mode == "authoritative" and series_bindings is not None:
-        for norm in _bound_series_addresses(
-            graph,
-            written=written,
-            series_bindings=series_bindings,
-            bindings_workbook=bindings_workbook,
-        ):
-            sheet, coord = written[norm]
-            strip[sheet].add(coord)
-    return strip
+        bindings_validation_mode=bindings_validation_mode,
+    ).patch_strip_coords()
 
 
 def _constraint_cells(
@@ -486,6 +495,8 @@ def _constraint_cells(
     written: set[str],
     series_bindings: WorkbookSeriesBindings | None,
     bindings_workbook: Path | str | None,
+    bindings_validation_mode: BindingsValidationMode = "overlay",
+    bound_addresses: AbstractSet[str] | None = None,
 ) -> dict[str, CellType]:
     from_env = _constraints_from_env(graph, written=written)
     if series_bindings is None:
@@ -496,15 +507,30 @@ def _constraint_cells(
         series_bindings=series_bindings,
         bindings_workbook=bindings_workbook,
     )
-    # Bindings own series direction: do not decorate constant/output/internal
-    # cells from extract-time env. Unbound value leaves still take env domains
-    # (label-only sidecars must not drop CONSTRAINTS). Conflicts fail closed.
-    blocked = _non_input_bound_addresses(
-        graph,
-        series_bindings=series_bindings,
-        bindings_workbook=bindings_workbook,
-        written=written,
-    )
+    # In `'authoritative'` mode, `series_bindings` is the complete validation
+    # spec for every bound series cell, so extract-time `cell_type_env` only
+    # applies to unbound value leaves. In `'overlay'` mode, bindings still own
+    # series direction (blocking constant/output/internal cells from env),
+    # while overlapping input constraints must agree or fail closed.
+    blocked: AbstractSet[str]
+    if bindings_validation_mode == "authoritative":
+        blocked = (
+            bound_addresses
+            if bound_addresses is not None
+            else _bound_series_addresses(
+                graph,
+                written=written,
+                series_bindings=series_bindings,
+                bindings_workbook=bindings_workbook,
+            )
+        )
+    else:
+        blocked = _non_input_bound_addresses(
+            graph,
+            series_bindings=series_bindings,
+            bindings_workbook=bindings_workbook,
+            written=written,
+        )
     if blocked:
         from_env = {address: cell for address, cell in from_env.items() if address not in blocked}
     return _merge_constraint_maps(from_env, from_bindings)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from collections import deque
 from collections.abc import Iterable, Sequence
 
@@ -296,6 +297,15 @@ def _induced_dependency_subgraph(
         sub._domains_handle = graph._domains_handle
     elif graph.cell_type_env is not None:
         sub.cell_type_env = dict(graph.cell_type_env)
+    if graph.data_validations is not None:
+        from excel_grapher.core.cell_types import normalize_cell_type_env_key
+
+        kept_addresses = {normalize_cell_type_env_key(key) for key in keep_keys}
+        sub.data_validations = tuple(
+            copy.deepcopy(item)
+            for item in graph.data_validations
+            if normalize_cell_type_env_key(item.address) in kept_addresses
+        )
 
     for key in graph.keys(order="workbook", source=keep_keys):
         node = graph._get_internal_node(key)
