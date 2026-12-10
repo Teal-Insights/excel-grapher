@@ -503,8 +503,8 @@ class ProjectionResult:
 
     @property
     def extracted_keys(self) -> frozenset[NodeKey] | None:
-        if self.original_graph.extracted_keys is not None:
-            return self.original_graph.extracted_keys
+        if self.projected_graph.extracted_keys is not None:
+            return self.projected_graph.extracted_keys
         return frozenset(self.original_graph)
 
     @property

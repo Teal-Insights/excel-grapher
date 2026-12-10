@@ -999,3 +999,412 @@ def test_in_place_validations_extracted_true_treats_graph_as_authoritative(
         }
     finally:
         wb_after.close()
+
+
+def test_in_place_refuses_writing_onto_merged_non_anchor_cells_and_allows_anchor(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "merged_collision.xlsx"
+    wb = fastpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Sheet1"
+    ws["A1"] = 10
+    ws["B1"] = "=A1*2"
+    ws["G1"] = "Merged Banner"
+    ws.merge_cells("G1:H2")
+    # Empty merged range (anchor value is None) still has read-only MergedCell at K1.
+    ws.merge_cells("J1:K1")
+    wb.save(path)
+    wb.close()
+    before_bytes = path.read_bytes()
+
+    # Moving a node onto non-anchor cell H1 of occupied merged range G1:H2 fails closed with ValueError.
+    g1 = create_dependency_graph(path, ["Sheet1!B1"])
+    g1.move_node("Sheet1!B1", "Sheet1!H1")
+    with pytest.raises(ValueError, match="G1:H2"):
+        write_workbook(g1, path, in_place=True)
+    assert path.read_bytes() == before_bytes
+
+    # Moving a node onto non-anchor cell K1 of empty merged range J1:K1 fails closed with ValueError.
+    g2 = create_dependency_graph(path, ["Sheet1!B1"])
+    g2.move_node("Sheet1!B1", "Sheet1!K1")
+    with pytest.raises(ValueError, match="J1:K1"):
+        write_workbook(g2, path, in_place=True)
+    assert path.read_bytes() == before_bytes
+
+    # Planned ArrayFormula spilling onto non-anchor cell H2 of merged range G1:H2 fails closed with ValueError.
+    g3 = DependencyGraph(sheet_order=["Sheet1"])
+    g3.add_node(
+        make_cell_node(
+            "Sheet1",
+            "H",
+            3,
+            is_leaf=False,
+            formula_ast=parse_preserving_axes("=1", anchor="Sheet1!H3"),
+            is_array_formula=True,
+            array_formula_ref="H2:H3",
+        )
+    )
+    with pytest.raises(ValueError, match="G1:H2"):
+        write_workbook(g3, path, in_place=True)
+    assert path.read_bytes() == before_bytes
+
+    # Writing back to the top-left anchor cell G1 when G1 is part of the extracted graph succeeds.
+    ws_anchor_path = tmp_path / "merged_anchor.xlsx"
+    wb_anchor = fastpyxl.Workbook()
+    ws_anchor = wb_anchor.active
+    assert ws_anchor is not None
+    ws_anchor.title = "Sheet1"
+    ws_anchor["G1"] = 5
+    ws_anchor.merge_cells("G1:H1")
+    ws_anchor["B1"] = "=G1*3"
+    wb_anchor.save(ws_anchor_path)
+    wb_anchor.close()
+
+    g_anchor = create_dependency_graph(ws_anchor_path, ["Sheet1!B1"])
+    g_anchor.set_node_value("Sheet1!G1", 9)
+    write_workbook(g_anchor, ws_anchor_path, in_place=True)
+
+    wb_after = fastpyxl.load_workbook(ws_anchor_path)
+    try:
+        ws_after = wb_after["Sheet1"]
+        assert ws_after["G1"].value == 9
+        assert [str(rng) for rng in ws_after.merged_cells.ranges] == ["G1:H1"]
+    finally:
+        wb_after.close()
+
+
+def _make_label_bindings() -> dict[str, object]:
+    return {
+        "schema_version": "1.21.0",
+        "series": [
+            {
+                "id": "rate",
+                "sheet": "Sheet1",
+                "data_range": "Sheet1!A1",
+                "layout": "scalar",
+                "input": {},
+                "structure": {
+                    "measure": {
+                        "concept": "OBS_VALUE",
+                        "dtype": "float",
+                        "bind": {"kind": "data_cell", "read": "float"},
+                    },
+                    "dimensions": [
+                        {
+                            "concept": "METRIC",
+                            "role": "key",
+                            "scope": "series",
+                            "dtype": "string",
+                            "bind": {"kind": "cell", "address": "Sheet1!B1", "read": "string"},
+                        }
+                    ],
+                },
+                "key": ["METRIC"],
+            },
+            {
+                "id": "out",
+                "sheet": "Sheet1",
+                "data_range": "Sheet1!C1",
+                "layout": "scalar",
+                "output": {"compute": {"name": "compute_out"}},
+                "structure": {
+                    "measure": {
+                        "concept": "OBS_VALUE",
+                        "dtype": "float",
+                        "bind": {"kind": "data_cell", "read": "float"},
+                    },
+                    "dimensions": [],
+                },
+                "key": [],
+            },
+        ],
+    }
+
+
+def test_template_with_distinct_bindings_workbook_allows_bound_label_overwrite(
+    tmp_path: Path,
+) -> None:
+    template_path = tmp_path / "template.xlsx"
+    bindings_wb_path = tmp_path / "bindings_source.xlsx"
+    dest_path = tmp_path / "patched.xlsx"
+
+    for path, label_text in (
+        (template_path, "Old Template Label"),
+        (bindings_wb_path, "Fresh Bindings Label"),
+    ):
+        wb = fastpyxl.Workbook()
+        ws = wb.active
+        assert ws is not None
+        ws.title = "Sheet1"
+        ws["A1"] = 5.0
+        ws["B1"] = label_text
+        ws["C1"] = "=A1*2"
+        ws["Z99"] = "Off-closure bystander"
+        wb.save(path)
+        wb.close()
+
+    bindings = validate_bindings_document(_make_label_bindings())
+    graph = create_dependency_graph(template_path, ["Sheet1!C1"], load_values=True)
+    graph.set_node_value("Sheet1!A1", 11.0)
+
+    # same_as_base=False: bound label Sheet1!B1 from bindings_wb_path should overwrite
+    # template's existing B1 without triggering an off-graph collision error.
+    write_workbook(
+        graph,
+        dest_path,
+        template=template_path,
+        series_bindings=bindings,
+        bindings_workbook=bindings_wb_path,
+        include_bound_labels=True,
+    )
+
+    wb_after = fastpyxl.load_workbook(dest_path)
+    try:
+        ws_after = wb_after["Sheet1"]
+        assert ws_after["A1"].value == pytest.approx(11.0)
+        assert ws_after["B1"].value == "Fresh Bindings Label"
+        assert ws_after["Z99"].value == "Off-closure bystander"
+    finally:
+        wb_after.close()
+
+    # Unrelated occupied off-closure cell Z99 is still protected against graph collisions.
+    graph.move_node("Sheet1!C1", "Sheet1!Z99")
+    with pytest.raises(ValueError, match="Sheet1!Z99"):
+        write_workbook(
+            graph,
+            tmp_path / "collision.xlsx",
+            template=template_path,
+            series_bindings=bindings,
+            bindings_workbook=bindings_wb_path,
+            include_bound_labels=True,
+        )
+
+
+def test_in_place_same_as_base_preserves_extracted_bound_label_when_removed_or_projected(
+    tmp_path: Path,
+) -> None:
+    bindings = validate_bindings_document(_make_label_bindings())
+
+    # Build a workbook where Sheet1!B1 is both a bound label AND referenced by a formula
+    # so B1 enters graph.extracted_keys, then remove B1 from the graph.
+    path = tmp_path / "bound_label_in_closure.xlsx"
+    wb = fastpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Sheet1"
+    ws["A1"] = 5.0
+    ws["B1"] = "Revenue Label"
+    ws["C1"] = '=IF(B1="Revenue Label",A1*2,0)'
+    wb.save(path)
+    wb.close()
+
+    graph = create_dependency_graph(path, ["Sheet1!C1"], load_values=True)
+    assert graph.extracted_keys is not None
+    assert "Sheet1!B1" in graph.extracted_keys
+    # Rewrite C1 to no longer reference B1, then remove B1 from the graph.
+    graph.replace_node_formula("Sheet1!C1", "=A1*3", None)
+    graph.remove_node("Sheet1!B1")
+    assert "Sheet1!B1" not in graph
+
+    # With include_bound_labels=True (default) and same_as_base=True, Sheet1!B1 must NOT be cleared.
+    write_workbook(graph, path, in_place=True, series_bindings=bindings, include_bound_labels=True)
+
+    wb_after = fastpyxl.load_workbook(path)
+    try:
+        ws_after = wb_after["Sheet1"]
+        assert ws_after["B1"].value == "Revenue Label"
+        assert ws_after["C1"].value == "=A1*3"
+    finally:
+        wb_after.close()
+
+    # With include_bound_labels=False, vacating B1 clears it as normal.
+    write_workbook(graph, path, in_place=True, series_bindings=bindings, include_bound_labels=False)
+
+    wb_cleared = fastpyxl.load_workbook(path)
+    try:
+        assert wb_cleared["Sheet1"]["B1"].value is None
+    finally:
+        wb_cleared.close()
+
+    # ProjectionResult collapsing a formula-valued bound label preserves it in template mode
+    # when template == bindings_workbook (same_as_base=True).
+    proj_path = tmp_path / "bound_label_proj.xlsx"
+    proj_out = tmp_path / "bound_label_proj_out.xlsx"
+    wb_proj = fastpyxl.Workbook()
+    ws_proj = wb_proj.active
+    assert ws_proj is not None
+    ws_proj.title = "Sheet1"
+    ws_proj["A1"] = 5.0
+    ws_proj["D1"] = "Revenue Label"
+    ws_proj["B1"] = "=D1"  # Identity transit that is also the bound label at B1
+    ws_proj["C1"] = '=IF(B1="Revenue Label",A1*2,0)'
+    wb_proj.save(proj_path)
+    wb_proj.close()
+
+    proj_graph = create_dependency_graph(
+        proj_path, ["Sheet1!C1"], load_values=True, capture_dependency_provenance=True
+    )
+    projection = IdentityTransitCompression().project(proj_graph)
+    assert "Sheet1!B1" not in projection
+    write_workbook(
+        projection,
+        proj_out,
+        template=proj_path,
+        series_bindings=bindings,
+        include_bound_labels=True,
+    )
+
+    wb_proj_after = fastpyxl.load_workbook(proj_out)
+    try:
+        assert wb_proj_after["Sheet1"]["B1"].value == "=D1"
+    finally:
+        wb_proj_after.close()
+
+
+def test_in_place_dangling_guard_case_insensitive_sheets_and_leading_equals_defined_name(
+    tmp_path: Path,
+) -> None:
+    # 1. Case-insensitive sheet reference (=sheet1!A2+1) blocks vacating Sheet1!A2.
+    path = tmp_path / "case_sheet.xlsx"
+    wb = fastpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Sheet1"
+    ws["A2"] = 10
+    ws["B2"] = "=A2*2"
+    ws["D1"] = "=sheet1!A2+1"
+    wb.save(path)
+    wb.close()
+
+    g = create_dependency_graph(path, ["Sheet1!B2"])
+    g.move_node("Sheet1!A2", "Sheet1!C5")
+    with pytest.raises(ValueError, match="D1"):
+        write_workbook(g, path, in_place=True)
+
+    # 2. Case-insensitive 3D sheet span (=SUM(sheet1:sheet3!A1:A3)) blocks vacating Sheet2!A2.
+    path_3d = tmp_path / "span_3d.xlsx"
+    wb3 = fastpyxl.Workbook()
+    ws1 = wb3.active
+    assert ws1 is not None
+    ws1.title = "Sheet1"
+    ws2 = wb3.create_sheet("Sheet2")
+    ws3 = wb3.create_sheet("Sheet3")
+    ws2["A2"] = 5
+    ws2["B2"] = "=A2*3"
+    ws3["D1"] = "=SUM(sheet1:sheet3!A1:A3)"
+    wb3.save(path_3d)
+    wb3.close()
+
+    g3d = create_dependency_graph(path_3d, ["Sheet2!B2"])
+    g3d.move_node("Sheet2!A2", "Sheet2!C5")
+    with pytest.raises(ValueError, match="D1"):
+        write_workbook(g3d, path_3d, in_place=True)
+
+    # 3. DefinedName whose attr_text starts with a leading '=' still triggers the guard.
+    path_dn = tmp_path / "leading_eq_dn.xlsx"
+    wb_dn = fastpyxl.Workbook()
+    ws_dn = wb_dn.active
+    assert ws_dn is not None
+    ws_dn.title = "Sheet1"
+    ws_dn["A1"] = 7
+    ws_dn["B1"] = "=A1*2"
+    wb_dn.defined_names.add(DefinedName(name="EqTax", attr_text="=sheet1!$A$1"))
+    wb_dn.save(path_dn)
+    wb_dn.close()
+
+    g_dn = create_dependency_graph(path_dn, ["Sheet1!B1"])
+    g_dn.move_node("Sheet1!A1", "Sheet1!A5")
+    with pytest.raises(ValueError, match="EqTax"):
+        write_workbook(g_dn, path_dn, in_place=True)
+
+
+def test_in_place_manual_graph_extracted_keys_none_vs_empty_frozenset(tmp_path: Path) -> None:
+    path = tmp_path / "manual_patch.xlsx"
+    wb = fastpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Sheet1"
+    ws["A1"] = 10
+    ws["B1"] = "=A1*2"
+    ws["Z99"] = "Keep"
+    wb.save(path)
+    wb.close()
+
+    # Manual graph with extracted_keys=None treats its current keys as baseline-owned
+    # so callers can patch explicit cells directly.
+    manual = DependencyGraph(sheet_order=["Sheet1"])
+    manual.add_node(make_cell_node("Sheet1", "A", 1, is_leaf=True, value=42))
+    assert manual.extracted_keys is None
+    write_workbook(manual, path, in_place=True)
+
+    wb_after = fastpyxl.load_workbook(path)
+    try:
+        assert wb_after["Sheet1"]["A1"].value == 42
+        assert wb_after["Sheet1"]["B1"].value == "=A1*2"
+        assert wb_after["Sheet1"]["Z99"].value == "Keep"
+    finally:
+        wb_after.close()
+
+    # Setting extracted_keys=frozenset() opts into strict empty-baseline collision checks.
+    strict_manual = DependencyGraph(sheet_order=["Sheet1"])
+    strict_manual.extracted_keys = frozenset()
+    strict_manual.add_node(make_cell_node("Sheet1", "A", 1, is_leaf=True, value=99))
+    with pytest.raises(ValueError, match="Sheet1!A1"):
+        write_workbook(strict_manual, path, in_place=True)
+
+
+def test_projection_extracted_keys_is_isolated_from_later_original_graph_mutations(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "proj_iso.xlsx"
+    _write_chain_workbook(source)
+
+    graph = create_dependency_graph(source, ["Sheet1!C1"], capture_dependency_provenance=True)
+    projection = IdentityTransitCompression().project(graph)
+    expected_snapshot = frozenset({"Sheet1!A1", "Sheet1!B1", "Sheet1!C1"})
+    assert projection.extracted_keys == expected_snapshot
+
+    # Later replace_node_formula(..., workbook=...) extends graph.extracted_keys with D1,
+    # but the earlier ProjectionResult snapshot must remain unchanged.
+    graph.replace_node_formula("Sheet1!C1", "=B1+D1", None, workbook=source)
+    assert graph.extracted_keys == expected_snapshot | {"Sheet1!D1"}
+    assert projection.extracted_keys == expected_snapshot
+
+
+def test_strip_validation_coords_chunks_sqref_within_limit_and_is_deterministic() -> None:
+    from excel_grapher.grapher.cell_validation import strip_validation_coords
+
+    wb = fastpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Sheet1"
+    ws.add_data_validation(
+        DataValidation(
+            type="whole",
+            operator="between",
+            formula1="1",
+            formula2="999",
+            sqref="A1:A160",
+        )
+    )
+
+    removed = {f"A{row}" for row in range(2, 160, 2)}
+    strip_validation_coords({"Sheet1": ws}, {"Sheet1": removed})
+
+    dvs = ws.data_validations.dataValidation
+    assert len(dvs) >= 2
+    covered: set[tuple[int, int]] = set()
+    for dv in dvs:
+        assert len(str(dv.sqref)) <= 255
+        assert dv.type == "whole"
+        assert dv.operator == "between"
+        assert dv.formula1 == "1"
+        assert dv.formula2 == "999"
+        for rng in dv.sqref.ranges:
+            for row in range(rng.min_row, rng.max_row + 1):
+                for col in range(rng.min_col, rng.max_col + 1):
+                    covered.add((col, row))
+    expected = {(1, row) for row in range(1, 161) if f"A{row}" not in removed}
+    assert covered == expected
