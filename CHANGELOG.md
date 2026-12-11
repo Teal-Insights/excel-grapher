@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v24.4.0 (2026-12-11)
+
+### Bug Fixes
+
+- **grapher**: Address data validation writeback review findings
+  ([`7352fa1`](https://github.com/Teal-Insights/excel-grapher/commit/7352fa1e50c7b71c2612ea16f93bf9c6827df9d7))
+
+### Features
+
+- **grapher**: Unify data validation writeback and add bindings_validation_mode
+  ([`85cd86f`](https://github.com/Teal-Insights/excel-grapher/commit/85cd86f01d4bddd4f1dfba40a1495092045e9cd0))
+
+
 ## v24.3.0 (2026-12-10)
 
 ### Features
