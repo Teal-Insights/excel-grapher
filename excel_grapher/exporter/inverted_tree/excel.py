@@ -61,8 +61,12 @@ from excel_grapher.exporter.export_runtime.math import xl_rank as _shared_rank
 from excel_grapher.exporter.export_runtime.math import xl_round as _shared_round
 from excel_grapher.exporter.export_runtime.math import xl_rounddown as _shared_rounddown
 from excel_grapher.exporter.export_runtime.math import xl_stdev as _shared_stdev
+from excel_grapher.exporter.export_runtime.text import xl_concatenate as _shared_concatenate
 from excel_grapher.exporter.export_runtime.text import xl_left as _shared_left
+from excel_grapher.exporter.export_runtime.text import xl_lower as _shared_lower
+from excel_grapher.exporter.export_runtime.text import xl_mid as _shared_mid
 from excel_grapher.exporter.export_runtime.text import xl_numbervalue as _shared_numbervalue
+from excel_grapher.exporter.export_runtime.text import xl_right as _shared_right
 from excel_grapher.exporter.export_runtime.text import xl_text as _shared_text
 from excel_grapher.series_bindings.input_coerce import (
     apply_input_value_map as apply_input_value_map,
@@ -655,6 +659,26 @@ def xl_text(*args: object) -> object:
 def xl_left(*args: object) -> object:
     """Extract leading text with the shared Excel implementation."""
     return _shared_value(_shared_left, *args)
+
+
+def xl_right(*args: object) -> object:
+    """Extract trailing text with the shared Excel implementation."""
+    return _shared_value(_shared_right, *args)
+
+
+def xl_mid(*args: object) -> object:
+    """Extract a substring with the shared Excel implementation."""
+    return _shared_value(_shared_mid, *args)
+
+
+def xl_concatenate(*args: object) -> object:
+    """Concatenate text values with the shared Excel implementation."""
+    return _shared_value(_shared_concatenate, *args)
+
+
+def xl_lower(*args: object) -> object:
+    """Convert text to lowercase with the shared Excel implementation."""
+    return _shared_value(_shared_lower, *args)
 
 
 def xl_hlookup(*args: object) -> object:

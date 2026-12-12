@@ -51,7 +51,6 @@ class StatementLabels:
     measure_concept: str | None = None
     measure_name: str | None = None
     measure_description: str | None = None
-    axis_labels: str | None = None
     series_context: tuple[tuple[str, Scalar], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
@@ -64,7 +63,6 @@ class StatementLabels:
             "measure_concept": self.measure_concept,
             "measure_name": self.measure_name,
             "measure_description": self.measure_description,
-            "axis_labels": self.axis_labels,
             "series_context": {name: jsonable_scalar(value) for name, value in self.series_context},
         }
 
@@ -121,7 +119,6 @@ def statement_labels_for(
         measure_concept=concept_id,
         measure_name=name,
         measure_description=description,
-        axis_labels=series.axis_labels,
         series_context=_context_items(raw),
     )
 

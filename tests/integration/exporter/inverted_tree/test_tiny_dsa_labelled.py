@@ -1,8 +1,6 @@
-"""Tiny DSA canary for runtime TIME_PERIOD labels (#841)."""
+"""Tiny DSA canary for staged runtime TIME_PERIOD labels."""
 
 from __future__ import annotations
-
-from typing import Any
 
 import pytest
 
@@ -13,8 +11,6 @@ from excel_grapher.series_bindings.load import load_series_bindings
 from excel_grapher.series_bindings.workflow import all_series_targets
 from tests.paths import INVERTED_TREE_TINY_DSA_LABELLED
 from tests.unit.exporter.inverted_tree.helpers import (
-    input_field_names,
-    invoke_public_compute,
     load_package,
     required_param_names,
 )
@@ -54,54 +50,19 @@ def labelled_pkg(tmp_path_factory: pytest.TempPathFactory):
     return load_package(modules, tmp_path, name="tiny_dsa_labelled")
 
 
-def _rekey(tensor: Any, years: tuple[int, ...]) -> Any:
-    axis = tensor.domain.axes[0]
-    shifted = type(axis)(axis.name, years, axis.key_type)
-    values = [tensor[coord] for coord in tensor.domain]
-    return type(tensor)(
-        type(tensor.domain).product(shifted),
-        tuple(values),
-        schema=tensor.schema,
-        cells=tensor.cells,
-    )
-
-
-def _baseline_kwargs(pkg, *, years: tuple[int, ...] | None = None) -> dict[str, object]:
-    data = pkg.data
-    first = data.FIRST_PROJECTION_YEAR_DEFAULT if years is None else years[0]
-    kwargs = {
-        "country_name": data.COUNTRY_NAME_DEFAULT,
-        "country_initial_debt": data.COUNTRY_INITIAL_DEBT_DEFAULT,
-        "first_projection_year": first,
-        "growth_baseline": data.GROWTH_BASELINE_DEFAULT,
-        "interest_baseline": data.INTEREST_BASELINE_DEFAULT,
-        "primary_balance_baseline": data.PRIMARY_BALANCE_BASELINE_DEFAULT,
-    }
-    if years is None:
-        return kwargs
-    for name in ("growth_baseline", "interest_baseline", "primary_balance_baseline"):
-        kwargs[name] = _rekey(kwargs[name], years)
-    return kwargs
-
-
-def test_labelled_package_exposes_runtime_axes(labelled_pkg) -> None:
-    assert labelled_pkg.data.LABELLED_AXES == {"TIME_PERIOD": "engine_year_labels"}
+def test_labelled_package_exposes_staged_api_and_static_internals(labelled_pkg) -> None:
+    assert labelled_pkg.Model.STAGE1_INPUTS == ("first_projection_year",)
+    assert labelled_pkg.OutputBaselineInputs.STAGE1_INPUTS == ("first_projection_year",)
+    assert labelled_pkg.OutputShockedInputs.STAGE1_INPUTS == ("first_projection_year",)
     assert hasattr(labelled_pkg.model.Model, "cells")
-
-
-def test_labeller_reaches_every_time_period_output(labelled_pkg) -> None:
-    assert "first_projection_year" in input_field_names(
-        labelled_pkg, labelled_pkg.compute_output_baseline
-    )
-    assert "first_projection_year" in input_field_names(
-        labelled_pkg, labelled_pkg.compute_output_shocked
-    )
-    assert "engine_year_labels" in required_param_names(labelled_pkg.internals.output_baseline)
+    # Static internals: output_baseline does not reference header cells as values,
+    # whereas shock_active explicitly compares Engine!C5:G5 >= shock_year.
+    assert "engine_year_labels" not in required_param_names(labelled_pkg.internals.output_baseline)
     assert "engine_year_labels" in required_param_names(labelled_pkg.internals.shock_active)
 
 
-def test_from_defaults_binds_snapshot_inputs(labelled_pkg) -> None:
-    model = labelled_pkg.Model.from_defaults()
+def test_stage_from_defaults_binds_snapshot_inputs(labelled_pkg) -> None:
+    model = labelled_pkg.Model.stage_from_defaults().from_defaults()
     baseline = model.output_baseline
     assert tuple(baseline.domain.axes[0].keys) == (1, 2, 3, 4, 5)
     assert tuple(baseline[year] for year in range(1, 6)) == pytest.approx(
@@ -109,57 +70,65 @@ def test_from_defaults_binds_snapshot_inputs(labelled_pkg) -> None:
     )
 
 
-def test_from_defaults_override_shifts_labelled_keys(labelled_pkg) -> None:
+def test_stage_shifts_labelled_keys_and_rekeys_defaults(labelled_pkg) -> None:
     years = (2024, 2025, 2026, 2027, 2028)
-    kwargs = _baseline_kwargs(labelled_pkg, years=years)
-    model = labelled_pkg.Model.from_defaults(
-        first_projection_year=kwargs["first_projection_year"],
-        growth_baseline=kwargs["growth_baseline"],
-        interest_baseline=kwargs["interest_baseline"],
-        primary_balance_baseline=kwargs["primary_balance_baseline"],
-    )
+    model = labelled_pkg.Model.stage(first_projection_year=2024).from_defaults()
     baseline = model.output_baseline
     assert tuple(baseline.domain.axes[0].keys) == years
     for index, year in enumerate(years):
         assert baseline[year] == pytest.approx(_DEFAULT_BASELINE[index])
 
 
-def test_snapshot_numeric_parity_and_shift_oracle(labelled_pkg) -> None:
-    baseline = invoke_public_compute(
-        labelled_pkg, labelled_pkg.compute_output_baseline, _baseline_kwargs(labelled_pkg)
-    )
+def test_staged_compute_parity_and_stale_key_rejection(labelled_pkg) -> None:
+    default_inputs = labelled_pkg.OutputBaselineInputs.stage_from_defaults().from_defaults()
+    baseline = labelled_pkg.compute_output_baseline(default_inputs)
     assert tuple(baseline.domain.axes[0].keys) == (1, 2, 3, 4, 5)
     assert tuple(baseline[year] for year in range(1, 6)) == pytest.approx(
         _DEFAULT_BASELINE, abs=1e-9
     )
+
     years = (2024, 2025, 2026, 2027, 2028)
-    shifted = invoke_public_compute(
-        labelled_pkg,
-        labelled_pkg.compute_output_baseline,
-        _baseline_kwargs(labelled_pkg, years=years),
+    stage = labelled_pkg.OutputBaselineInputs.stage(first_projection_year=2024)
+    assert stage.axes["TIME_PERIOD"].keys == years
+    shifted_inputs = stage.bind(
+        country_name=labelled_pkg.data.COUNTRY_NAME_DEFAULT,
+        country_initial_debt=labelled_pkg.data.COUNTRY_INITIAL_DEBT_DEFAULT,
+        growth_baseline=stage.specs.growth_baseline.with_values(
+            tuple(
+                labelled_pkg.data.GROWTH_BASELINE_DEFAULT[c]
+                for c in labelled_pkg.data.GROWTH_BASELINE_DEFAULT.domain
+            )
+        ),
+        interest_baseline=stage.specs.interest_baseline.with_values(
+            tuple(
+                labelled_pkg.data.INTEREST_BASELINE_DEFAULT[c]
+                for c in labelled_pkg.data.INTEREST_BASELINE_DEFAULT.domain
+            )
+        ),
+        primary_balance_baseline=stage.specs.primary_balance_baseline.with_values(
+            tuple(
+                labelled_pkg.data.PRIMARY_BALANCE_BASELINE_DEFAULT[c]
+                for c in labelled_pkg.data.PRIMARY_BALANCE_BASELINE_DEFAULT.domain
+            )
+        ),
     )
+    shifted = labelled_pkg.compute_output_baseline(shifted_inputs)
     assert tuple(shifted.domain.axes[0].keys) == years
     for index, year in enumerate(years):
         assert shifted[year] == pytest.approx(_DEFAULT_BASELINE[index])
-    with pytest.raises(Exception, match="unknown labels"):
-        invoke_public_compute(
-            labelled_pkg,
-            labelled_pkg.compute_output_baseline,
-            {**_baseline_kwargs(labelled_pkg), "first_projection_year": 2024},
+
+    with pytest.raises(labelled_pkg.tensor.SchemaError, match="unknown labels"):
+        stage.bind(
+            country_name=labelled_pkg.data.COUNTRY_NAME_DEFAULT,
+            country_initial_debt=labelled_pkg.data.COUNTRY_INITIAL_DEBT_DEFAULT,
+            growth_baseline=labelled_pkg.data.GROWTH_BASELINE_DEFAULT,
+            interest_baseline=labelled_pkg.data.INTEREST_BASELINE_DEFAULT,
+            primary_balance_baseline=labelled_pkg.data.PRIMARY_BALANCE_BASELINE_DEFAULT,
         )
 
 
-def test_model_cells_and_honest_internals(labelled_pkg) -> None:
-    years = (2024, 2025, 2026, 2027, 2028)
-    kwargs = _baseline_kwargs(labelled_pkg, years=years)
-    kwargs.update(
-        {
-            "shock_year": 2025,
-            "shock_type": labelled_pkg.data.SHOCK_TYPE_DEFAULT,
-            "shock_magnitudes": labelled_pkg.data.SHOCK_MAGNITUDES_DEFAULT,
-        }
-    )
-    model = labelled_pkg.model.Model(**kwargs)
+def test_model_cells_runtime_internals_and_from_workbook(labelled_pkg) -> None:
+    model = labelled_pkg.Model.stage(first_projection_year=2024).from_defaults(shock_year=2025)
     assert model.baseline_path_internal.sel(TIME_PERIOD=2026) == pytest.approx(
         model.output_baseline[2026]
     )
@@ -168,3 +137,8 @@ def test_model_cells_and_honest_internals(labelled_pkg) -> None:
     assert dict(cells)[(2028,)].endswith("G10")
     assert model.shock_active[2024] == 0
     assert model.shock_active[2025] == 1
+
+    from_wb = labelled_pkg.Model.from_workbook(_WORKBOOK)
+    assert tuple(from_wb.output_baseline[year] for year in range(1, 6)) == pytest.approx(
+        _DEFAULT_BASELINE, abs=1e-9
+    )

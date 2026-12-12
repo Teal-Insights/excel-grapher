@@ -81,7 +81,6 @@ from excel_grapher.series_bindings.normalize import is_override_input
 from excel_grapher.series_bindings.resolve import (
     _bind_source_addresses,
     _execute_bind,
-    _structure_source_addresses,
     _WorkbookValues,
 )
 
@@ -1233,23 +1232,6 @@ def _key_read_as(series: BoundSeries, field: str) -> str:
     return str(bind.get("read", "auto"))
 
 
-def _labeller_evaluate_addresses(catalog: SeriesCatalog) -> set[str]:
-    """Return labeller cells and header sources the catalog may evaluate."""
-    addresses: set[str] = set()
-    for series in catalog.series.values():
-        if not series.axis_labels:
-            continue
-        cells = [
-            str(cell)
-            for cell in (
-                series.authored_cells if series.authored_cells is not None else series.cells
-            )
-        ]
-        addresses.update(cells)
-        addresses.update(_structure_source_addresses(dict(series.raw), cells))
-    return addresses
-
-
 @dataclass(frozen=True, slots=True)
 class _DynamicColumnMove:
     """A dynamic `OFFSET(cell, 0, cols)` whose anchor has no column axis."""
@@ -1450,7 +1432,6 @@ def resolve_offset_column_span(
     members: list[OffsetColumnMember] = []
     seen: dict[object, CanonicalAddress] = {}
     anchor_index: int | None = None
-    labellers = _labeller_evaluate_addresses(catalog)
     evaluators: dict[int, Any] = {}
     for col, address, series in layout.columns:
         point = series.key_point_for(address)
@@ -1470,7 +1451,7 @@ def resolve_offset_column_span(
                     address,
                     graph,
                     read_as=layout.read_as,
-                    evaluate_addresses=labellers,
+                    evaluate_addresses=set(),
                     evaluators=evaluators,
                 )
             key = _column_key_value(raw_key)
@@ -3251,46 +3232,12 @@ def collect_all_deps(
     """
     if catalog_edges is None:
         catalog_edges = collect_catalog_edges(catalog, graph, blank_rects=blank_rects)
-    deps = {
+    return {
         series.series_id: series_deps_from_edges(
             series, catalog_edges.by_consumer.get(series.series_id, ()), catalog, graph
         )
         for series in catalog.formula_series()
     }
-    return _with_labeller_edges(catalog, deps)
-
-
-def _with_labeller_edges(
-    catalog: SeriesCatalog, deps: dict[str, SeriesDeps]
-) -> dict[str, SeriesDeps]:
-    """Depend every runtime axis on the labeller that covers it.
-
-    The host axis contributes its labeller. A producer can be labelled by a
-    wider formula-header input than the host, or by a different window of
-    the same axis. That labeller has to be a parameter too: validation binds
-    the producer's axis template to it, and key indexes read its domain.
-    """
-    for series in catalog.formula_series():
-        info = deps.get(series.series_id)
-        if info is None:
-            continue
-        present = set(info.param_ids)
-        extra: list[str] = []
-        owners = (series, *(catalog.get(series_id) for series_id in info.param_ids))
-        for item in owners:
-            for axis in item.tensor_domain.axes:
-                labeller = catalog.runtime_labeller(axis.name, axis.keys)
-                if labeller is None or labeller.series_id == series.series_id:
-                    continue
-                if labeller.series_id in present:
-                    continue
-                present.add(labeller.series_id)
-                extra.append(labeller.series_id)
-        if not extra:
-            continue
-        extras = tuple(sid for sid in catalog.order if sid in set(extra))
-        deps[series.series_id] = replace(info, param_ids=info.param_ids + extras)
-    return deps
 
 
 def leaf_closure(

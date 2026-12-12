@@ -34,7 +34,6 @@ from excel_grapher.exporter.inverted_tree.catalog import (
     BoundSeries,
     SeriesCatalog,
     _cell_refs_support_series_index,
-    axis_extends_labeller,
 )
 from excel_grapher.exporter.inverted_tree.deps import (
     leaf_closure,
@@ -47,14 +46,26 @@ from excel_grapher.exporter.inverted_tree.input_annotations import (
     RenderedAnnotation,
     public_input_annotations,
 )
+from excel_grapher.exporter.inverted_tree.labels import (
+    LabelPlan,
+    emit_labels_module,
+    empty_label_plan,
+)
 from excel_grapher.exporter.inverted_tree.named_axes import (
     NamedAxes,
-    axis_template_data_source,
-    constant_runtime_labeller,
     layout_keys_source,
     python_identifier,
 )
 from excel_grapher.exporter.inverted_tree.schedule import scan_function_name, scc_external_params
+from excel_grapher.exporter.inverted_tree.stage_emit import (
+    emit_label_runtime_helpers,
+    emit_model_label_methods,
+    emit_model_stage_classes,
+    emit_staged_model_methods,
+    emit_staged_output_classes,
+    specs_class_name,
+    stage_class_name,
+)
 from excel_grapher.series_bindings.input_coerce import (
     AmbiguousWorkbookNeedle,
     input_value_map_from_series,
@@ -169,7 +180,6 @@ def named_codegen_fingerprint(catalog: SeriesCatalog, *, include: Collection[str
                 "series_id": series.series_id,
                 "direction": series.direction,
                 "dtype": series.dtype,
-                "axis_labels": series.axis_labels,
                 "domain": domain.to_dict(),
                 "required": [coord for coord in domain if coord in required],
                 "provenance": list(series.coordinate_cells.items()),
@@ -335,12 +345,14 @@ def _input_annotation(series: BoundSeries, domains: Mapping[str, str] = _NO_DOMA
 
 
 def _override_input_ids(
-    catalog: SeriesCatalog, deps: Mapping[str, SeriesDeps] | None = None
+    catalog: SeriesCatalog,
+    deps: Mapping[str, SeriesDeps] | None = None,
+    label_plan: LabelPlan | None = None,
 ) -> tuple[str, ...]:
     """Override input ids in the same order as `Model` constructor fields."""
     return tuple(
         series_id
-        for series_id in _input_series_ids(catalog, deps)
+        for series_id in _input_series_ids(catalog, deps, label_plan)
         if _is_override_series(catalog.get(series_id))
     )
 
@@ -402,18 +414,9 @@ def _value_types(dtype: str) -> str:
     return "(" + ", ".join(dict.fromkeys([*types, "str", "type(None)"])) + ")"
 
 
-def _coordinate_names(
-    series: BoundSeries, reserved: set[str], *, positional: bool = False
-) -> dict[str, str]:
+def _coordinate_names(series: BoundSeries, reserved: set[str]) -> dict[str, str]:
     """Return a loop-variable name for every key field of `series`."""
     names: dict[str, str] = {}
-    if positional and len(series.key_fields) == 1:
-        candidate = "_p"
-        while candidate in reserved:
-            candidate += "_"
-        names[series.key_fields[0]] = candidate
-        reserved.add(candidate)
-        return names
     for field in series.key_fields:
         candidate = python_identifier(field.lower())
         if candidate.startswith("xl_"):
@@ -423,211 +426,6 @@ def _coordinate_names(
         names[field] = candidate
         reserved.add(candidate)
     return names
-
-
-def _is_runtime_labeller(series: BoundSeries) -> bool:
-    return series.axis_labels is not None and series.direction != "constant"
-
-
-def _authored_label_axis(series: BoundSeries) -> Any:
-    """Return the axis an authored runtime labeller publishes."""
-    name = series.axis_labels
-    if name is None:
-        raise InvertedTreeExportError(
-            f"series {series.series_id!r}: runtime labeller declares no labelled axis"
-        )
-    return series.axis_named(name)
-
-
-def _axis_position_name(axis: Any) -> str:
-    return "_p_" + python_identifier(axis.name.lower())
-
-
-def _axis_var_name(axis: Any) -> str:
-    return "_ax_" + python_identifier(axis.name.lower())
-
-
-def _index_names_for(
-    series: BoundSeries, catalog: SeriesCatalog, names: Mapping[str, str]
-) -> dict[str, str]:
-    """Map runtime axis names to the position variable used in family tests."""
-    if _is_runtime_labeller(series):
-        return dict(names)
-    return {
-        axis.name: _axis_position_name(axis)
-        for axis in series.tensor_domain.axes
-        if catalog.runtime_labeller(axis.name, axis.keys) is not None
-    }
-
-
-def _runtime_axis_prologue(
-    catalog: SeriesCatalog, source: str, *, indent: str = "    "
-) -> list[str]:
-    """Bind `_ax_*` labeller axes referenced by a scalar formula body."""
-    lines: list[str] = []
-    seen: set[str] = set()
-    for series in catalog.series.values():
-        if not _is_runtime_labeller(series) or not series.tensor_domain.axes:
-            continue
-        axis = _authored_label_axis(series)
-        variable = _axis_var_name(axis)
-        if variable not in source or series.series_id in seen:
-            continue
-        seen.add(series.series_id)
-        lines.append(f"{indent}{variable} = {series.series_id}.domain.axis({axis.name!r})")
-    return lines
-
-
-def _labeller_axis_bindings(
-    series: BoundSeries, catalog: SeriesCatalog, named_axes: NamedAxes | None = None
-) -> list[tuple[str, str]]:
-    """Return `_ax_*` bindings for the labellers of `series` axes.
-
-    Each item is `(variable, source)`, with `source` an expression
-    `{labeller}.domain.axis(name)` or `{template}.bind(...)` when `series`
-    extends that labeller's integer timeline.
-    """
-    if _is_runtime_labeller(series):
-        return []
-    bindings: list[tuple[str, str]] = []
-    seen: set[str] = set()
-    for axis in series.tensor_domain.axes:
-        labeller = catalog.runtime_labeller(axis.name, axis.keys)
-        variable = _axis_var_name(axis)
-        if labeller is None or variable in seen:
-            continue
-        seen.add(variable)
-        base_source = f"{labeller.series_id}.domain.axis({axis.name!r})"
-        if axis_extends_labeller(axis, labeller):
-            template = axis_template_data_source(axis, named_axes, catalog)
-            bindings.append((variable, f"{template}.bind({base_source})"))
-        else:
-            bindings.append((variable, base_source))
-    return bindings
-
-
-def _bind_kwargs(series: BoundSeries, catalog: SeriesCatalog) -> str:
-    parts = [
-        f"{axis.name}={labeller.series_id}"
-        for axis in series.tensor_domain.axes
-        if (labeller := catalog.runtime_labeller(axis.name, axis.keys)) is not None
-        and labeller.series_id != series.series_id
-    ]
-    return ", ".join(parts)
-
-
-def _schema_check_kwargs(series: BoundSeries, catalog: SeriesCatalog) -> str:
-    """Return `schema.bind` kwargs for a formula parameter, or `""`.
-
-    External labellers use their series id, the name of that parameter.
-    A pure self-labeller returns `""` so the caller uses `schema.validate`,
-    which reads axes from the tensor. When an external labeller is present,
-    self-labelled axes are included as the parameter under validation.
-    `schema.bind` otherwise rejects them as missing labellers.
-    """
-    parts: list[str] = []
-    external = False
-    for axis in series.tensor_domain.axes:
-        labeller = catalog.runtime_labeller(axis.name, axis.keys)
-        if labeller is None:
-            continue
-        if labeller.series_id == series.series_id:
-            parts.append(f"{axis.name}={series.series_id}")
-        else:
-            external = True
-            parts.append(f"{axis.name}={labeller.series_id}")
-    if not external:
-        return ""
-    return ", ".join(parts)
-
-
-def _input_check_binds(series: BoundSeries, catalog: SeriesCatalog) -> tuple[str, str]:
-    """Return the `.required` expression and `schema.bind` kwargs.
-
-    An external labeller stays the check's keyword parameter
-    (`TIME_PERIOD=TIME_PERIOD`). A series that labels its own axis is not a
-    parameter; the value under validation supplies that axis
-    (`TIME_PERIOD=current_account`). `DomainTemplate.bind` selects the axis
-    by name, so the labelled axis need not be `axes[0]`.
-
-    A pure self-labeller leaves the schema kwargs empty so the checker calls
-    `schema.validate` and reads axes from the tensor. When any axis has an
-    external labeller, the schema kwargs include that labeller and every
-    self-labelled axis. Omitting the self axis makes `schema.bind` reject it
-    as a missing labeller.
-
-    `catalog.runtime_labeller` returns a header-inferred labeller. Only an
-    authored `axis_labels` series is `_is_runtime_labeller`, so no
-    `{SERIES}_POSITIONS` symbol is emitted. `.required` stays on the template.
-    A required template can be a proper subset of the series domain.
-    """
-    parts: list[str] = []
-    external = False
-    for axis in series.tensor_domain.axes:
-        labeller = catalog.runtime_labeller(axis.name, axis.keys)
-        if labeller is None:
-            continue
-        if labeller.series_id == series.series_id:
-            parts.append(f"{axis.name}={series.series_id}")
-        else:
-            external = True
-            parts.append(f"{axis.name}={axis.name}")
-    binding = _binding(series)
-    if not parts:
-        required = f"{binding}.required"
-    else:
-        required = f"{binding}.required.bind({', '.join(parts)})"
-    return required, (", ".join(parts) if external else "")
-
-
-def _required_expr(series: BoundSeries, catalog: SeriesCatalog) -> str:
-    if _is_runtime_labeller(series):
-        return f"{_binding(series)}_POSITIONS"
-    kwargs = _bind_kwargs(series, catalog)
-    if kwargs:
-        return f"{_binding(series)}.required.bind({kwargs})"
-    return f"{_binding(series)}.required"
-
-
-def _layout_axis(axis: Any, catalog: SeriesCatalog) -> Any:
-    """Return the labeller (or extended host axis) used for position indexes."""
-    labeller = catalog.runtime_labeller(axis.name, axis.keys)
-    if labeller is None or axis_extends_labeller(axis, labeller):
-        return axis
-    return labeller.axis_named(axis.name)
-
-
-def _labelled_axes_map(catalog: SeriesCatalog) -> dict[str, str]:
-    """Map each runtime axis name to its labeller series id."""
-    mapping: dict[str, str] = {}
-    for series in _retained(catalog):
-        if not _is_runtime_labeller(series) or series.axis_labels is None:
-            continue
-        name = series.axis_labels
-        existing = mapping.get(name)
-        if existing is not None and existing != series.series_id:
-            raise InvertedTreeExportError(
-                f"axis {name!r}: multiple runtime labellers {existing!r} and {series.series_id!r}"
-            )
-        mapping[name] = series.series_id
-    for name, series_id in catalog.header_labeller_ids().items():
-        mapping.setdefault(name, series_id)
-    return mapping
-
-
-def _deferred_runtime_inputs(
-    catalog: SeriesCatalog, deps: Mapping[str, SeriesDeps] | None = None
-) -> tuple[str, ...]:
-    """Inputs keyed on a runtime axis they do not themselves label."""
-    return tuple(
-        series_id
-        for series_id in _input_series_ids(catalog, deps)
-        if any(
-            (labeller := catalog.runtime_labeller(axis.name, axis.keys)) is not None
-            and labeller.series_id != series_id
-            for axis in catalog.get(series_id).tensor_domain.axes
-        )
-    )
 
 
 def _result_type(scc: Sequence[str]) -> str:
@@ -641,27 +439,11 @@ def _result_type(scc: Sequence[str]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _lambda_closes_over_axis(node: ast.AST) -> bool:
-    """True when a lambda in `node` reads an `_ax_*` labeller binding.
-
-    The binding is local to the formula. A lambda built in the enclosing
-    scan would see whichever member assigned the name last.
-    """
-    for child in ast.walk(node):
-        if not isinstance(child, ast.Lambda):
-            continue
-        for name in ast.walk(child):
-            if isinstance(name, ast.Name) and name.id.startswith("_ax_"):
-                return True
-    return False
-
-
 def _outermost_tables(node: ast.AST, local_names: set[str]) -> list[ast.Call]:
     """Tables and views that can be built once per call, outermost first.
 
     A table that reads the loop coordinate or a recurrence member is built
-    where it is used; views nested inside a hoisted table go with it. A
-    lambda that reads `_ax_*` stays inside the formula that binds that name.
+    where it is used; views nested inside a hoisted table go with it.
     """
     if (
         isinstance(node, ast.Call)
@@ -670,7 +452,6 @@ def _outermost_tables(node: ast.AST, local_names: set[str]) -> list[ast.Call]:
         and not any(
             isinstance(child, ast.Name) and child.id in local_names for child in ast.walk(node)
         )
-        and not _lambda_closes_over_axis(node)
     ):
         return [node]
     found: list[ast.Call] = []
@@ -902,9 +683,8 @@ def _semantic_body(
     (Excel) instead of AVERAGE-skipped `None`.
     """
     reserved = set(catalog.series) | set(_RESERVED_NAMES)
-    names = _coordinate_names(series, reserved, positional=_is_runtime_labeller(series))
-    index_names = _index_names_for(series, catalog, names)
-    layout_axes = tuple(_layout_axis(axis, catalog) for axis in series.tensor_domain.axes)
+    names = _coordinate_names(series, reserved)
+    layout_axes = series.tensor_domain.axes
     groups: dict[str, list[tuple[object, ...]]] = {}
     tables: dict[str, str] = {}
     used: set[str] = {"XlError"}
@@ -1023,18 +803,8 @@ def _semantic_body(
             for expression in literal_groups:
                 del groups[expression]
             table = f"_{series.series_id.upper()}_LITERALS"
-            if index_names:
-                literals = {
-                    tuple(
-                        axis.keys.index(key) if axis.name in index_names else key
-                        for axis, key in zip(layout_axes, coord, strict=True)
-                    ): value
-                    for coord, value in literals.items()
-                }
             literal_tables[table] = literals
-            selectors = ", ".join(
-                index_names.get(axis.name, names[axis.name]) for axis in series.tensor_domain.axes
-            )
+            selectors = ", ".join(names[axis.name] for axis in series.tensor_domain.axes)
             groups[f"as_measure(data.{table}[{selectors},])"] = list(literals)
     table_lines = [f"    {alias} = {source}" for source, alias in tables.items()]
     if series.single_valued:
@@ -1043,9 +813,8 @@ def _semantic_body(
                 f"series {series.series_id!r}: scalar series has no graph formula"
             )
         expression = next(iter(groups))
-        scanned = "\n".join((*tables, expression))
         if not deferred:
-            lines = [*_runtime_axis_prologue(catalog, scanned), *table_lines]
+            lines = [*table_lines]
             if _is_override_series(series):
                 lines[0:0] = [
                     "    if _override is not data.UNSET:",
@@ -1060,8 +829,6 @@ def _semantic_body(
                 ]
             )
             return lines, used
-        # The reader runs after every member of the scan has assigned `_ax_*`.
-        # The binding has to be local to this function, ahead of the body.
         used.add("CoordinateReader")
         formula = f"{series.series_id}_formula"
         lines = []
@@ -1075,7 +842,6 @@ def _semantic_body(
         lines.extend(
             [
                 f"    def {formula}() -> {_value_annotation(series)}:",
-                *_runtime_axis_prologue(catalog, scanned, indent="        "),
                 *[f"    {line}" if line else line for line in table_lines],
                 f"        return {expression}",
                 "",
@@ -1084,7 +850,7 @@ def _semantic_body(
         )
         return lines, used
     occupied = reserved
-    required = _required_expr(series, catalog)
+    required = f"{_binding(series)}.required"
 
     def temporary(base: str) -> str:
         candidate = base
@@ -1093,41 +859,13 @@ def _semantic_body(
         occupied.add(candidate)
         return candidate
 
-    raw_bindings = _labeller_axis_bindings(series, catalog, named_axes)
-    lines: list[str] = []
-    bindings: list[tuple[str, str]] = []
-    for variable, source in raw_bindings:
-        if ".bind(" in source:
-            cached_axis = temporary(f"_{series.series_id}{variable}")
-            lines.append(f"    {cached_axis} = {source}")
-            bindings.append((variable, cached_axis))
-        else:
-            bindings.append((variable, source))
-    # A hoisted table is built in this function, before the formula runs.
-    hoisted = "\n".join(tables)
-    lines.extend(
-        f"    {variable} = {source}"
-        for variable, source in bindings
-        if re.search(rf"\b{re.escape(variable)}\b", hoisted)
-    )
-    lines.extend(table_lines)
+    lines: list[str] = list(table_lines)
 
     formula = temporary(f"{series.series_id}_formula" if deferred else "formula")
     parameters = ", ".join(
-        f"{names[axis.name]}: {axis.key_type.__name__}"
-        if not _is_runtime_labeller(series)
-        else f"{names[axis.name]}: int"
-        for axis in series.tensor_domain.axes
+        f"{names[axis.name]}: {axis.key_type.__name__}" for axis in series.tensor_domain.axes
     )
     lines.append(f"    def {formula}({parameters}) -> {_value_annotation(series)}:")
-    # Readers run after every scan member assigns `_ax_*`, so the name is local.
-    for variable, source in bindings:
-        lines.append(f"        {variable} = {source}")
-    for axis in series.tensor_domain.axes:
-        if axis.name in index_names and not _is_runtime_labeller(series):
-            lines.append(
-                f"        {index_names[axis.name]} = {_axis_var_name(axis)}.position({names[axis.name]})"
-            )
     for remap_name, mapping in key_remaps.items():
         lines.append(f"        {remap_name} = {mapping!r}")
     if _is_override_series(series):
@@ -1148,23 +886,10 @@ def _semantic_body(
             all_coordinates,
             layout_axes,
             names,
-            index_names=index_names,
         )
         if synthesized is not None:
             return synthesized
         selectors = ", ".join(names[axis.name] for axis in series.tensor_domain.axes)
-        if index_names:
-            selectors = ", ".join(
-                index_names.get(axis.name, names[axis.name]) for axis in series.tensor_domain.axes
-            )
-            indexed = tuple(
-                tuple(
-                    axis.keys.index(key) if axis.name in index_names else key
-                    for axis, key in zip(layout_axes, coord, strict=True)
-                )
-                for coord in coordinates
-            )
-            return f"({selectors},) in {indexed!r}"
         return f"({selectors},) in {tuple(coordinates)!r}"
 
     # Put the largest family last as the unconditional return, avoiding an
@@ -1191,45 +916,18 @@ def _semantic_body(
                 ]
             )
         if not deferred:
-            if _is_runtime_labeller(series):
-                used.add("label_axis")
-            lines.append(f"    return {_materialize(series, catalog, required)}")
-    elif _is_runtime_labeller(series):
-        used.add("label_axis")
-        used.add("CoordinateReader")
-        axis = _authored_label_axis(series)
-        lines.extend(
-            [
-                f"    {series.series_id} = CoordinateReader({series.series_id!r}, {required}, {formula})",
-                "    return Series.from_labels(",
-                f"        {_binding(series)},",
-                f"        label_axis({axis.name!r}, tuple({series.series_id}[p] for p in {required}), {axis.key_type.__name__})",
-                "    )",
-            ]
-        )
+            lines.append(f"    return {_materialize(series, required)}")
     else:
         used.add("evaluate")
-        collect = f"{_binding(series)}.collect(evaluate({formula}, {required})"
-        if required != f"{_binding(series)}.required":
-            collect += f", domain={required}"
-        lines.append(f"    return {collect})")
+        lines.append(f"    return {_binding(series)}.collect(evaluate({formula}, {required}))")
     return lines, used
 
 
-def _materialize(series: BoundSeries, catalog: SeriesCatalog, required: str | None = None) -> str:
+def _materialize(series: BoundSeries, required: str | None = None) -> str:
     """Publish a completed demand-driven reader as an immutable tensor."""
     if required is None:
-        required = _required_expr(series, catalog)
-    if _is_runtime_labeller(series):
-        axis = _authored_label_axis(series)
-        return (
-            f"Series.from_labels({_binding(series)}, "
-            f"label_axis({axis.name!r}, tuple({series.series_id}[p] for p in {required}), "
-            f"{axis.key_type.__name__}))"
-        )
+        required = f"{_binding(series)}.required"
     records = f"(coord, {series.series_id}[coord]) for coord in {required}"
-    if required != f"{_binding(series)}.required":
-        return f"{_binding(series)}.collect(({records}), domain={required})"
     return f"{_binding(series)}.collect({records})"
 
 
@@ -1254,7 +952,7 @@ def _signature(
     return f"def {name}({('*, ' + joined) if joined else ''}) -> {rendered}:"
 
 
-def _schema_checks(params: Sequence[BoundSeries], catalog: SeriesCatalog) -> list[str]:
+def _schema_checks(params: Sequence[BoundSeries]) -> list[str]:
     """Validate tensor parameters that arrive from outside the generated model.
 
     Results of other named functions are `Series` instances validated on
@@ -1264,16 +962,16 @@ def _schema_checks(params: Sequence[BoundSeries], catalog: SeriesCatalog) -> lis
     for series in params:
         if series.single_valued or series.direction not in {"input", "constant"}:
             continue
-        kwargs = _schema_check_kwargs(series, catalog)
-        schema = f"{_binding(series)}.schema"
-        if kwargs:
-            lines.append(f"    {schema}.bind({kwargs}).validate({series.series_id})")
-        else:
-            lines.append(f"    {schema}.validate({series.series_id})")
+        lines.append(f"    {_binding(series)}.schema.validate({series.series_id})")
     return lines
 
 
-def _publish_line(series: BoundSeries, constants: str | None = None) -> str:
+def _publish_line(
+    series: BoundSeries,
+    constants: str | None = None,
+    *,
+    dynamic_axes: Sequence[str] = (),
+) -> str:
     name = series.series_id.upper()
     arguments = (
         [f"key={series.key_fields!r}", "domain=None"]
@@ -1282,6 +980,8 @@ def _publish_line(series: BoundSeries, constants: str | None = None) -> str:
     )
     if constants is not None:
         arguments.append(f"constants={constants}")
+    if dynamic_axes:
+        arguments.append(f"dynamic_axes={tuple(dynamic_axes)!r}")
     if series.single_valued:
         arguments.append(f"cells=data.{name}_CELLS")
     else:
@@ -1335,7 +1035,7 @@ def emit_named_internals(
                     _publish_line(series),
                     signature,
                     f'    """Compute `{series.series_id}` using authored coordinate identities."""',
-                    *_schema_checks(params, catalog),
+                    *_schema_checks(params),
                     *body,
                 ]
             )
@@ -1344,9 +1044,6 @@ def emit_named_internals(
     tensor_names = ["Domain", "Series"]
     if any(_is_override_series(series) for series in _retained_formula_series(catalog)):
         tensor_names.append("Unset")
-    if "label_axis" in used:
-        tensor_names.append("label_axis")
-        used.remove("label_axis")
     used.update(splices.runtime)
     typing_names = ", ".join(sorted({"cast", *splices.typing}))
     lines = [
@@ -1370,7 +1067,6 @@ def _family_condition(
     universe: set[tuple[object, ...]],
     axes: Sequence[Any],
     names: Mapping[str, str],
-    index_names: Mapping[str, str] | None = None,
 ) -> str | None:
     """Describe a formula family by its axis relations rather than a coordinate list.
 
@@ -1382,13 +1078,12 @@ def _family_condition(
     members = set(coordinates)
     tests: list[str] = []
     selected: list[set[object]] = []
-    positions = index_names or {}
     for index, axis in enumerate(axes):
         present = [key for key in axis.keys if any(coord[index] == key for coord in universe)]
         keys = [key for key in present if any(coord[index] == key for coord in members)]
         selected.append(set(keys))
-        name = positions.get(axis.name, names[axis.name])
-        emitted = [axis.keys.index(key) for key in keys] if axis.name in positions else list(keys)
+        name = names[axis.name]
+        emitted = list(keys)
         if len(keys) == len(present):
             continue
         if len(keys) == 1:
@@ -1396,9 +1091,7 @@ def _family_condition(
             continue
         first, last = present.index(keys[0]), present.index(keys[-1])
         contiguous = present[first : last + 1] == keys
-        ascending = axis.name in positions or (
-            axis.key_type is int and present == sorted(cast(Sequence[int], present))
-        )
+        ascending = axis.key_type is int and present == sorted(cast(Sequence[int], present))
         if contiguous and ascending:
             if last == len(present) - 1:
                 tests.append(f"{name} >= {emitted[0]!r}")
@@ -1415,25 +1108,10 @@ def _family_condition(
     }
     if product == members:
         return " and ".join(tests) if tests else None
-    relation = _diagonal_condition(
-        members, universe, product, tests, axes, names, index_names=positions
-    )
+    relation = _diagonal_condition(members, universe, product, tests, axes, names)
     if relation is not None:
         return relation
-    return _union_condition(members, universe, axes, names, index_names=positions)
-
-
-def _diagonal_operand(
-    axis: Any, names: Mapping[str, str], positions: Mapping[str, str], *, key_space: bool
-) -> str:
-    """Name one side of a diagonal test.
-
-    A runtime axis in key space is the key at its position. That keeps a
-    static integer axis and a runtime axis in one space.
-    """
-    if key_space and axis.name in positions:
-        return f"{_axis_var_name(axis)}.keys[{positions[axis.name]}]"
-    return positions.get(axis.name, names[axis.name])
+    return _union_condition(members, universe, axes, names)
 
 
 def _diagonal_condition(
@@ -1443,45 +1121,27 @@ def _diagonal_condition(
     tests: Sequence[str],
     axes: Sequence[Any],
     names: Mapping[str, str],
-    index_names: Mapping[str, str] | None = None,
 ) -> str | None:
-    """Return a band test for one diagonal of two integer axes.
-
-    A runtime axis paired with a static integer axis is compared in key
-    space: the labelled side is the key at its position. Two runtime axes
-    stay in position space.
-    """
-    positions = index_names or {}
-    integer_axes = [
-        index for index, axis in enumerate(axes) if axis.key_type is int or axis.name in positions
-    ]
+    """Return a band test for one diagonal of two integer axes."""
+    integer_axes = [index for index, axis in enumerate(axes) if axis.key_type is int]
     for position, left in enumerate(integer_axes):
         for right in integer_axes[position + 1 :]:
             left_axis = axes[left]
             right_axis = axes[right]
-            left_positional = left_axis.name in positions
-            right_positional = right_axis.name in positions
-            key_space = left_positional != right_positional
-            if key_space and (left_axis.key_type is not int or right_axis.key_type is not int):
-                continue
 
             def difference(
                 coord: tuple[object, ...],
                 left: int = left,
                 right: int = right,
-                key_space: bool = key_space,
-                use_positions: bool = left_positional or right_positional,
             ) -> int:
-                if key_space or not use_positions:
-                    return cast(int, coord[right]) - cast(int, coord[left])
-                return axes[right].keys.index(coord[right]) - axes[left].keys.index(coord[left])
+                return cast(int, coord[right]) - cast(int, coord[left])
 
             differences = sorted({difference(coord) for coord in members})
             low, high = differences[0], differences[-1]
             if differences != list(range(low, high + 1)):
                 continue
-            left_name = _diagonal_operand(left_axis, names, positions, key_space=key_space)
-            right_name = _diagonal_operand(right_axis, names, positions, key_space=key_space)
+            left_name = names[left_axis.name]
+            right_name = names[right_axis.name]
             for candidates, prefix in ((universe, []), (product, tests)):
                 if {coord for coord in candidates if low <= difference(coord) <= high} != members:
                     continue
@@ -1505,25 +1165,22 @@ def _union_condition(
     universe: set[tuple[object, ...]],
     axes: Sequence[Any],
     names: Mapping[str, str],
-    index_names: Mapping[str, str] | None = None,
 ) -> str | None:
     """A family that splits along one axis into a few expressible sub-families."""
-    positions = index_names or {}
     for index, axis in enumerate(axes):
         keys = [key for key in axis.keys if any(coord[index] == key for coord in members)]
         if not 2 <= len(keys) <= 8:
             continue
         parts: list[str] = []
-        name = positions.get(axis.name, names[axis.name])
+        name = names[axis.name]
         for key in keys:
             group = [coord for coord in members if coord[index] == key]
             restricted = {coord for coord in universe if coord[index] == key}
-            emitted = axis.keys.index(key) if axis.name in positions else key
-            selector = f"{name} == {emitted!r}"
+            selector = f"{name} == {key!r}"
             if set(group) == restricted:
                 parts.append(selector)
                 continue
-            inner = _family_condition(group, restricted, axes, names, index_names=positions)
+            inner = _family_condition(group, restricted, axes, names)
             if inner is None:
                 break
             parts.append(f"({selector} and {inner})")
@@ -1560,7 +1217,7 @@ def _emit_recurrence_group(
             "",
             _signature(scan_function_name(scc), params, result_type, domains, splices=splices),
             f'    """Evaluate the recurrence group {joined} and publish complete tensors."""',
-            *_schema_checks(params, catalog),
+            *_schema_checks(params),
         ]
     )
     members = frozenset(scc)
@@ -1580,7 +1237,7 @@ def _emit_recurrence_group(
     lines.append(f"    return {result_type}(")
     for sid in scc:
         series = catalog.get(sid)
-        value = f"{sid}[()]" if series.single_valued else _materialize(series, catalog)
+        value = f"{sid}[()]" if series.single_valued else _materialize(series)
         lines.append(f"        {sid}={value},")
     lines.append("    )")
     return "\n".join(lines), used
@@ -1591,64 +1248,23 @@ def _emit_recurrence_group(
 # ---------------------------------------------------------------------------
 
 
-def _runtime_constant_labellers(
-    series: BoundSeries, catalog: SeriesCatalog
-) -> list[tuple[str, str]]:
-    """Return `(axis_name, labeller_id)` pairs for a runtime-labelled constant."""
-    if series.direction != "constant" or series.single_valued:
-        return []
-    return [
-        (axis.name, labeller.series_id)
-        for axis in series.tensor_domain.axes
-        if (labeller := catalog.runtime_labeller(axis.name, axis.keys)) is not None
-    ]
-
-
-def _aligned_constant_names(
-    catalog: SeriesCatalog,
-    deps: Mapping[str, SeriesDeps],
-    scc_map: Mapping[str, tuple[str, ...]],
-) -> dict[str, str]:
-    """Assign collision-free private `Model` attributes for runtime-labelled constants."""
-    referenced: set[str] = set()
-    reserved: set[str] = {
-        *catalog.series,
-        *(f"_{sid}__override" for sid in _override_input_ids(catalog, deps)),
-        "from_defaults",
-        "from_workbook",
-        "describe",
-        "cells",
-        "_validate",
-        "_INPUT_IDS",
-    }
-    for series in _retained_formula_series(catalog):
-        scc = scc_map.get(series.series_id, (series.series_id,))
-        if len(scc) > 1:
-            reserved.add(f"_{scan_function_name(scc)}")
-        info = deps.get(series.series_id)
-        if info is not None:
-            referenced.update(info.param_ids)
-    names: dict[str, str] = {}
-    for sid in catalog.order:
-        if sid not in referenced:
-            continue
-        series = catalog.get(sid)
-        if not _runtime_constant_labellers(series, catalog):
-            continue
-        candidate = f"_{sid}"
-        while candidate in reserved:
-            candidate += "_"
-        reserved.add(candidate)
-        names[sid] = candidate
-    return names
-
-
 def _model_return_call(callee: str, call_args: Sequence[str]) -> list[str]:
     """Render `return {callee}(...)`, wrapping past 100 columns."""
     one_line = f"        return {callee}({', '.join(call_args)})"
     if len(one_line) <= 100 or not call_args:
         return [one_line]
     lines = [f"        return {callee}("]
+    lines.extend(f"            {arg}," for arg in call_args)
+    lines.append("        )")
+    return lines
+
+
+def _model_assign_call(target: str, callee: str, call_args: Sequence[str]) -> list[str]:
+    """Render `{target} = {callee}(...)`, wrapping past 100 columns."""
+    one_line = f"        {target} = {callee}({', '.join(call_args)})"
+    if len(one_line) <= 100 or not call_args:
+        return [one_line]
+    lines = [f"        {target} = {callee}("]
     lines.extend(f"            {arg}," for arg in call_args)
     lines.append("        )")
     return lines
@@ -1666,38 +1282,22 @@ def _model_method_def(name: str, return_type: str) -> list[str]:
     ]
 
 
-def _model_aligned_constant(
-    series: BoundSeries,
-    attr_name: str,
-    catalog: SeriesCatalog,
-    domains: Mapping[str, str] = _NO_DOMAINS,
-    *,
-    splices: _Splices,
-) -> list[str]:
-    """Emit a memoized `Model` helper aligning a constant onto active labellers."""
-    pairs = _runtime_constant_labellers(series, catalog)
-    call_args = [
-        f"data.{series.series_id.upper()}",
-        *(f"{axis_name}=self.{labeller_id}" for axis_name, labeller_id in pairs),
-    ]
-    return [
-        "    @cached_property",
-        *_model_method_def(attr_name, splices.annotation(_annotation(series, domains))),
-        *_model_return_call("align_runtime_keys", call_args),
-    ]
-
-
 def _argument_source(
     series_id: str,
     catalog: SeriesCatalog,
-    aligned_constants: Mapping[str, str] = _NO_DOMAINS,
+    label_plan: LabelPlan | None = None,
 ) -> str:
     series = catalog.get(series_id)
     if series.direction == "constant":
-        aligned = aligned_constants.get(series_id)
-        if aligned is not None:
-            return f"self.{aligned}"
         return f"data.{series_id.upper()}"
+    if (
+        label_plan is not None
+        and not series.single_valued
+        and label_plan.series_plan(series_id) is not None
+    ):
+        if series.direction == "input":
+            return f"_to_internal_value({series_id!r}, self.{series_id}, self._schemas.get({series_id!r}))"
+        return f"_to_internal_value({series_id!r}, self.{series_id})"
     return f"self.{series_id}"
 
 
@@ -1792,6 +1392,7 @@ def _input_check(
     catalog: SeriesCatalog,
     domains: Mapping[str, str] = _NO_DOMAINS,
     *,
+    label_plan: LabelPlan | None = None,
     splices: _Splices,
 ) -> tuple[list[str], set[str], list[str]]:
     """Coerce dtype, validate schema and domain, then apply the value map."""
@@ -1806,23 +1407,23 @@ def _input_check(
                 f"        return {series_id}",
             ]
         )
-    runtime_axes = [
-        (axis, labeller)
-        for axis in series.tensor_domain.axes
-        if (labeller := catalog.runtime_labeller(axis.name, axis.keys)) is not None
-        and labeller.series_id != series.series_id
-    ]
-    extras = [
-        f"{axis.name}: {splices.annotation(_annotation(labeller, domains))}"
-        for axis, labeller in runtime_axes
-    ]
-    required, schema_bind = _input_check_binds(series, catalog)
+    is_dynamic = (
+        not series.single_valued
+        and label_plan is not None
+        and label_plan.series_plan(series_id) is not None
+    )
+    extras = ["schema: TensorSchema | None = None"] if is_dynamic else []
     if not series.single_valued:
         schema = f"{_binding(series)}.schema"
-        if schema_bind:
-            lines.append(f"    {schema}.bind({schema_bind}).validate({series_id})")
+        if is_dynamic:
+            lines.append(f"    _active_schema = {schema} if schema is None else schema")
+            lines.append(f"    _active_schema.validate({series_id})")
+            required = "_active_schema.domain"
         else:
             lines.append(f"    {schema}.validate({series_id})")
+            required = f"{_binding(series)}.required"
+    else:
+        required = ""
     measure_domain = measure_domain_from_series(series.raw)
     used.add("coerce_input_measure")
     lines.extend(_coerce_input_lines(series, series_id, quoted_id, measure_domain))
@@ -1887,15 +1488,18 @@ def _input_check_functions(
     domains: Mapping[str, str] = _NO_DOMAINS,
     deps: Mapping[str, SeriesDeps] | None = None,
     *,
+    label_plan: LabelPlan | None = None,
     splices: _Splices,
 ) -> tuple[list[str], list[str], set[str]]:
     """Collect non-trivial input check sources and the runtime helpers they use."""
     checks: list[str] = []
     checked: list[str] = []
     used: set[str] = set()
-    for series_id in _input_series_ids(catalog, deps):
+    for series_id in _input_series_ids(catalog, deps, label_plan):
         series = catalog.get(series_id)
-        body, check_used, extras = _input_check(series, catalog, domains, splices=splices)
+        body, check_used, extras = _input_check(
+            series, catalog, domains, label_plan=label_plan, splices=splices
+        )
         if len(body) == 1 and body[0] == f"    return {series.series_id}":
             continue
         used |= check_used
@@ -1917,10 +1521,14 @@ def emit_named_validation(
     catalog: SeriesCatalog,
     domains: Mapping[str, str] = _NO_DOMAINS,
     deps: Mapping[str, SeriesDeps] | None = None,
+    *,
+    label_plan: LabelPlan | None = None,
 ) -> str:
     """Emit input schema, dtype, domain, and value-map checks for `Model` construction."""
     splices = _Splices()
-    checks, checked, used = _input_check_functions(catalog, domains, deps, splices=splices)
+    checks, checked, used = _input_check_functions(
+        catalog, domains, deps, label_plan=label_plan, splices=splices
+    )
     used |= splices.runtime
     lines = [
         '"""Input schema, domain, and value-map checks for bound Model arguments."""',
@@ -1939,8 +1547,13 @@ def emit_named_validation(
     if any(not catalog.get(sid).single_valued for sid in checked):
         local.append("from . import data")
     local.extend(_generated_helper_imports(used))
+    tensor_imports: list[str] = []
+    if "TensorSchema" in blob:
+        tensor_imports.append("TensorSchema")
     if "UNSET" in blob or "Unset" in blob:
-        local.append("from .tensor import UNSET, Unset")
+        tensor_imports.extend(["UNSET", "Unset"])
+    if tensor_imports:
+        local.append(f"from .tensor import {', '.join(tensor_imports)}")
     extra = [*stdlib, *(["", *local] if stdlib and local else local)]
     if extra:
         lines.extend(extra)
@@ -1962,23 +1575,37 @@ def _model_attribute(
     deps: Mapping[str, SeriesDeps],
     catalog: SeriesCatalog,
     domains: Mapping[str, str] = _NO_DOMAINS,
-    aligned_constants: Mapping[str, str] = _NO_DOMAINS,
     *,
+    label_plan: LabelPlan | None = None,
     splices: _Splices,
 ) -> list[str]:
     series_id = series.series_id
     call_args = [
-        f"{sid}={_argument_source(sid, catalog, aligned_constants)}"
-        for sid in deps[series_id].param_ids
+        f"{sid}={_argument_source(sid, catalog, label_plan)}" for sid in deps[series_id].param_ids
     ]
     lines = [
         "    @cached_property",
         *_model_method_def(series_id, splices.annotation(_annotation(series, domains))),
     ]
+    has_dynamic = (
+        not series.single_valued
+        and label_plan is not None
+        and label_plan.series_plan(series_id) is not None
+    )
     if _is_override_series(series):
         lines.append(f'        _override = getattr(self, "_{series_id}__override", data.UNSET)')
+        if has_dynamic:
+            lines.append(
+                f"        _override = _to_internal_value({series_id!r}, _override, self._schemas.get({series_id!r}))"
+            )
         call_args.append("_override=_override")
-    lines.extend(_model_return_call(f"internals.{series_id}", call_args))
+    if has_dynamic:
+        lines.extend(_model_assign_call("_result", f"internals.{series_id}", call_args))
+        lines.append(
+            f"        return labels.relabel_series_for({series_id!r}, _result, self._eval_axes_for({series_id!r}))"
+        )
+    else:
+        lines.extend(_model_return_call(f"internals.{series_id}", call_args))
     return lines
 
 
@@ -1987,38 +1614,50 @@ def _model_recurrence_group(
     deps: Mapping[str, SeriesDeps],
     catalog: SeriesCatalog,
     domains: Mapping[str, str] = _NO_DOMAINS,
-    aligned_constants: Mapping[str, str] = _NO_DOMAINS,
     *,
+    label_plan: LabelPlan | None = None,
     splices: _Splices,
 ) -> list[str]:
     name = scan_function_name(scc)
     params = scc_external_params(scc, deps, catalog.order)
-    call_args = [f"{sid}={_argument_source(sid, catalog, aligned_constants)}" for sid in params]
+    call_args = [f"{sid}={_argument_source(sid, catalog, label_plan)}" for sid in params]
     lines = [
         "    @cached_property",
         *_model_method_def(f"_{name}", f"internals.{_result_type(scc)}"),
         *_model_return_call(f"internals.{name}", call_args),
     ]
     for sid in scc:
+        member = catalog.get(sid)
+        has_dynamic = (
+            not member.single_valued
+            and label_plan is not None
+            and label_plan.series_plan(sid) is not None
+        )
+        ret = (
+            f"        return labels.relabel_series_for({sid!r}, self._{name}.{sid}, self._eval_axes_for({sid!r}))"
+            if has_dynamic
+            else f"        return self._{name}.{sid}"
+        )
         lines.extend(
             [
                 "",
                 "    @cached_property",
-                *_model_method_def(sid, splices.annotation(_annotation(catalog.get(sid), domains))),
-                f"        return self._{name}.{sid}",
+                *_model_method_def(sid, splices.annotation(_annotation(member, domains))),
+                ret,
             ]
         )
     return lines
 
 
 def _input_series_ids(
-    catalog: SeriesCatalog, deps: Mapping[str, SeriesDeps] | None = None
+    catalog: SeriesCatalog,
+    deps: Mapping[str, SeriesDeps] | None = None,
+    label_plan: LabelPlan | None = None,
 ) -> tuple[str, ...]:
     """Input series ids in catalog order.
 
-    Includes retained inputs and inputs with an empty graph intersection that
-    a retained formula still names. Lookup emission reads those tensors even
-    though they are not graph leaves.
+    Includes retained inputs, inputs with an empty graph intersection that a
+    retained formula still names, and inputs driving dynamic label formulas.
     """
     extras = (
         set()
@@ -2029,6 +1668,8 @@ def _input_series_ids(
             if series.direction == "input"
         }
     )
+    if label_plan is not None:
+        extras.update(label_plan.all_driver_inputs)
     selected: list[str] = []
     for series_id in catalog.order:
         series = catalog.get(series_id)
@@ -2047,27 +1688,12 @@ def _input_name_set(names: Sequence[str]) -> str:
 
 
 def _bind_inputs_source(
-    catalog: SeriesCatalog,
     override_ids: Sequence[str] = (),
-    deps: Mapping[str, SeriesDeps] | None = None,
 ) -> list[str]:
-    """Emit `_bind_inputs`, the shared CHECKS path for Model and input bundles.
-
-    `align_snapshot` is set by `from_workbook`. Caller-built models and
-    `compute_*` bundles leave snapshot keys in place so CHECKS rejects them.
-    """
-    deferred = _deferred_runtime_inputs(catalog, deps)
-    lines: list[str] = []
-    if deferred:
-        lines.append(
-            "def _bind_inputs("
-            "target: object, inputs: dict[str, Any], *, validate: bool = True, "
-            "align_snapshot: bool = False) -> None:"
-        )
-    else:
-        lines.append(
-            "def _bind_inputs(target: object, inputs: dict[str, Any], *, validate: bool = True) -> None:"
-        )
+    """Emit `_bind_inputs`, the shared CHECKS path for Model and input bundles."""
+    lines: list[str] = [
+        "def _bind_inputs(target: object, inputs: dict[str, Any], *, validate: bool = True) -> None:"
+    ]
     if override_ids:
         lines.extend(
             [
@@ -2091,67 +1717,10 @@ def _bind_inputs_source(
             f"            {plain}",
             "        return",
             "    for name, value in inputs.items():",
-        ]
-    )
-    if deferred:
-        names = ", ".join(repr(name) for name in deferred)
-        lines.append(f"        if name in {{{names}}}:")
-        lines.append("            continue")
-    lines.extend(
-        [
             "        check = validation.CHECKS.get(name)",
             f"        {checked}",
         ]
     )
-    if not deferred:
-        return _with_override_ids(lines, override_ids)
-    labellers = tuple(
-        series.series_id for series in _retained(catalog) if _is_runtime_labeller(series)
-    )
-    if labellers:
-        quoted = ", ".join(repr(name) for name in labellers)
-        lines.append(f"    for name in ({quoted},):")
-        lines.append("        getattr(target, name)")
-    for series_id in deferred:
-        series = catalog.get(series_id)
-        extras = []
-        for axis in series.tensor_domain.axes:
-            labeller = catalog.runtime_labeller(axis.name, axis.keys)
-            if labeller is not None and labeller.series_id != series.series_id:
-                extras.append(f"{axis.name}=target.{labeller.series_id}")
-        extra = f", {', '.join(extras)}" if extras else ""
-        align = (
-            [
-                "        if align_snapshot:",
-                f"            value = align_runtime_keys(value{extra})",
-            ]
-            if extra
-            else []
-        )
-        if override_ids:
-            lines.extend(
-                [
-                    f"    if {series_id!r} in inputs:",
-                    f"        value = inputs[{series_id!r}]",
-                    *align,
-                    f"        check = validation.CHECKS.get({series_id!r})",
-                    f"        store({series_id!r}, value if check is None else check(value{extra}))",
-                ]
-            )
-        else:
-            lines.extend(
-                [
-                    f"    if {series_id!r} in inputs:",
-                    f"        value = inputs[{series_id!r}]",
-                    *align,
-                    f"        check = validation.CHECKS.get({series_id!r})",
-                    "        setattr(",
-                    "            target,",
-                    f"            {series_id!r},",
-                    f"            value if check is None else check(value{extra}),",
-                    "        )",
-                ]
-            )
     return _with_override_ids(lines, override_ids)
 
 
@@ -2170,11 +1739,12 @@ def _model_from_defaults(
     deps: Mapping[str, SeriesDeps] | None = None,
     default_exprs: Mapping[str, str] | None = None,
     *,
+    label_plan: LabelPlan | None = None,
     splices: _Splices,
 ) -> list[str]:
     """Bind every input from `data.*_DEFAULT`, then apply keyword overrides."""
     exprs = default_exprs or {}
-    inputs = [catalog.get(sid) for sid in _input_series_ids(catalog, deps)]
+    inputs = [catalog.get(sid) for sid in _input_series_ids(catalog, deps, label_plan)]
     lines = ["", "    @classmethod"]
     if not inputs:
         lines.extend(
@@ -2208,48 +1778,10 @@ def _model_from_defaults(
     return lines
 
 
-def _from_workbook_return(align_snapshot: bool) -> list[str]:
-    """Finish `from_workbook` after the cell values are in `values`.
-
-    Workbook loads may carry snapshot keys for a runtime axis. Only that path
-    aligns them onto the labeller. A caller-supplied series keeps its keys.
-    """
-    if not align_snapshot:
-        return ["        return cls(**values)"]
-    return [
-        "        instance = cls.__new__(cls)",
-        "        if isinstance(instance, Model):",
-        "            _bind_inputs(instance, values, align_snapshot=True)",
-        "            return instance",
-        "        for name, value in values.items():",
-        "            object.__setattr__(instance, name, value)",
-        "        instance._validate(align_snapshot=True)",
-        "        return instance",
-    ]
-
-
-def _validate_method(align_snapshot: bool) -> list[str]:
-    """Emit `_validate`, optionally forwarding workbook key alignment."""
-    if align_snapshot:
-        signature = "    def _validate(self, *, align_snapshot: bool = False) -> None:"
-        bind = "        _bind_inputs(holder, values, align_snapshot=align_snapshot)"
-    else:
-        signature = "    def _validate(self) -> None:"
-        bind = "        _bind_inputs(holder, values)"
-    return [
-        signature,
-        "        holder = Model.__new__(Model)",
-        "        names = {field.name for field in fields(self)}",
-        "        values = {name: getattr(self, name) for name in names}",
-        bind,
-    ]
-
-
 def _bound_inputs_mixin(
     *,
     translate_workbook_values: bool,
     override_ids: Sequence[str] = (),
-    align_snapshot: bool = False,
 ) -> str:
     """Shared workbook bind and CHECKS validation for Model and input bundles."""
     if override_ids:
@@ -2297,7 +1829,8 @@ def _bound_inputs_mixin(
         '    """Shared workbook bind and CHECKS validation for Model and input bundles."""',
         "",
         "    __dataclass_fields__: ClassVar[dict[str, Field[Any]]]",
-        "    _INPUT_IDS: tuple[str, ...] = ()",
+        "    STAGE1_INPUTS: ClassVar[tuple[str, ...]] = ()",
+        "    _INPUT_IDS: ClassVar[tuple[str, ...]] = ()",
         "",
         "    @classmethod",
         "    def from_workbook(cls, workbook: Path | str, **overrides: object) -> Self:",
@@ -2310,12 +1843,16 @@ def _bound_inputs_mixin(
         *read_call,
         *read_tail,
         "        values.update(overrides)",
-        *_from_workbook_return(align_snapshot),
+        "        return cls(**values)",
         "",
         "    def __post_init__(self) -> None:",
         "        self._validate()",
         "",
-        *_validate_method(align_snapshot),
+        "    def _validate(self) -> None:",
+        "        holder = Model.__new__(Model)",
+        "        names = {field.name for field in fields(self)}",
+        "        values = {name: getattr(self, name) for name in names}",
+        "        _bind_inputs(holder, values)",
         *copy_back,
         "",
         "",
@@ -2345,9 +1882,29 @@ def _bound_inputs_mixin(
     return "\n".join(lines)
 
 
-def _model_init(catalog: SeriesCatalog, deps: Mapping[str, SeriesDeps] | None = None) -> list[str]:
+def _model_init(
+    catalog: SeriesCatalog,
+    deps: Mapping[str, SeriesDeps] | None = None,
+    label_plan: LabelPlan | None = None,
+) -> list[str]:
     """Install bound leaves; skip CHECKS when the bundle is already validated."""
-    input_ids = _input_series_ids(catalog, deps)
+    input_ids = _input_series_ids(catalog, deps, label_plan)
+    extra = (
+        [
+            "            self._resolved_axes: dict[str, Axis] = {}",
+            "            self._schemas: dict[str, TensorSchema] = {}",
+        ]
+        if label_plan is not None and label_plan.has_dynamic_labels
+        else []
+    )
+    extra_kw = (
+        [
+            "        self._resolved_axes = {}",
+            "        self._schemas = {}",
+        ]
+        if label_plan is not None and label_plan.has_dynamic_labels
+        else []
+    )
     return [
         "",
         "    def __init__(self, bundle: _BoundInputs | None = None, /, **inputs: Any) -> None:",
@@ -2360,24 +1917,26 @@ def _model_init(catalog: SeriesCatalog, deps: Mapping[str, SeriesDeps] | None = 
         '                raise TypeError("Model() does not accept keyword inputs with a bound bundle")',
         "            values = {field.name: getattr(bundle, field.name) for field in fields(bundle)}",
         "            _bind_inputs(self, values, validate=False)",
+        *extra,
         "            return",
         f"        unknown = inputs.keys() - {_input_name_set(input_ids)}",
         "        if unknown:",
         '            raise TypeError(f"unknown inputs: {sorted(unknown)}")',
         "        _bind_inputs(self, inputs)",
+        *extra_kw,
     ]
 
 
 def _input_class(
     output: BoundSeries,
-    leaves: Sequence[str],
+    input_ids: Sequence[str],
     catalog: SeriesCatalog,
     domains: Mapping[str, str] = _NO_DOMAINS,
     *,
     splices: _Splices,
 ) -> str:
-    """Emit the frozen dataclass that documents one output's input leaf closure."""
-    inputs = [catalog.get(sid) for sid in leaves if catalog.get(sid).direction == "input"]
+    """Emit the frozen dataclass that documents one static output's input leaf closure."""
+    inputs = [catalog.get(sid) for sid in input_ids]
     class_name = _inputs_class_name(output)
     compute = output.compute_name or f"compute_{output.series_id}"
     lines = [
@@ -2416,59 +1975,23 @@ def _input_field_metadata(series: BoundSeries) -> str:
     return f'{{"default": data.{name}_DEFAULT, "cells": {cells}}}'
 
 
-def _model_cells_method() -> list[str]:
-    """Bind provenance over each series' labeller, falling back to `LABELLED_AXES`.
-
-    `LABELLED_AXES` names one series per axis. A formula-header window that
-    is not covered by that series labels itself, and the schema records that
-    labeller. Checking `axis_name not in labellers` keeps the schema choice
-    without eagerly evaluating unrelated `LABELLED_AXES` attributes on `self`.
-    """
-    return [
-        "",
-        "    def cells(self, series_id: str) -> object:",
-        '        """Authored worksheet cells of `series_id` over this model\'s labels."""',
-        "        binding = getattr(data, series_id.upper())",
-        '        cells = getattr(binding, "cells", None)',
-        "        if cells is None:",
-        '            cells = getattr(data, f"{series_id.upper()}_CELLS")',
-        '        bind = getattr(cells, "bind", None)',
-        "        if bind is None:",
-        "            return cells",
-        "        labellers: dict[str, object] = {}",
-        '        schema = getattr(binding, "schema", None)',
-        '        domain = getattr(schema, "domain", None)',
-        '        for axis in getattr(domain, "axes", ()):',
-        '            labeller_id = getattr(axis, "labeller", None)',
-        "            if isinstance(labeller_id, str):",
-        "                labellers[axis.name] = getattr(self, labeller_id)",
-        "        for axis_name, labeller_id in data.LABELLED_AXES.items():",
-        "            if axis_name not in labellers:",
-        "                labellers[axis_name] = getattr(self, labeller_id)",
-        "        return bind(**labellers)",
-    ]
-
-
 def _key_note(
     output: BoundSeries,
-    catalog: SeriesCatalog,
-    deps: Mapping[str, SeriesDeps],
+    label_plan: LabelPlan | None = None,
 ) -> list[str]:
     """Docstring lines naming the inputs that determine runtime axis keys."""
+    if label_plan is None:
+        return []
+    sp = label_plan.series_plan(output.series_id)
+    if sp is None:
+        return []
     notes: list[str] = []
-    for axis in output.tensor_domain.axes:
-        labeller = catalog.runtime_labeller(axis.name, axis.keys)
-        if labeller is None:
+    for axis_name, axis_id in sp.dynamic_axes.items():
+        drivers = label_plan.axes[axis_id].input_ids
+        if not drivers:
             continue
-        inputs = [
-            sid
-            for sid in leaf_closure(labeller.series_id, catalog=catalog, deps=dict(deps))
-            if catalog.get(sid).direction == "input"
-        ]
-        if not inputs:
-            continue
-        listed = ", ".join(f"`{sid}`" for sid in inputs)
-        notes.append(f"    Keys along `{axis.name}` are determined by {listed}.")
+        listed = ", ".join(f"`{sid}`" for sid in drivers)
+        notes.append(f"    Keys along `{axis_name}` are determined by {listed}.")
     return notes
 
 
@@ -2479,41 +2002,77 @@ def _model_class(
     domains: Mapping[str, str] = _NO_DOMAINS,
     default_exprs: Mapping[str, str] | None = None,
     *,
+    label_plan: LabelPlan | None = None,
+    translate_workbook_values: bool = False,
+    override_ids: Sequence[str] = (),
     splices: _Splices,
 ) -> list[str]:
     """Lines of the memoized `Model` class."""
-    input_ids = _input_series_ids(catalog, deps)
+    plan = label_plan if label_plan is not None else empty_label_plan()
+    input_ids = _input_series_ids(catalog, deps, plan)
     inputs = [catalog.get(sid) for sid in input_ids]
+    stage1_ids = plan.stage1_inputs
+    stage2_ids = tuple(sid for sid in input_ids if sid not in set(stage1_ids))
+    doc = (
+        [
+            '    """Formula series of the workbook, evaluated on demand from staged inputs.',
+            "",
+            f"    Call `Model.stage({', '.join(f'{s}=...' for s in stage1_ids)}).bind(...)`,",
+            "    `Model.stage_from_defaults(...).from_defaults(...)`, or",
+            "    `Model.from_workbook(path)`.",
+            '    """',
+        ]
+        if plan.is_staged
+        else [
+            '    """Formula series of the workbook, evaluated on demand from bound inputs.',
+            "",
+            "    Each attribute evaluates its named formula once per model. Only the",
+            "    inputs bound at construction are available, so a public function",
+            "    supplies exactly the leaves of its output. Unknown constructor",
+            "    names fail closed. `from_defaults` binds every input from",
+            "    `data.*_DEFAULT`. `from_workbook` reads those input cells from",
+            "    a populated workbook of this vintage.",
+            '    """',
+        ]
+    )
     model = [
         "class Model(_BoundInputs):",
-        '    """Formula series of the workbook, evaluated on demand from bound inputs.',
-        "",
-        "    Each attribute evaluates its named formula once per model. Only the",
-        "    inputs bound at construction are available, so a public function",
-        "    supplies exactly the leaves of its output. Unknown constructor",
-        "    names fail closed. `from_defaults` binds every input from",
-        "    `data.*_DEFAULT`. `from_workbook` reads those input cells from",
-        "    a populated workbook of this vintage.",
-        '    """',
+        *doc,
         "",
     ]
     for series in inputs:
         model.append(
             f"    {series.series_id}: {splices.annotation(_input_annotation(series, domains))}"
         )
-    model.append(f"    _INPUT_IDS: tuple[str, ...] = {_python_literal(input_ids)}")
-    model.extend(_model_init(catalog, deps))
-    model.extend(_model_from_defaults(catalog, domains, deps, default_exprs, splices=splices))
-    if _labelled_axes_map(catalog):
-        model.extend(_model_cells_method())
-    aligned_constants = _aligned_constant_names(catalog, deps, scc_map)
-    for const_id, attr_name in aligned_constants.items():
-        model.append("")
+    if plan.is_staged:
+        model.append(f"    STAGE1_INPUTS: ClassVar[tuple[str, ...]] = {stage1_ids!r}")
+        model.append(f"    _STAGE2_INPUTS: ClassVar[tuple[str, ...]] = {stage2_ids!r}")
+    model.append(f"    _INPUT_IDS: ClassVar[tuple[str, ...]] = {_python_literal(input_ids)}")
+    if plan.is_staged:
         model.extend(
-            _model_aligned_constant(
-                catalog.get(const_id), attr_name, catalog, domains, splices=splices
+            emit_staged_model_methods(
+                stage1_ids=stage1_ids,
+                stage2_ids=stage2_ids,
+                all_ids=input_ids,
+                catalog=catalog,
+                domains=domains,
+                default_exprs=default_exprs or {},
+                translate_workbook_values=translate_workbook_values,
+                override_ids=override_ids,
+                input_annotation_fn=_input_annotation,
+                value_annotation_fn=_value_annotation,
+                splices=splices,
             )
         )
+    else:
+        model.extend(_model_init(catalog, deps, plan))
+        model.extend(
+            _model_from_defaults(
+                catalog, domains, deps, default_exprs, label_plan=plan, splices=splices
+            )
+        )
+    if plan.has_dynamic_labels:
+        model.extend(emit_model_label_methods(override_ids))
     emitted_groups: set[tuple[str, ...]] = set()
     for series in _retained_formula_series(catalog):
         scc = scc_map.get(series.series_id, (series.series_id,))
@@ -2526,12 +2085,12 @@ def _model_class(
             _refuse_override_recurrence(scc, catalog)
             model.extend(
                 _model_recurrence_group(
-                    scc, deps, catalog, domains, aligned_constants, splices=splices
+                    scc, deps, catalog, domains, label_plan=plan, splices=splices
                 )
             )
             continue
         model.extend(
-            _model_attribute(series, deps, catalog, domains, aligned_constants, splices=splices)
+            _model_attribute(series, deps, catalog, domains, label_plan=plan, splices=splices)
         )
     return model
 
@@ -2568,10 +2127,11 @@ def _wrapped_from_import(module: str, names: Sequence[str]) -> str:
 def _catalog_value_maps(
     catalog: SeriesCatalog,
     deps: Mapping[str, SeriesDeps] | None,
+    label_plan: LabelPlan | None = None,
 ) -> dict[str, dict[Any, Any]]:
     """Public-to-needle maps for scalar inputs that declare `input.value_map`."""
     maps: dict[str, dict[Any, Any]] = {}
-    for series_id in _input_series_ids(catalog, deps):
+    for series_id in _input_series_ids(catalog, deps, label_plan):
         mapping = input_value_map_from_series(catalog.get(series_id).raw)
         if mapping:
             maps[series_id] = dict(mapping)
@@ -2632,6 +2192,7 @@ def _public_default_exprs(
     catalog: SeriesCatalog,
     deps: Mapping[str, SeriesDeps] | None,
     defaults: Mapping[str, Mapping[str, object]] | None,
+    label_plan: LabelPlan | None = None,
 ) -> dict[str, str]:
     """Signature defaults for `Model.from_defaults` that CHECKS will accept.
 
@@ -2642,7 +2203,7 @@ def _public_default_exprs(
     if not defaults:
         return {}
     exprs: dict[str, str] = {}
-    for series_id, mapping in _catalog_value_maps(catalog, deps).items():
+    for series_id, mapping in _catalog_value_maps(catalog, deps, label_plan).items():
         if _is_override_series(catalog.get(series_id)):
             continue
         cell_value = next(iter(defaults.get(series_id, {}).values()), None)
@@ -2662,32 +2223,111 @@ def emit_named_model(
     scc_map: Mapping[str, tuple[str, ...]],
     domains: Mapping[str, str] = _NO_DOMAINS,
     defaults: Mapping[str, Mapping[str, object]] | None = None,
+    *,
+    label_plan: LabelPlan | None = None,
 ) -> str:
-    """Emit `Model` and per-output Inputs dataclasses."""
-    value_maps = _catalog_value_maps(catalog, deps)
-    override_ids = _override_input_ids(catalog, deps)
-    default_exprs = _public_default_exprs(catalog, deps, defaults)
+    """Emit `Model`, optional Stage classes, and per-output Inputs classes."""
+    plan = label_plan if label_plan is not None else empty_label_plan()
+    value_maps = _catalog_value_maps(catalog, deps, plan)
+    override_ids = _override_input_ids(catalog, deps, plan)
+    default_exprs = _public_default_exprs(catalog, deps, defaults, plan)
     splices = _Splices()
-    class_lines = _model_class(catalog, deps, scc_map, domains, default_exprs, splices=splices)
+    input_ids = _input_series_ids(catalog, deps, plan)
+    stage_sections: list[str] = []
+    exported_stages: list[str] = []
+    if plan.is_staged:
+        stage1_ids = plan.stage1_inputs
+        stage2_ids = tuple(sid for sid in input_ids if sid not in set(stage1_ids))
+        stage_sections.append(
+            "\n".join(
+                emit_model_stage_classes(
+                    stage1_ids=stage1_ids,
+                    stage2_ids=stage2_ids,
+                    all_ids=input_ids,
+                    catalog=catalog,
+                    domains=domains,
+                    default_exprs=default_exprs,
+                    override_ids=override_ids,
+                    input_annotation_fn=_input_annotation,
+                    value_annotation_fn=_value_annotation,
+                    splices=splices,
+                )
+            )
+        )
+        exported_stages.append("ModelStage")
+    class_lines = _model_class(
+        catalog,
+        deps,
+        scc_map,
+        domains,
+        default_exprs,
+        label_plan=plan,
+        translate_workbook_values=bool(value_maps),
+        override_ids=override_ids,
+        splices=splices,
+    )
     input_classes: list[str] = []
     input_names: list[str] = []
     for output in catalog.output_series():
-        leaves = leaf_closure(output.series_id, catalog=catalog, deps=dict(deps))
-        input_classes.append(_input_class(output, leaves, catalog, domains, splices=splices))
-        input_names.append(_inputs_class_name(output))
+        out_all = plan.all_inputs_for_output(output.series_id, catalog, deps)
+        out_s1 = plan.stage1_inputs_for_output(output.series_id, catalog, deps)
+        class_name = _inputs_class_name(output)
+        input_names.append(class_name)
+        if out_s1:
+            out_s2 = tuple(sid for sid in out_all if sid not in set(out_s1))
+            facade = _facade(output)
+            s_name = stage_class_name(facade)
+            sp_name = specs_class_name(facade)
+            exported_stages.append(s_name)
+            input_classes.append(
+                "\n".join(
+                    emit_staged_output_classes(
+                        output=output,
+                        class_name=class_name,
+                        stage_name=s_name,
+                        specs_name=sp_name,
+                        stage1_ids=out_s1,
+                        stage2_ids=out_s2,
+                        all_ids=out_all,
+                        catalog=catalog,
+                        domains=domains,
+                        default_exprs=default_exprs,
+                        translate_workbook_values=bool(value_maps),
+                        override_ids=override_ids,
+                        input_annotation_fn=_input_annotation,
+                        value_annotation_fn=_value_annotation,
+                        splices=splices,
+                    )
+                )
+            )
+        else:
+            input_classes.append(_input_class(output, out_all, catalog, domains, splices=splices))
+    label_helpers = (
+        emit_label_runtime_helpers(
+            is_staged=plan.is_staged,
+            translate_workbook_values=bool(value_maps),
+            override_ids=override_ids,
+        )
+        if plan.has_dynamic_labels
+        else ""
+    )
     sections = [
-        "\n".join(_bind_inputs_source(catalog, override_ids, deps)),
+        "\n".join(_bind_inputs_source(override_ids)),
         _value_map_source(value_maps, preserve_unset=bool(override_ids)),
+        label_helpers,
         _bound_inputs_mixin(
             translate_workbook_values=bool(value_maps),
             override_ids=override_ids,
-            align_snapshot=bool(_deferred_runtime_inputs(catalog, deps)),
         ),
+        *stage_sections,
         "\n".join(class_lines),
         *input_classes,
     ]
     body = "\n\n\n".join(section for section in sections if section)
-    stdlib = ["from dataclasses import Field, dataclass, fields"]
+    stdlib: list[str] = []
+    if "Mapping[" in body:
+        stdlib.append("from collections.abc import Mapping")
+    stdlib.append("from dataclasses import Field, dataclass, fields")
     if "_field(" in body:
         stdlib.append("from dataclasses import field as _field")
     if "datetime" in body:
@@ -2696,13 +2336,18 @@ def emit_named_model(
         stdlib.append("from functools import cached_property")
     if "Path" in body:
         stdlib.append("from pathlib import Path")
-    typing_names = sorted({"Any", "ClassVar", "Self", *splices.typing})
-    stdlib.append(f"from typing import {', '.join(typing_names)}")
+    if "MappingProxyType" in body:
+        stdlib.append("from types import MappingProxyType")
+    typing_set = {"Any", "ClassVar", "Self", *splices.typing}
+    if "NoReturn" in body:
+        typing_set.add("NoReturn")
+    stdlib.append(f"from typing import {', '.join(sorted(typing_set))}")
     imported = ["data"]
     imported.extend(
         name
         for name, token in (
             ("internals", "internals."),
+            ("labels", "labels."),
             ("validation", "validation."),
         )
         if token in body and name not in imported
@@ -2712,7 +2357,11 @@ def emit_named_model(
         local.append("from .excel import public_value_from_workbook")
     runtime_names = sorted({"InputField", "describe_inputs", *splices.runtime})
     local.append(f"from .runtime import {', '.join(runtime_names)}")
-    tensor_imports = [name for name in ("Unset", "align_runtime_keys") if name in body]
+    tensor_imports = [
+        name
+        for name in ("Axis", "Series", "SeriesSpec", "TensorSchema", "Unset")
+        if re.search(rf"\b{name}\b", body)
+    ]
     if tensor_imports:
         local.append(f"from .tensor import {', '.join(tensor_imports)}")
     if "read_bound_inputs" in body:
@@ -2728,6 +2377,7 @@ def emit_named_model(
         "",
         "__all__ = [",
         '    "Model",',
+        *(f'    "{name}",' for name in exported_stages),
         *(f'    "{name}",' for name in input_names),
         "]",
         "",
@@ -2740,6 +2390,8 @@ def emit_named_api(
     deps: Mapping[str, SeriesDeps],
     constant_sets: Mapping[frozenset[str], str],
     domains: Mapping[str, str] = _NO_DOMAINS,
+    *,
+    label_plan: LabelPlan | None = None,
 ) -> str:
     """Emit the public `compute_*` functions over `Model`."""
     functions: list[str] = []
@@ -2751,7 +2403,12 @@ def emit_named_api(
         constants = frozenset(sid for sid in leaves if catalog.get(sid).direction == "constant")
         input_names.append(_inputs_class_name(output))
         source, name = _public_function(
-            output, catalog, constant_sets[constants], deps, domains, splices=splices
+            output,
+            catalog,
+            constant_sets[constants],
+            domains,
+            label_plan=label_plan,
+            splices=splices,
         )
         functions.append(source)
         compute_names.append(name)
@@ -2858,15 +2515,15 @@ def _public_function(
     output: BoundSeries,
     catalog: SeriesCatalog,
     constants: str,
-    deps: Mapping[str, SeriesDeps] | None = None,
     domains: Mapping[str, str] = _NO_DOMAINS,
     *,
+    label_plan: LabelPlan | None = None,
     splices: _Splices,
 ) -> tuple[str, str]:
     name = output.compute_name or f"compute_{output.series_id}"
     class_name = _inputs_class_name(output)
     summary = f"Compute `{output.series_id}` using authored coordinate identities."
-    notes = _key_note(output, catalog, deps) if deps is not None else []
+    notes = _key_note(output, label_plan)
     docstring = [f'    """{summary}', "", *notes, '    """'] if notes else [f'    """{summary}"""']
     returns = splices.annotation(_annotation(output, domains))
     raise_line = (
@@ -2880,9 +2537,10 @@ def _public_function(
             f'            f"{name}() expected {class_name}, got {{type(inputs).__name__}}"',
             "        )",
         ]
+    dyn_axes = () if label_plan is None else label_plan.dynamic_axis_names(output.series_id)
     source = "\n".join(
         [
-            _publish_line(output, constants),
+            _publish_line(output, constants, dynamic_axes=dyn_axes),
             f"def {name}(inputs: {class_name}) -> {returns}:",
             *docstring,
             f"    if not isinstance(inputs, {class_name}):",
@@ -2936,28 +2594,41 @@ def _off_graph_lookup_series(
 
 
 def _data_series(
-    catalog: SeriesCatalog, deps: Mapping[str, SeriesDeps] | None = None
+    catalog: SeriesCatalog,
+    deps: Mapping[str, SeriesDeps] | None = None,
+    label_plan: LabelPlan | None = None,
 ) -> list[BoundSeries]:
-    """Retained series plus off-graph lookup parameters."""
+    """Retained series plus off-graph lookup and label-driver parameters."""
     retained = _retained(catalog)
-    if not deps:
-        return retained
     seen = {series.series_id for series in retained}
-    return [
-        *retained,
-        *(
-            series
-            for series in _off_graph_lookup_series(catalog, deps)
-            if series.series_id not in seen
-        ),
-    ]
+    extras: list[BoundSeries] = []
+    if deps:
+        for series in _off_graph_lookup_series(catalog, deps):
+            if series.series_id not in seen:
+                seen.add(series.series_id)
+                extras.append(series)
+    if label_plan is not None:
+        label_sids = (
+            set(label_plan.all_driver_inputs)
+            | {sid for sid, _coord in label_plan.bound_refs.values()}
+            | {sid for sid, _coord in label_plan.override_refs.values()}
+        )
+        for sid in catalog.order:
+            if sid in label_sids and sid not in seen:
+                seen.add(sid)
+                extras.append(catalog.get(sid))
+    return [*retained, *extras]
 
 
-def _axes_to_plan(catalog: SeriesCatalog, deps: Mapping[str, SeriesDeps]) -> list[Any]:
-    """Axes of retained series and of off-graph series a lookup rectangle names."""
+def _axes_to_plan(
+    catalog: SeriesCatalog,
+    deps: Mapping[str, SeriesDeps],
+    label_plan: LabelPlan | None = None,
+) -> list[Any]:
+    """Axes of retained series and of off-graph series a lookup or label formula names."""
     seen: set[str] = set()
     axes: list[Any] = []
-    for series in _data_series(catalog, deps):
+    for series in _data_series(catalog, deps, label_plan):
         if series.series_id in seen or series.single_valued:
             continue
         seen.add(series.series_id)
@@ -3047,9 +2718,7 @@ def _rectangle_source(
     axes = series.tensor_domain.axes
 
     def layout_arg(axis: Any) -> str:
-        if catalog is None:
-            return _layout_source(axis, named_axes, splices)
-        return _axis_source_for_domain(axis, named_axes, catalog, splices)
+        return _layout_source(axis, named_axes, splices)
 
     def matches(layout: Mapping[tuple[Any, ...], str]) -> dict[tuple[Any, ...], str]:
         return {coord: address for coord, address in cells.items() if layout.get(coord) != address}
@@ -3188,18 +2857,8 @@ def _coordinates_source(
     coordinates: Sequence[tuple[Any, ...]],
     axes: Sequence[Any],
     named_axes: NamedAxes,
-    catalog: SeriesCatalog | None = None,
 ) -> str:
     """List sparse coordinates as runs along the last axis when that is shorter."""
-    runtime = catalog is not None and any(
-        catalog.runtime_labeller(axis.name, axis.keys) is not None for axis in axes
-    )
-    if runtime:
-        positions = tuple(
-            tuple(axis.keys.index(key) for axis, key in zip(axes, coord, strict=True))
-            for coord in coordinates
-        )
-        return repr(positions)
     literal = repr(tuple(coordinates))
     if not coordinates or not axes:
         return literal
@@ -3218,61 +2877,15 @@ def _coordinates_source(
     return source if len(source) < len(literal) else literal
 
 
-def _axis_template_source(axis: Any, labeller: BoundSeries) -> str:
-    """Render an `AxisTemplate(...)` constructor for `axis` on `labeller`."""
-    source = labeller.axis_named(axis.name).keys
-    extra = f", source={source!r}" if source != axis.keys else ""
-    if axis_extends_labeller(axis, labeller):
-        extra += ", step=1"
-    return (
-        f"AxisTemplate({axis.name!r}, {axis.key_type.__name__}, "
-        f"size={len(axis.keys)}, labeller={labeller.series_id!r}, snapshot={axis.keys!r}{extra})"
-    )
-
-
-def _axis_source_for_domain(
-    axis: Any,
-    named_axes: NamedAxes,
-    catalog: SeriesCatalog,
-    splices: _Splices | None = None,
-) -> str:
-    """Name an interned axis, or an `AxisTemplate` for a runtime-labelled axis."""
-    labeller = catalog.runtime_labeller(axis.name, axis.keys)
-    if labeller is None:
-        return _product_axis_source(axis, named_axes, splices)
-    constant = named_axes.constant(axis)
-    emitted = named_axes.emitted(axis)
-    if (
-        axis.keys == emitted.keys
-        and constant_runtime_labeller(constant, emitted, named_axes, catalog) is not None
-    ):
-        return constant
-    return _axis_template_source(axis, labeller)
-
-
 def _domain_source(
     series: BoundSeries,
     named_axes: NamedAxes,
-    catalog: SeriesCatalog,
     splices: _Splices | None = None,
 ) -> str:
     domain = series.tensor_domain
-    runtime = any(
-        catalog.runtime_labeller(axis.name, axis.keys) is not None for axis in domain.axes
-    )
-    if domain.coordinates is None:
-        axes = ", ".join(
-            _axis_source_for_domain(axis, named_axes, catalog, splices) for axis in domain.axes
-        )
-        ctor = "DomainTemplate" if runtime else "Domain"
-        return f"{ctor}.product({axes})"
-    if runtime:
-        axes = ", ".join(
-            _axis_source_for_domain(axis, named_axes, catalog, splices) for axis in domain.axes
-        )
-        coordinates = _coordinates_source(tuple(domain), domain.axes, named_axes, catalog)
-        return f"DomainTemplate.explicit(axes=({axes},), coordinates={coordinates})"
     axes = ", ".join(_product_axis_source(axis, named_axes, splices) for axis in domain.axes)
+    if domain.coordinates is None:
+        return f"Domain.product({axes})"
     emitted = tuple(named_axes.emitted(axis) for axis in domain.axes)
     coordinates = _coordinates_source(tuple(domain), emitted, named_axes)
     return f"Domain.explicit(axes=({axes},), coordinates={coordinates})"
@@ -3348,6 +2961,8 @@ def emit_named_data(
     domains: Mapping[str, str] = _NO_DOMAINS,
     deps: Mapping[str, SeriesDeps] | None = None,
     defaults: Mapping[str, Mapping[str, object]] | None = None,
+    *,
+    label_plan: LabelPlan | None = None,
 ) -> str:
     """Emit shared axes, bound series, provenance, and workbook defaults.
 
@@ -3356,11 +2971,10 @@ def emit_named_data(
     """
     from excel_grapher.exporter.inverted_tree.emit import _py_literal
 
-    retained = _data_series(catalog, deps)
-    override_ids = _override_input_ids(catalog, deps)
+    retained = _data_series(catalog, deps, label_plan)
+    override_ids = _override_input_ids(catalog, deps, label_plan)
     if defaults is None:
         defaults = _read_defaults(catalog, workbook, retained)
-    labelled = _labelled_axes_map(catalog)
     tensor_names = [
         "Axis",
         "Domain",
@@ -3369,18 +2983,6 @@ def emit_named_data(
         "coordinate_runs",
         "define_series",
     ]
-    if labelled:
-        tensor_names = [
-            "Axis",
-            "AxisTemplate",
-            "Domain",
-            "DomainTemplate",
-            "Series",
-            "SeriesSpec",
-            "TemplateSeriesSpec",
-            "coordinate_runs",
-            "define_series",
-        ]
     if override_ids:
         tensor_names.insert(0, "UNSET")
     off_graph_ids = tuple(
@@ -3418,16 +3020,7 @@ def emit_named_data(
     ]
     for constant, axis in named_axes.items():
         claimed.claim(constant, f"axis {axis.name!r}")
-        labeller = constant_runtime_labeller(constant, axis, named_axes, catalog)
-        if labeller is None:
-            lines.append(
-                f"{constant} = Axis({axis.name!r}, {axis.keys!r}, {axis.key_type.__name__})"
-            )
-            continue
-        lines.append(f"{constant} = {_axis_template_source(axis, labeller)}")
-    if labelled:
-        claimed.claim("LABELLED_AXES", "module binding LABELLED_AXES")
-        lines.append(f"LABELLED_AXES = {labelled!r}")
+        lines.append(f"{constant} = Axis({axis.name!r}, {axis.keys!r}, {axis.key_type.__name__})")
     lines.append("")
     dtypes = sorted({series.python_dtype for series in retained if not series.single_valued})
     for dtype in dtypes:
@@ -3439,7 +3032,7 @@ def emit_named_data(
     ):
         claimed.claim("STR_EXCEL_VALUES", "module binding STR_EXCEL_VALUES")
         lines.append("STR_EXCEL_VALUES = (str, int, float, bool, type(None))")
-    domain_owner: dict[str | tuple[str, str], str] = {}
+    domain_owner: dict[str, str] = {}
     constant_series: list[BoundSeries] = []
     for series in retained:
         name = series.series_id.upper()
@@ -3463,84 +3056,40 @@ def emit_named_data(
                 lines.append(f"{constant} = {_py_literal(value)}")
             continue
         domain = series.tensor_domain
-        constructed = _domain_source(series, named_axes, catalog, splices)
+        constructed = _domain_source(series, named_axes, splices)
         required_coords = series.required_coordinates
         required = tuple(coord for coord in domain if coord in required_coords)
         required_differs = len(required) != len(domain)
         if series.graph_cells is not None and not series.graph_cells:
-            # No graph cell is required, but the lookup still passes the
-            # authored tensor. An empty required domain cannot form a schema.
             required_differs = False
-        runtime = any(
-            catalog.runtime_labeller(axis.name, axis.keys) is not None for axis in domain.axes
-        )
         uses_grid = _uses_grid_cells(series, named_axes)
-        if runtime:
-            owner = domain_owner.get(("rt", domain.fingerprint))
-            if owner is None:
-                domain_owner[("rt", domain.fingerprint)] = name
+        owner = domain_owner.get(domain.fingerprint)
+        if owner is None:
+            domain_owner[domain.fingerprint] = name
+            if uses_grid or required_differs or constructed.startswith("Domain.explicit"):
                 domain_source = f"{name}_DOMAIN"
                 claimed.claim(domain_source, f"series {series.series_id!r} domain")
                 lines.append(f"{name}_DOMAIN = {constructed}")
             else:
-                domain_source = f"{owner}_DOMAIN"
+                domain_source = constructed
         else:
-            owner = domain_owner.get(domain.fingerprint)
-            if owner is None:
-                domain_owner[domain.fingerprint] = name
-                if uses_grid or required_differs or constructed.startswith("Domain.explicit"):
-                    domain_source = f"{name}_DOMAIN"
-                    claimed.claim(domain_source, f"series {series.series_id!r} domain")
-                    lines.append(f"{name}_DOMAIN = {constructed}")
-                else:
-                    domain_source = constructed
-            else:
-                domain_source = f"{owner}.domain"
+            domain_source = f"{owner}.domain"
         cells_source = _provenance_source(
             series, named_axes, domain_source, catalog, splices=splices
         )
         required_source = None
         if required_differs:
-            ctor = "DomainTemplate" if runtime else "Domain"
+            emitted = tuple(named_axes.emitted(axis) for axis in domain.axes)
             required_source = (
-                f"{ctor}.explicit(axes={domain_source}.axes, "
-                f"coordinates={_coordinates_source(required, domain.axes, named_axes, catalog)})"
+                f"Domain.explicit(axes={domain_source}.axes, "
+                f"coordinates={_coordinates_source(required, emitted, named_axes)})"
             )
         values_source = None
-        define_domain = domain_source
-        if runtime and series.direction in {"input", "constant"}:
-            snapshot = ", ".join(
-                f"Axis({axis.name!r}, {axis.keys!r}, {axis.key_type.__name__})"
-                for axis in domain.axes
-            )
-            # Axis keys are the union of keys that appear. A ragged constant
-            # or input is an explicit domain, so the snapshot must list those
-            # coordinates. The product of the keys counts cells the series
-            # does not bind.
-            if domain.coordinates is None:
-                define_domain = f"Domain.product({snapshot})"
-            else:
-                # Key coordinates, not `coordinate_runs` of the interned axis:
-                # a runtime-labelled axis is an `AxisTemplate` and has no keys.
-                coordinates = repr(tuple(domain))
-                define_domain = f"Domain.explicit(axes=({snapshot},), coordinates={coordinates})"
-            if required_source is None:
-                required_source = domain_source
         if series.direction in {"input", "constant"} and not _is_override_series(series):
             cells = series.coordinate_cells
             values = tuple(defaults[series.series_id][cells[coord]] for coord in domain)
             values_source = _py_literal(values)
-        if _is_runtime_labeller(series):
-            axis = _authored_label_axis(series)
-            claimed.claim(f"{name}_POSITIONS", f"series {series.series_id!r} positions")
-            lines.append(
-                f"{name}_POSITIONS = Domain.product(Axis({axis.name!r}, "
-                f"{tuple(range(len(axis.keys)))!r}, int))"
-            )
-        if values_source is not None:
-            spec_type = "Series"
-        else:
-            spec_type = "TemplateSeriesSpec" if runtime else "SeriesSpec"
+        spec_type = "Series" if values_source is not None else "SeriesSpec"
         value_annotation = splices.annotation(_value_annotation(series, domains))
         annotation = f"{spec_type}[{value_annotation}]"
         claimed.claim(name, f"series {series.series_id!r}")
@@ -3548,7 +3097,7 @@ def emit_named_data(
             _format_define_series(
                 name,
                 series.series_id,
-                define_domain,
+                domain_source,
                 values_source,
                 cells_source,
                 _schema_types(series),
@@ -3566,14 +3115,6 @@ def emit_named_data(
                 lines.append(f"{name}_DEFAULT = UNSET")
             else:
                 lines.append(f"{name}_DEFAULT = {name}")
-    label_cells = {
-        series.series_id: dict(series.formula_label_addresses)
-        for series in retained
-        if series.direction == "input" and series.formula_label_addresses
-    }
-    if label_cells:
-        claimed.claim("LABEL_CELLS", "module binding LABEL_CELLS")
-        lines.append(f"LABEL_CELLS = {label_cells!r}")
     if override_ids:
         claimed.claim("OVERRIDE_INPUTS", "module binding OVERRIDE_INPUTS")
         lines.append(f"OVERRIDE_INPUTS = {_python_literal(override_ids)}")
@@ -3697,15 +3238,24 @@ def emit_named_modules(
     graph: DependencyGraph,
     workbook: Path | str,
     *,
+    label_plan: LabelPlan | None = None,
     init_source: str,
     runtime_source: str,
     excel_source: str,
 ) -> dict[str, str]:
     """Assemble the standalone named package."""
+    plan = label_plan if label_plan is not None else empty_label_plan()
     off_graph_inputs = tuple(
-        series.series_id
-        for series in _off_graph_lookup_series(catalog, deps)
-        if series.direction == "input"
+        dict.fromkeys(
+            [
+                *(
+                    series.series_id
+                    for series in _off_graph_lookup_series(catalog, deps)
+                    if series.direction == "input"
+                ),
+                *plan.all_driver_inputs,
+            ]
+        )
     )
     domains = public_input_annotations(catalog, graph, include=off_graph_inputs)
     return _emit_named_modules(
@@ -3714,6 +3264,7 @@ def emit_named_modules(
         scc_map,
         graph,
         workbook,
+        label_plan=plan,
         domains=domains,
         init_source=init_source,
         runtime_source=runtime_source,
@@ -3728,23 +3279,26 @@ def _emit_named_modules(
     graph: DependencyGraph,
     workbook: Path | str,
     *,
+    label_plan: LabelPlan,
     domains: Mapping[str, str],
     init_source: str,
     runtime_source: str,
     excel_source: str,
 ) -> dict[str, str]:
-    named_axes = NamedAxes.plan(_axes_to_plan(catalog, deps))
+    named_axes = NamedAxes.plan(_axes_to_plan(catalog, deps, label_plan))
     literal_tables: dict[str, dict[tuple[object, ...], object]] = {}
     with offset_column_workbook(workbook):
         internals = emit_named_internals(
             catalog, deps, scc_map, graph, named_axes, literal_tables, domains
         )
-    validation = emit_named_validation(catalog, domains, deps)
+    validation = emit_named_validation(catalog, domains, deps, label_plan=label_plan)
     constant_sets, constant_lines = _output_constant_sets(catalog, deps)
-    retained = _data_series(catalog, deps)
+    retained = _data_series(catalog, deps, label_plan)
     workbook_defaults = _read_defaults(catalog, workbook, retained)
-    model = emit_named_model(catalog, deps, scc_map, domains, defaults=workbook_defaults)
-    api = emit_named_api(catalog, deps, constant_sets, domains)
+    model = emit_named_model(
+        catalog, deps, scc_map, domains, defaults=workbook_defaults, label_plan=label_plan
+    )
+    api = emit_named_api(catalog, deps, constant_sets, domains, label_plan=label_plan)
     data = emit_named_data(
         catalog,
         workbook,
@@ -3754,6 +3308,7 @@ def _emit_named_modules(
         domains,
         deps,
         defaults=workbook_defaults,
+        label_plan=label_plan,
     )
     from excel_grapher.exporter.inverted_tree.standalone import build_runtime_modules
 
@@ -3761,11 +3316,11 @@ def _emit_named_modules(
     tensor_source = (export_runtime / "tensor.py").read_text(encoding="utf-8")
     provenance_source = (export_runtime / "provenance.py").read_text(encoding="utf-8")
     workbook_source = (export_runtime / "workbook.py").read_text(encoding="utf-8")
-    return {
+    modules: dict[str, str] = {
         "__init__.py": init_source
         + "\nfrom .runtime import InputField\n"
-        + "from .tensor import Axis, Domain, Series, Tensor, TensorSchema\n"
-        + "__all__ += ['Axis', 'Domain', 'InputField', 'Series', 'Tensor', 'TensorSchema']\n",
+        + "from .tensor import Axis, Domain, Series, SeriesSpec, Tensor, TensorSchema\n"
+        + "__all__ += ['Axis', 'Domain', 'InputField', 'Series', 'SeriesSpec', 'Tensor', 'TensorSchema']\n",
         "api.py": api,
         "model.py": model,
         "validation.py": validation,
@@ -3776,6 +3331,9 @@ def _emit_named_modules(
         "workbook.py": workbook_source,
         **build_runtime_modules(runtime_source, excel_source),
     }
+    if label_plan.has_dynamic_labels:
+        modules["labels.py"] = emit_labels_module(label_plan, catalog)
+    return modules
 
 
 # ---------------------------------------------------------------------------

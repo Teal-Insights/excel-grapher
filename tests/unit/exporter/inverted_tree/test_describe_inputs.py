@@ -98,11 +98,25 @@ def test_input_field_is_public(tiny_dsa) -> None:
     assert tiny_dsa.InputField is tiny_dsa.runtime.InputField
 
 
-def test_describe_labelled_axis_reports_snapshot_keys(tmp_path: Path) -> None:
+def test_describe_labelled_axis_reports_stage_metadata_and_resolved_keys(tmp_path: Path) -> None:
     pkg = _tiny_dsa(INVERTED_TREE_TINY_DSA_LABELLED, tmp_path, "describe_labelled")
-    field = pkg.OutputBaselineInputs.describe()["growth_baseline"]
-    assert [(axis.name, axis.keys) for axis in field.axes] == [("TIME_PERIOD", (1, 2, 3, 4, 5))]
-    assert field.default is pkg.data.GROWTH_BASELINE_DEFAULT
+    pre = pkg.OutputBaselineInputs.describe()
+    assert pre["first_projection_year"].stage == 1
+    assert pre["first_projection_year"].resolved is True
+    growth_pre = pre["growth_baseline"]
+    assert growth_pre.stage == 2
+    assert growth_pre.resolved is False
+    assert growth_pre.label_inputs == ("first_projection_year",)
+    assert growth_pre.domain is None
+    assert growth_pre.axes == ()
+
+    stage = pkg.OutputBaselineInputs.stage(first_projection_year=2025)
+    growth_post = stage.describe()["growth_baseline"]
+    assert growth_post.resolved is True
+    assert [(axis.name, axis.keys) for axis in growth_post.axes] == [
+        ("TIME_PERIOD", (2025, 2026, 2027, 2028, 2029))
+    ]
+    assert growth_post.default[2025] == pkg.data.GROWTH_BASELINE_DEFAULT[1]
 
 
 def test_inputs_class_source_snapshot(tmp_path: Path) -> None:

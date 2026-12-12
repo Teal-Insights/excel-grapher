@@ -63,7 +63,6 @@ class BoundSeries(Protocol):
     raw: Mapping[str, Any]
     domain: tuple[KeyPoint, ...]
     statements: tuple[Statement, ...]
-    axis_labels: str | None
     holes: tuple[SeriesHole, ...]
     authored_cells: tuple[CanonicalAddress, ...] | None
     authored_domain: tuple[KeyPoint, ...] | None

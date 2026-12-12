@@ -93,7 +93,7 @@ def test_from_workbook_emits_mixin_and_catalog_input_ids(tmp_path: Path) -> None
     assert "class _BoundInputs:" in model
     assert "def from_workbook" in model
     assert "cls.__annotations__" not in model
-    assert '_INPUT_IDS: tuple[str, ...] = ("seed",)' in model
+    assert '_INPUT_IDS: ClassVar[tuple[str, ...]] = ("seed",)' in model
     assert "class Model(_BoundInputs):" in model
     assert "class Model" not in api
     assert "workbook.py" in modules
@@ -338,7 +338,7 @@ def test_from_workbook_rekeys_formula_column_headers(tmp_path: Path) -> None:
     Model = pkg.Model
     assert tuple(Model.from_workbook(template).amount.domain.axes[0].keys) == (2024, 2025)
     assert Model.from_workbook(template).path[2024] == pytest.approx(11)
-    assert Model.from_defaults().amount.domain.axes[0].keys == (2024, 2025)
+    assert Model.stage_from_defaults().from_defaults().amount.domain.axes[0].keys == (2024, 2025)
 
     case = _formula_header_workbook(tmp_path / "case.xlsx", anchor=2025, left=7, right=8)
     _plant_formula_cache(case, "A2", "2025")
@@ -352,7 +352,7 @@ def test_from_workbook_rekeys_formula_column_headers(tmp_path: Path) -> None:
     assert model.path[2026] == pytest.approx(9)
 
 
-def test_from_workbook_formula_headers_fail_closed(tmp_path: Path) -> None:
+def test_from_workbook_formula_headers_evaluate_stage1_without_xml_caches(tmp_path: Path) -> None:
     template = _formula_header_workbook(tmp_path / "template.xlsx", anchor=2024, left=10, right=20)
     _plant_formula_cache(template, "A2", "2024")
     _plant_formula_cache(template, "B2", "2025")
@@ -361,14 +361,12 @@ def test_from_workbook_formula_headers_fail_closed(tmp_path: Path) -> None:
         tmp_path,
         name="from_workbook_formula_headers_closed",
     )
-    missing = _formula_header_workbook(tmp_path / "missing.xlsx", anchor=2025, left=7, right=8)
-    with pytest.raises(pkg.tensor.SchemaError, match="no cached value"):
-        pkg.Model.from_workbook(missing)
-    duplicate = _formula_header_workbook(tmp_path / "duplicate.xlsx", anchor=2025, left=7, right=8)
-    _plant_formula_cache(duplicate, "A2", "2025")
-    _plant_formula_cache(duplicate, "B2", "2025")
-    with pytest.raises(pkg.tensor.SchemaError, match="duplicate"):
-        pkg.Model.from_workbook(duplicate)
+    # Case workbook with NO cached header XML values still succeeds via Stage-1 evaluation.
+    uncached = _formula_header_workbook(tmp_path / "uncached.xlsx", anchor=2025, left=7, right=8)
+    loaded = pkg.Model.from_workbook(uncached)
+    assert tuple(loaded.amount.domain.axes[0].keys) == (2025, 2026)
+    assert loaded.path[2025] == pytest.approx(8)
+    assert loaded.path[2026] == pytest.approx(9)
 
 
 def test_from_workbook_keeps_literal_column_headers(tmp_path: Path) -> None:

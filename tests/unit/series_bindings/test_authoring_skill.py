@@ -121,7 +121,7 @@ def test_skill_documents_authoring_loop_without_tiny_dsa() -> None:
     assert "no_formula_internal_targets" in joined
     assert "data_range has no graph formula cells" in joined
     assert "intersect_graph_leaves: false" in joined
-    assert "axis_labels" in joined
+    assert "labels.py" in joined
     assert "do not narrow" in lowered
     assert "must be on-graph" not in lowered
     assert "bindings emit" not in lowered

@@ -12,7 +12,7 @@ import sys
 import types
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from fastpyxl.utils.cell import column_index_from_string, get_column_letter
@@ -62,11 +62,80 @@ def make_catalog(
     )
 
 
+def plant_formula_caches(
+    path: Path,
+    cached_values: Mapping[str, Mapping[str, object]],
+) -> Path:
+    """Populate XML cached values `<v>` on formula cells across named sheets."""
+    import xml.etree.ElementTree as ET
+    import zipfile
+    from xml.sax.saxutils import escape
+
+    with zipfile.ZipFile(path) as archive:
+        payloads = {name: archive.read(name) for name in archive.namelist()}
+
+    wb_root = ET.fromstring(payloads["xl/workbook.xml"])
+    rels_root = ET.fromstring(payloads["xl/_rels/workbook.xml.rels"])
+    rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+    main_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    office_rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    rid_to_target = {
+        rel.attrib["Id"]: rel.attrib["Target"].lstrip("/")
+        for rel in rels_root.findall(f"{{{rel_ns}}}Relationship")
+    }
+    sheet_to_path: dict[str, str] = {}
+    for sheet_el in wb_root.findall(f".//{{{main_ns}}}sheet"):
+        rid = sheet_el.attrib[f"{{{office_rel_ns}}}id"]
+        target = rid_to_target[rid]
+        if not target.startswith("xl/"):
+            target = f"xl/{target}"
+        sheet_to_path[sheet_el.attrib["name"]] = target
+
+    for sheet_name, cells in cached_values.items():
+        sheet_path = sheet_to_path[sheet_name]
+        xml = payloads[sheet_path].decode("utf-8")
+        for coord, value in cells.items():
+            match = re.search(rf'<c\b[^>]*\br="{re.escape(coord)}"[^>]*>.*?</c>', xml, re.DOTALL)
+            if match is None:
+                raise AssertionError(f"{sheet_name}!{coord} cell not found")
+            cell = match.group(0)
+            if "<f" not in cell:
+                raise AssertionError(f"{sheet_name}!{coord} is not a formula cell")
+            is_str = isinstance(value, str)
+            text = (
+                escape(value)
+                if is_str
+                else ("1" if value is True else "0" if value is False else str(value))
+            )
+            if is_str:
+                open_end = cell.find(">")
+                open_tag = cell[:open_end]
+                if ' t="' in open_tag:
+                    open_tag = re.sub(r' t="[^"]*"', ' t="str"', open_tag)
+                else:
+                    open_tag = open_tag + ' t="str"'
+                cell = open_tag + cell[open_end:]
+            if re.search(r"<v\s*/>", cell):
+                cell = re.sub(r"<v\s*/>", f"<v>{text}</v>", cell, count=1)
+            elif "<v>" in cell or "<v " in cell:
+                cell = re.sub(r"<v[^>]*>.*?</v>", f"<v>{text}</v>", cell, count=1, flags=re.DOTALL)
+            else:
+                cell = cell[:-4] + f"<v>{text}</v></c>"
+            xml = xml[: match.start()] + cell + xml[match.end() :]
+        payloads[sheet_path] = xml.encode("utf-8")
+
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, data in payloads.items():
+            archive.writestr(name, data)
+    return path
+
+
 def write_workbook(
     path: Path,
     sheets: Mapping[str, Mapping[str, object]],
     *,
     defined_names: Mapping[str, str] | None = None,
+    cached_values: Mapping[str, Mapping[str, object]] | None = None,
 ) -> Path:
     """Write a multi-sheet workbook with `fastpyxl` (formulas as `=...` strings)."""
     from fastpyxl import Workbook
@@ -88,6 +157,8 @@ def write_workbook(
         for name, attr_text in defined_names.items():
             wb.defined_names.add(DefinedName(name, attr_text=attr_text))
     wb.save(path)
+    if cached_values:
+        plant_formula_caches(path, cached_values)
     return path
 
 
@@ -101,7 +172,6 @@ def series_entry(
     header_row: int | None = None,
     label_column: str | None = None,
     compute_name: str | None = None,
-    axis_labels: str | None = None,
     key: Sequence[str] | None = None,
     key_concept: str = "TIME_PERIOD",
     key_read: str = "int",
@@ -163,8 +233,6 @@ def series_entry(
         entry["constant"] = {}
     else:
         raise ValueError(f"unknown direction {direction!r}")
-    if axis_labels is not None:
-        entry["axis_labels"] = axis_labels
     return entry
 
 
@@ -289,13 +357,23 @@ def inputs_class_for(pkg: Any, function: Callable[..., object]) -> type:
 def bound_inputs(pkg: Any, function: Callable[..., object], **kwargs: object) -> Any:
     """Build the Inputs bundle for `function` from leaf keyword arguments."""
     cls = inputs_class_for(pkg, function)
-    accepted = {field.name for field in dataclasses.fields(cls)}
-    return cls(**{key: value for key, value in kwargs.items() if key in accepted})
+    accepted = set(input_field_names(pkg, function))
+    filtered = {key: value for key, value in kwargs.items() if key in accepted}
+    stage1_names = getattr(cls, "STAGE1_INPUTS", ())
+    if stage1_names:
+        stage1_kwargs = {k: filtered[k] for k in stage1_names if k in filtered}
+        stage2_kwargs = {k: v for k, v in filtered.items() if k not in stage1_names}
+        return cast(Any, cls).stage(**stage1_kwargs).bind(**stage2_kwargs)
+    return cls(**filtered)
 
 
 def input_field_names(pkg: Any, function: Callable[..., object]) -> tuple[str, ...]:
     """Leaf names declared on the generated Inputs class for `function`."""
-    return tuple(field.name for field in dataclasses.fields(inputs_class_for(pkg, function)))
+    cls = inputs_class_for(pkg, function)
+    declared = getattr(cls, "_INPUT_IDS", ())
+    if declared:
+        return tuple(declared)
+    return tuple(field.name for field in dataclasses.fields(cls))
 
 
 def required_param_names(function: Callable[..., object]) -> tuple[str, ...]:

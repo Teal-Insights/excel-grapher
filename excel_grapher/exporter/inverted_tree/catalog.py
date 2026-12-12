@@ -156,14 +156,12 @@ class BoundSeries:
     raw: Mapping[str, Any]
     domain: tuple[KeyPoint, ...]
     statements: tuple[Statement, ...]
-    axis_labels: str | None = None
     holes: tuple[SeriesHole, ...] = ()
     authored_cells: tuple[CanonicalAddress, ...] | None = None
     authored_domain: tuple[KeyPoint, ...] | None = None
     graph_cells: frozenset[CanonicalAddress] | None = None
     key_types: tuple[str, ...] = ()
     blank_default: bool = False
-    formula_label_addresses: tuple[tuple[str, tuple[str, ...]], ...] = ()
     _cell_indices: dict[CanonicalAddress, int] = field(init=False, repr=False, compare=False)
     _rect: tuple[str, int, int, int, int] | None = field(init=False, repr=False, compare=False)
     _holes_by_index: dict[int, SeriesHole] = field(init=False, repr=False, compare=False)
@@ -716,61 +714,6 @@ def schedule_axis_coord(address: CanonicalAddress, catalog: SeriesCatalog) -> in
     return schedule_coord(address, catalog)
 
 
-def _labeller_index(
-    series: Mapping[str, BoundSeries],
-) -> Mapping[str, tuple[tuple[BoundSeries, frozenset[str | int]], ...]]:
-    """Group labellers by `axis_labels` with each labeller's covered keys.
-
-    A series is a labeller when `axis_labels` is set and its tensor domain
-    has an axis. Covered keys are the keys of the axis with that name.
-    `labeller_for` tests containment against that set.
-    """
-    grouped: dict[str, list[tuple[BoundSeries, frozenset[str | int]]]] = {}
-    for item in series.values():
-        axis_name = item.axis_labels
-        if axis_name is None or not item.tensor_domain.axes:
-            continue
-        grouped.setdefault(axis_name, []).append((item, frozenset(item.axis_named(axis_name).keys)))
-    return MappingProxyType({name: tuple(entries) for name, entries in grouped.items()})
-
-
-def _header_label_index(
-    series: Mapping[str, BoundSeries],
-) -> Mapping[str, tuple[tuple[BoundSeries, frozenset[str | int]], ...]]:
-    """Group leaf inputs whose column or row labels are formulas, by axis name.
-
-    Override inputs are omitted. Their headers are the template snapshot, not
-    keys a case workbook rewrites. Covered keys are that axis's snapshot keys.
-    Catalog order is preserved so equal-width inputs keep a stable widest
-    anchor. Key sets do not have to nest: an input that no wider input
-    contains labels itself.
-
-    Raises:
-        InvertedTreeExportError: A covered key is not a string or integer.
-    """
-    grouped: dict[str, list[tuple[BoundSeries, frozenset[str | int]]]] = {}
-    for item in series.values():
-        if item.direction != "input" or not item.formula_label_addresses:
-            continue
-        if is_override_input(cast(dict[str, Any], item.raw)):
-            continue
-        points = item.domain if item.authored_domain is None else item.authored_domain
-        for axis_name, _addresses in item.formula_label_addresses:
-            if axis_name not in item.key_fields:
-                continue
-            covered: set[str | int] = set()
-            for point in points:
-                key = point[axis_name]
-                if type(key) is not str and type(key) is not int:
-                    raise InvertedTreeExportError(
-                        f"series {item.series_id!r}: axis {axis_name!r} key {key!r} "
-                        "must be a string or integer"
-                    )
-                covered.add(key)
-            grouped.setdefault(axis_name, []).append((item, frozenset(covered)))
-    return MappingProxyType({name: tuple(entries) for name, entries in grouped.items()})
-
-
 @dataclass(frozen=True, slots=True)
 class SeriesCatalog:
     """Bindings series keyed by id, with reverse address lookup.
@@ -778,9 +721,6 @@ class SeriesCatalog:
     `schedule` is built once in `build_catalog` (and copied by
     `partition_catalog`). Join coordinates are a catalog property, not a
     lazily cached attribute of scheduling.
-
-    Labeller lookup is an index of series that declare `axis_labels`, built
-    with the catalog. `labeller_for` checks that index only.
 
     Graph node identity stays `CellKey`. Use `key_point_for` and `binds_for`
     to reach per-cell key coordinates and series-level dimension binds
@@ -791,16 +731,6 @@ class SeriesCatalog:
     order: tuple[str, ...]
     address_to_id: dict[CanonicalAddress, str]
     schedule: ScheduleIndex = field(repr=False, compare=False)
-    _labellers_by_axis: Mapping[str, tuple[tuple[BoundSeries, frozenset[str | int]], ...]] = field(
-        init=False, repr=False, compare=False
-    )
-    _header_labels_by_axis: Mapping[str, tuple[tuple[BoundSeries, frozenset[str | int]], ...]] = (
-        field(init=False, repr=False, compare=False)
-    )
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "_labellers_by_axis", _labeller_index(self.series))
-        object.__setattr__(self, "_header_labels_by_axis", _header_label_index(self.series))
 
     def get(self, series_id: str) -> BoundSeries:
         """Return the series named `series_id`."""
@@ -858,99 +788,6 @@ class SeriesCatalog:
     def constant_series(self) -> list[BoundSeries]:
         """Return constant series in bindings order."""
         return [self.series[sid] for sid in self.order if self.series[sid].direction == "constant"]
-
-    def labeller_for(self, axis_name: str, keys: Sequence[str | int]) -> BoundSeries | None:
-        """Return the authored labeller covering `keys` for `axis_name`."""
-        candidates = self._labellers_by_axis.get(axis_name)
-        if not candidates:
-            return None
-        requested = set(keys)
-        matches = [series for series, covered in candidates if requested <= covered]
-        if len(matches) > 1:
-            raise InvertedTreeExportError(
-                f"axis {axis_name!r}: multiple labellers cover keys {tuple(keys)!r}"
-            )
-        return matches[0] if matches else None
-
-    def runtime_labeller(self, axis_name: str, keys: Sequence[str | int]) -> BoundSeries | None:
-        """Return the non-constant labeller covering `keys` for `axis_name`.
-
-        A `constant` labeller is a static axis: keys are known at export.
-        When no `axis_labels` series covers `keys`, a leaf input whose
-        `column_header` or `row_label` cells are formulas supplies the keys
-        from the case workbook at load time. Override inputs do not: their
-        headers stay the export snapshot. The widest such input that
-        contains `keys` wins. A window that no wider input contains labels
-        itself, so sibling slices of one timeline do not have to nest.
-        """
-        labeller = self.labeller_for(axis_name, keys)
-        if labeller is not None:
-            if labeller.direction == "constant":
-                return None
-            return labeller
-        return self._header_labeller(axis_name, keys)
-
-    def _header_labeller(self, axis_name: str, keys: Sequence[str | int]) -> BoundSeries | None:
-        entries = self._header_labels_by_axis.get(axis_name)
-        if not entries:
-            return None
-        requested = set(keys)
-        matches = [(series, covered) for series, covered in entries if requested <= covered]
-        if matches:
-            series, _covered = max(matches, key=lambda item: len(item[1]))
-            return series
-        return _stepped_header_labeller(axis_name, keys, entries)
-
-    def header_labeller_ids(self) -> dict[str, str]:
-        """Map each formula-header axis to its widest leaf input series id."""
-        mapping: dict[str, str] = {}
-        for axis_name, entries in self._header_labels_by_axis.items():
-            if not entries:
-                continue
-            series, _covered = max(entries, key=lambda item: len(item[1]))
-            mapping[axis_name] = series.series_id
-        return mapping
-
-
-def axis_extends_labeller(axis: Any, labeller: BoundSeries) -> bool:
-    """True when `axis` steps outside `labeller`'s own snapshot keys."""
-    covered = set(labeller.axis_named(axis.name).keys)
-    return not set(axis.keys) <= covered
-
-
-def _stepped_header_labeller(
-    axis_name: str,
-    keys: Sequence[str | int],
-    entries: Sequence[tuple[BoundSeries, frozenset[str | int]]],
-) -> BoundSeries | None:
-    """Match an ascending unit-step integer timeline that extends a formula-header input."""
-    if not keys or not all(type(key) is int for key in keys):
-        return None
-    int_keys = cast(Sequence[int], keys)
-    if any(b <= a for a, b in zip(int_keys, int_keys[1:], strict=False)):
-        return None
-    requested = set(int_keys)
-    candidates: list[tuple[tuple[int, int], BoundSeries]] = []
-    for series, covered in entries:
-        axis = series.axis_named(axis_name)
-        if axis.key_type is not int or not axis.keys:
-            continue
-        int_source = cast(tuple[int, ...], axis.keys)
-        if any(b <= a for a, b in zip(int_source, int_source[1:], strict=False)):
-            continue
-        overlap = requested & covered
-        if not overlap:
-            continue
-        if any(
-            (a not in covered or b not in covered) and b - a != 1
-            for a, b in zip(int_keys, int_keys[1:], strict=False)
-        ):
-            continue
-        candidates.append(((len(overlap), len(covered)), series))
-    if not candidates:
-        return None
-    _score, winner = max(candidates, key=lambda item: item[0])
-    return winner
 
 
 def _direction_of(entry: Mapping[str, Any]) -> Direction:
@@ -1364,52 +1201,6 @@ def _direct_label_addresses(series: BoundSeries) -> dict[str, tuple[str, ...]]:
     return found
 
 
-def _attach_formula_label_addresses(
-    series_map: dict[str, BoundSeries],
-    workbook: Path | str,
-    *,
-    graph: DependencyGraph | None,
-) -> None:
-    """Record header cells for leaf inputs whose labels are workbook formulas.
-
-    Literal headers stay on the export snapshot. An axis is formula-labelled
-    when any of its direct header or label cells stores a formula. Override
-    inputs are skipped: a case workbook types over the template formula, and
-    the header text stays the export snapshot. Builds without a dependency
-    graph skip the scan: export always supplies a graph, and formula text is
-    not on the cached-value workbook already open for key resolution.
-    """
-    if graph is None:
-        return
-    pending: list[tuple[BoundSeries, dict[str, tuple[str, ...]]]] = []
-    for series in series_map.values():
-        if series.direction != "input" or series.single_valued:
-            continue
-        if is_override_input(cast(dict[str, Any], series.raw)):
-            continue
-        addresses = _direct_label_addresses(series)
-        if addresses:
-            pending.append((series, addresses))
-    if not pending:
-        return
-    wanted = [
-        as_canonical(address)
-        for _series, axes in pending
-        for addresses in axes.values()
-        for address in addresses
-    ]
-    formulas = _stored_formula_addresses(workbook, wanted)
-    for series, addresses in pending:
-        formula_axes = tuple(
-            (axis_name, axis_addresses)
-            for axis_name, axis_addresses in addresses.items()
-            if any(as_canonical(address) in formulas for address in axis_addresses)
-        )
-        if not formula_axes:
-            continue
-        series_map[series.series_id] = replace(series, formula_label_addresses=formula_axes)
-
-
 def _stored_formula_addresses(
     workbook: Path | str, addresses: Sequence[CanonicalAddress]
 ) -> frozenset[CanonicalAddress]:
@@ -1636,11 +1427,6 @@ def build_catalog(
         reader.prefetch(sources, graph=graph)
         evaluate_addresses: set[str] = set()
         evaluators: dict[int, Any] = {}
-        for series_id, entry, _cell_tuple in pending:
-            if entry.get("axis_labels"):
-                labeller_cells = authored_by_id[series_id]
-                evaluate_addresses.update(labeller_cells)
-                evaluate_addresses.update(_structure_source_addresses(entry, labeller_cells))
         for series_id, entry, cell_tuple in pending:
             key_fields = _key_fields_of(entry)
             _refuse_unique_key_opt_out(series_id, entry, key_fields)
@@ -1702,7 +1488,6 @@ def build_catalog(
                 key_fields=key_fields,
                 dtype=_dtype_of(entry),
                 compute_name=_compute_name_of(entry, series_id),
-                axis_labels=str(entry["axis_labels"]) if entry.get("axis_labels") else None,
                 raw=entry,
                 domain=domain,
                 statements=(_whole_statement(series_id, cell_tuple, domain),),
@@ -1732,7 +1517,6 @@ def build_catalog(
     address_to_id, series_map = _resolve_occupancy(series_map, graph)
     if graph is not None:
         _reject_uncataloged_formula_owners(skipped, series_map, graph)
-    _attach_formula_label_addresses(series_map, workbook, graph=graph)
     catalog = SeriesCatalog(
         series=series_map,
         order=tuple(order),

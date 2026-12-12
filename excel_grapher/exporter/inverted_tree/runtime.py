@@ -31,8 +31,6 @@ from excel_grapher.core.types import FormulaValue
 from excel_grapher.exporter.export_runtime.tensor import (
     Axis,
     Domain,
-    DomainTemplate,
-    SchemaTemplate,
     Tensor,
     TensorSchema,
 )
@@ -40,8 +38,6 @@ from excel_grapher.exporter.inverted_tree.excel import XlError, _as_number
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
-
-    from excel_grapher.exporter.export_runtime.provenance import ProvenanceTemplate
 
 T = TypeVar("T")
 F = TypeVar("F", bound=Callable[..., object])
@@ -228,26 +224,28 @@ class KeyedCompute(Protocol):
     """A generated `compute_*` or internals helper with published key metadata."""
 
     __key__: tuple[str, ...]
-    __domain__: tuple[object, ...] | Domain | DomainTemplate | None
+    __domain__: tuple[object, ...] | Domain | None
     __holes__: tuple[int, ...]
 
 
 def publish(
-    schema: TensorSchema | SchemaTemplate | None = None,
+    schema: TensorSchema | None = None,
     *,
     key: tuple[str, ...] | None = None,
     domain: object = None,
     holes: tuple[int, ...] = (),
     constants: Iterable[str] | None = None,
-    cells: Mapping[K, str] | ProvenanceTemplate | None = None,
+    cells: Mapping[K, str] | None = None,
+    dynamic_axes: tuple[str, ...] = (),
 ) -> Callable[[F], F]:
     """Attach series metadata to a generated helper and return it unchanged.
 
     Sets `__key__`, `__domain__`, and `__holes__` on `fn`; a `schema` supplies
     the key fields and required domain of a tensor series. When `constants`
     is given, also sets `__constants__` to their names in sorted order.
-    `cells` publishes immutable coordinate provenance as `__cells__`. Does
-    not wrap `fn`.
+    `cells` publishes immutable coordinate provenance as `__cells__`.
+    `dynamic_axes` names axes whose keys are evaluated at runtime rather than
+    fixed to the snapshot keys on `__domain__`. Does not wrap `fn`.
     """
     if schema is not None:
         key = tuple(axis.name for axis in schema.domain.axes)
@@ -261,6 +259,8 @@ def publish(
         target.__key__ = published_key
         target.__domain__ = domain
         target.__holes__ = holes
+        if dynamic_axes:
+            target.__dynamic_axes__ = tuple(dynamic_axes)
         if cells is not None:
             target.__cells__ = MappingProxyType(dict(cells)) if isinstance(cells, dict) else cells
         if constants is not None:
@@ -440,17 +440,23 @@ def take(values: Sequence[T], indices: Sequence[int] | slice) -> tuple[T, ...]:
 
 @dataclass(frozen=True)
 class InputField:
-    """Public description of one field of a generated `*Inputs` record.
+    """Public description of one field of a generated `*Inputs` record or `Stage`.
 
     Attributes:
         name: Field name, which is also the input series id.
         values: Annotation of one value, including `Literal` choices or
             `Annotated` bounds.
-        domain: Coordinate domain (axes and keys) of a series input, or `None`
-            for a scalar. This is not the binding's value `domain`; value
-            bounds and choices live on `values`.
-        default: Workbook default bound by `from_defaults`.
-        cells: Authored worksheet cells keyed by coordinate.
+        domain: Concrete coordinate domain (axes and keys) of a series input,
+            or `None` for a scalar or an unresolved pre-stage dynamic series.
+        default: Workbook default bound by `from_defaults` (or `None` when
+            unresolved before Stage 1).
+        cells: Authored worksheet cells keyed by coordinate (or `None` when
+            unresolved before Stage 1).
+        stage: Input stage (`1` for static or label-driving inputs; `2` for
+            inputs bound after Stage 1).
+        label_inputs: Stage-1 input ids that determine this field's dynamic
+            axis keys (empty for static-domain inputs).
+        resolved: True once this field's domain and provenance are concrete.
     """
 
     name: str
@@ -458,20 +464,25 @@ class InputField:
     domain: Domain | None
     default: object
     cells: object
+    stage: int = 1
+    label_inputs: tuple[str, ...] = ()
+    resolved: bool = True
 
     @property
     def is_series(self) -> bool:
         """Whether the field is a tensor over named axes."""
-        return self.domain is not None
+        return self.domain is not None or not self.resolved
 
     @property
     def axes(self) -> tuple[Axis, ...]:
-        """Named axes in declaration order; empty for a scalar."""
+        """Named axes in declaration order; empty for a scalar or unresolved field."""
         return () if self.domain is None else self.domain.axes
 
     @property
     def size(self) -> int:
-        """Number of values the field holds."""
+        """Number of values the field holds (`0` when unresolved before Stage 1)."""
+        if not self.resolved:
+            return 0
         return 1 if self.domain is None else len(self.domain)
 
 
@@ -521,12 +532,19 @@ def as_records(
     """
     keys = compute.__key__
     domain = compute.__domain__
-    if isinstance(domain, DomainTemplate):
+    dynamic_axes = frozenset(getattr(compute, "__dynamic_axes__", ()))
+    if isinstance(domain, Domain):
         if not isinstance(result, Tensor):
             raise ValueError("result must be a Tensor over the declared result domain")
-        return _tensor_records(keys, result, measure)
-    if isinstance(domain, Domain):
-        if not isinstance(result, Tensor) or result.domain != domain:
+        if dynamic_axes:
+            if tuple((ax.name, ax.key_type, len(ax.keys)) for ax in result.domain.axes) != tuple(
+                (ax.name, ax.key_type, len(ax.keys)) for ax in domain.axes
+            ):
+                raise ValueError("result must be a Tensor over the declared result domain")
+            for actual_ax, expected_ax in zip(result.domain.axes, domain.axes, strict=True):
+                if expected_ax.name not in dynamic_axes and actual_ax.keys != expected_ax.keys:
+                    raise ValueError("result must be a Tensor over the declared result domain")
+        elif result.domain != domain:
             raise ValueError("result must be a Tensor over the declared result domain")
         return _tensor_records(keys, result, measure)
     if domain is None:

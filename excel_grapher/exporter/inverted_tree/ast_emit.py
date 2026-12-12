@@ -37,7 +37,6 @@ from excel_grapher.exporter.inverted_tree.catalog import (
     KeyPoint,
     SeriesCatalog,
     Statement,
-    axis_extends_labeller,
     covering_series,
     covering_series_of_range,
     fit_affine_map,
@@ -69,8 +68,6 @@ from excel_grapher.exporter.inverted_tree.deps import (
 from excel_grapher.exporter.inverted_tree.errors import InvertedTreeExportError
 from excel_grapher.exporter.inverted_tree.named_axes import (
     NamedAxes,
-    axis_template_data_source,
-    constant_runtime_labeller,
     is_subsequence,
     layout_keys_source,
     python_identifier,
@@ -167,87 +164,6 @@ class EmitContext:
     def use(self, symbol: str) -> str:
         self.used_runtime.add(symbol)
         return symbol
-
-    def runtime_labeller_for(self, axis: Any) -> BoundSeries | None:
-        """Return the non-constant labeller covering `axis`, if any."""
-        return self.catalog.runtime_labeller(axis.name, axis.keys)
-
-    def layout_axis(self, axis: Any) -> Any:
-        """Return the labeller axis used for position indexes, else `axis`."""
-        labeller = self.runtime_labeller_for(axis)
-        if labeller is None or axis_extends_labeller(axis, labeller):
-            return axis
-        return labeller.axis_named(axis.name)
-
-    def host_uses_positions(self, axis: Any) -> bool:
-        """True when the host iterates `axis` by position (it is that axis's labeller)."""
-        return self.host.axis_labels == axis.name and self.host.direction != "constant"
-
-    def axis_source(self, axis: Any) -> str:
-        """Expression for `axis`: the host labeller, a producer's axis, or a constant.
-
-        The host's labeller is the `_ax_*` binding. A producer labelled by a
-        different formula-header input reads that input's domain axis, so
-        windows that do not share a labeller keep their own keys. An extended
-        integer axis binds its `AxisTemplate` against the labeller axis.
-        """
-        labeller = self.runtime_labeller_for(axis)
-        if labeller is None:
-            if self.named_axes is None:
-                raise InvertedTreeExportError(
-                    f"series {self.host.series_id!r}: named axis constants are required"
-                )
-            return f"data.{self.named_axes.constant(axis)}"
-        host_axis = next(
-            (item for item in self.host.tensor_domain.axes if item.name == axis.name),
-            None,
-        )
-        host_labeller = None if host_axis is None else self.runtime_labeller_for(host_axis)
-        if axis_extends_labeller(axis, labeller):
-            if (
-                host_axis is not None
-                and host_labeller is not None
-                and host_labeller.series_id == labeller.series_id
-                and host_axis.keys == axis.keys
-            ):
-                return "_ax_" + python_identifier(axis.name.lower())
-            template = axis_template_data_source(
-                axis,
-                self.named_axes,
-                self.catalog,
-                allowed_off_graph=self.deps.param_ids,
-            )
-            if (
-                labeller.axis_labels is not None
-                and labeller.direction != "constant"
-                and (host_axis is None or not axis_extends_labeller(host_axis, labeller))
-            ):
-                base_axis = "_ax_" + python_identifier(axis.name.lower())
-            else:
-                base_axis = f"{self.param(labeller.series_id)}.domain.axis({axis.name!r})"
-            return f"{template}.bind({base_axis})"
-        if (
-            host_axis is not None
-            and host_labeller is not None
-            and host_labeller.series_id == labeller.series_id
-            and not axis_extends_labeller(host_axis, host_labeller)
-        ):
-            return "_ax_" + python_identifier(axis.name.lower())
-        # Authored `axis_labels` series are one per axis name. Scalar bodies
-        # bind that series as `_ax_*`. Formula-header inputs can label
-        # different windows, so each reference names its own series and the
-        # axis being labelled.
-        if (
-            labeller.axis_labels is not None
-            and labeller.direction != "constant"
-            and (
-                host_axis is None
-                or host_labeller is None
-                or not axis_extends_labeller(host_axis, host_labeller)
-            )
-        ):
-            return "_ax_" + python_identifier(axis.name.lower())
-        return f"{self.param(labeller.series_id)}.domain.axis({axis.name!r})"
 
 
 def python_measure_type(series: BoundSeries) -> str:
@@ -505,112 +421,6 @@ def _integer_driver(
     return field, variable, cast(int, host_point[field])
 
 
-def _host_axis(ctx: EmitContext, field: str) -> Any:
-    """Return the host domain axis named by key field `field`."""
-    return ctx.host.tensor_domain.axes[ctx.host.key_fields.index(field)]
-
-
-def _integer_keys_share_scale(host_axis: Any, layout: Any) -> bool:
-    """True when every key of `host_axis` is a key of `layout`.
-
-    Shared membership means both series use one timeline, so a host key can
-    be stepped on `layout`. A period index and a calendar year can share an
-    axis name and still fail this test.
-    """
-    return all(key in layout for key in host_axis.keys)
-
-
-def _export_key_position(ctx: EmitContext, host_axis: Any, key: str | int) -> int:
-    """Return the export-time position of `key` on the axis the host iterates.
-
-    A runtime labeller contributes its own axis, which `.position` reads
-    at runtime. A static axis contributes the emitted constant, which may
-    be a union of subsequence key sets.
-    """
-    if ctx.runtime_labeller_for(host_axis) is not None:
-        axis = ctx.layout_axis(host_axis)
-    elif ctx.named_axes is not None and ctx.named_axes.contains(host_axis):
-        axis = ctx.named_axes.emitted(host_axis)
-    else:
-        axis = host_axis
-    try:
-        return axis.keys.index(key)
-    except ValueError as exc:
-        raise InvertedTreeExportError(
-            f"series {ctx.host.series_id!r}: key {key!r} is not on axis {host_axis.name!r}"
-        ) from exc
-
-
-def _runtime_position_expr(ctx: EmitContext, host_axis: Any, field: str, variable: str) -> str:
-    """Expression for the host position of loop variable `variable`.
-
-    Raises:
-        InvertedTreeExportError: No in-scope position of `variable` exists.
-    """
-    labels_this_axis = ctx.host.axis_labels == host_axis.name and ctx.host.direction != "constant"
-    if (
-        labels_this_axis
-        and len(ctx.host.key_fields) == 1
-        and ctx.coordinate_vars.get(field) == variable
-    ):
-        return variable
-    # `_p_<axis>` is local to the formula. A hoisted `view` is built before
-    # that assignment, so name the labeller axis and the loop variable.
-    host_is_labeller = ctx.host.axis_labels is not None and ctx.host.direction != "constant"
-    if ctx.runtime_labeller_for(host_axis) is not None and not host_is_labeller:
-        return f"{ctx.axis_source(host_axis)}.position({variable})"
-    if ctx.named_axes is None or not ctx.named_axes.contains(host_axis):
-        raise InvertedTreeExportError(
-            f"series {ctx.host.series_id!r}: axis {host_axis.name!r} has no position constant"
-        )
-    constant = ctx.named_axes.constant(host_axis)
-    emitted = ctx.named_axes.emitted(host_axis)
-    if constant_runtime_labeller(constant, emitted, ctx.named_axes, ctx.catalog) is not None:
-        raise InvertedTreeExportError(
-            f"series {ctx.host.series_id!r}: axis {host_axis.name!r} position is not a static key"
-        )
-    return f"data.{constant}.position({variable})"
-
-
-def _key_at_position(source: str, position: str, difference: int) -> str:
-    """Return `source.keys` at `position` shifted by `difference`."""
-    if difference == 0:
-        index = position
-    elif difference > 0:
-        index = f"{position} + {difference}"
-    else:
-        index = f"{position} - {abs(difference)}"
-    return f"{source}.keys[{index}]"
-
-
-def _cross_scale_integer_key(
-    ctx: EmitContext,
-    owner_axis: Any,
-    layout: Any,
-    host_axis: Any,
-    field: str,
-    variable: str,
-    target: int,
-    current: int,
-) -> str:
-    """Owner key at the host position of `current`, plus the positional offset.
-
-    `target` is the referenced key on the owner's labeller. `current` is the
-    host key on a different scale. The difference of those positions is the
-    authored move; the generated index follows the host loop variable.
-    """
-    try:
-        target_pos = layout.keys.index(target)
-    except ValueError as exc:
-        raise InvertedTreeExportError(
-            f"series {ctx.host.series_id!r}: key {target!r} is not on runtime axis "
-            f"{owner_axis.name!r}"
-        ) from exc
-    difference = target_pos - _export_key_position(ctx, host_axis, current)
-    position = _runtime_position_expr(ctx, host_axis, field, variable)
-    return _key_at_position(ctx.axis_source(owner_axis), position, difference)
-
-
 def _string_driver(
     ctx: EmitContext, key_field: str, field_axis: str | None, target: str
 ) -> str | None:
@@ -831,141 +641,6 @@ def _remap_constant_name(host_field: str, producer_id: str, producer_field: str)
     return f"{host_part}_TO_{producer_part}_{python_identifier(producer_field.upper())}"
 
 
-def _same_runtime_labeller(ctx: EmitContext, host_axis: Any, owner_axis: Any) -> bool:
-    """True when both axes share a name and a labelling series.
-
-    A matrix can formula-label two axes. Those labels live on different
-    cells, so matching spellings are not one vocabulary.
-    """
-    if host_axis.name != owner_axis.name:
-        return False
-    host_labeller = ctx.runtime_labeller_for(host_axis)
-    owner_labeller = ctx.runtime_labeller_for(owner_axis)
-    return (
-        host_labeller is not None
-        and owner_labeller is not None
-        and host_labeller.series_id == owner_labeller.series_id
-    )
-
-
-def _producer_keys_expr(ctx: EmitContext, owner_axis: Any) -> str:
-    """Expression for the producer key sequence the remap indexes.
-
-    A runtime labeller is read from that series so a case workbook can
-    replace the labels. A static axis contributes its own keys, not the
-    interned union: another series on the same name can interleave keys
-    and shift every index.
-    """
-    labeller = ctx.runtime_labeller_for(owner_axis)
-    if labeller is None:
-        return repr(tuple(owner_axis.keys))
-    return f"{ctx.param(labeller.series_id)}.domain.axis({owner_axis.name!r}).keys"
-
-
-def _index_sequence(sequence: str, position: str, difference: int) -> str:
-    """Return `sequence` at `position` shifted by `difference`."""
-    if difference == 0:
-        index = position
-    elif difference > 0:
-        index = f"{position} + {difference}"
-    else:
-        index = f"{position} - {abs(difference)}"
-    return f"{sequence}[{index}]"
-
-
-def _positional_string_remap(
-    ctx: EmitContext,
-    owner: BoundSeries,
-    key_field: str,
-    host_axis: Any,
-    host_field: str,
-    variable: str,
-    mapping: Mapping[object, object],
-) -> str | None:
-    """Producer key at the host labeller position of each host string.
-
-    Snapshot spellings are not stable on a runtime axis. The lockstep
-    pairing is a function of position, so a constant shift indexes the
-    producer keys directly and any other function indexes them through a
-    position dict. Identical spellings on one shared labeller pass the
-    host variable through instead.
-
-    Returns:
-        The key expression, or `None` when the host variable already is
-        that key.
-
-    Raises:
-        InvertedTreeExportError: A paired key is not on the axis that
-            expression indexes.
-    """
-    owner_axis = owner.tensor_domain.axes[owner.key_fields.index(key_field)]
-    producer_axis = (
-        ctx.layout_axis(owner_axis)
-        if ctx.runtime_labeller_for(owner_axis) is not None
-        else owner_axis
-    )
-    positions: dict[int, int] = {}
-    for host_value, producer_value in mapping.items():
-        if type(host_value) is not str or type(producer_value) is not str:
-            return None
-        host_pos = _export_key_position(ctx, host_axis, host_value)
-        try:
-            producer_pos = producer_axis.keys.index(producer_value)
-        except ValueError as exc:
-            raise InvertedTreeExportError(
-                f"series {ctx.host.series_id!r}: key {producer_value!r} is not on axis "
-                f"{owner_axis.name!r}"
-            ) from exc
-        positions[host_pos] = producer_pos
-    if len(positions) != len(mapping):
-        raise InvertedTreeExportError(
-            f"series {ctx.host.series_id!r}: host-key remap over runtime axis "
-            f"{host_axis.name!r} is not a function of position"
-        )
-    offsets = {producer - host for host, producer in positions.items()}
-    difference = next(iter(offsets))
-    if (
-        len(offsets) == 1
-        and difference == 0
-        and _same_runtime_labeller(ctx, host_axis, owner_axis)
-        and all(source == target for source, target in mapping.items())
-    ):
-        return None
-    position = _runtime_position_expr(ctx, host_axis, host_field, variable)
-    sequence = _producer_keys_expr(ctx, owner_axis)
-    if len(offsets) == 1:
-        return _index_sequence(sequence, position, difference)
-    ordered = {host: positions[host] for host in sorted(positions)}
-    return f"{sequence}[{ordered!r}[{position}]]"
-
-
-def _cross_scale_identity_pairs(
-    ctx: EmitContext,
-    owner: BoundSeries,
-    key_field: str,
-    slots: Mapping[int, int],
-    host_field: str,
-) -> dict[object, object] | None:
-    """Identity spellings that do not share the host's runtime labeller.
-
-    Matching snapshot text is not one axis when the producer keeps its own
-    keys. A case workbook can change the host labels and leave the producer
-    vocabulary in place, so the follow has to be positional.
-    """
-    host_axis = ctx.host.tensor_domain.axes[ctx.host.key_fields.index(host_field)]
-    if ctx.runtime_labeller_for(host_axis) is None:
-        return None
-    owner_axis = owner.tensor_domain.axes[owner.key_fields.index(key_field)]
-    if _same_runtime_labeller(ctx, host_axis, owner_axis):
-        return None
-    mapping = _cached_string_pairs(ctx, owner, key_field, slots, host_field)
-    if mapping is None or len(mapping) < 2:
-        return None
-    if any(source != target for source, target in mapping.items()):
-        return None
-    return mapping
-
-
 def _string_follow_expr(
     ctx: EmitContext, owner: BoundSeries, key_field: str, target: str
 ) -> str | None:
@@ -977,10 +652,6 @@ def _string_follow_expr(
     families collapse instead of branching on the host coordinate. The
     pairing is a function of the host key, so it still applies when the
     producer row is pinned against a sliding `TIME_PERIOD` walk.
-
-    A runtime host axis is rekeyed from formula headers or an `axis_labels`
-    series. The follow is then the producer key at the host's labeller
-    position, not a dict of the snapshot spellings.
     """
     from excel_grapher.exporter.inverted_tree.deps import _key_field_axis
 
@@ -996,8 +667,6 @@ def _string_follow_expr(
         if type(host_point.get(host_field)) is not str:
             continue
         mapping = _lockstep_string_map(ctx, owner, key_field, slots, host_field)
-        if mapping is None:
-            mapping = _cross_scale_identity_pairs(ctx, owner, key_field, slots, host_field)
         if mapping is None or mapping.get(host_point[host_field]) != target:
             continue
         ranked.append((host_field, variable, mapping))
@@ -1010,11 +679,6 @@ def _string_follow_expr(
         )
     )
     host_field, variable, mapping = ranked[0]
-    host_axis = ctx.host.tensor_domain.axes[ctx.host.key_fields.index(host_field)]
-    if ctx.runtime_labeller_for(host_axis) is not None:
-        return _positional_string_remap(
-            ctx, owner, key_field, host_axis, host_field, variable, mapping
-        )
     name = _remap_constant_name(host_field, owner.series_id, key_field)
     existing = ctx.key_remaps.get(name)
     if existing is not None and existing != mapping:
@@ -1095,13 +759,7 @@ def _named_keys(
         if isinstance(target, str):
             templated = _key_template(target, ctx)
             if templated is not None:
-                template, templated_field = templated
-                host_axis = ctx.host.tensor_domain.axes[ctx.host.key_fields.index(templated_field)]
-                if ctx.runtime_labeller_for(host_axis) is not None:
-                    raise InvertedTreeExportError(
-                        f"series {ctx.host.series_id!r}: key templates over a runtime axis "
-                        "are unsupported"
-                    )
+                template, _templated_field = templated
                 keys.append(template)
                 continue
             follow = _string_follow_expr(ctx, owner, key_field, target)
@@ -1109,64 +767,15 @@ def _named_keys(
                 keys.append(follow)
                 continue
         if field_axis in pinned:
-            owner_axis = owner.tensor_domain.axes[owner.key_fields.index(key_field)]
-            runtime = ctx.runtime_labeller_for(owner_axis)
-            # A pinned column keeps its position. Formula headers and other
-            # runtime labellers rename that position, so the snapshot key
-            # would address the wrong coordinate after a case workbook loads.
-            if runtime is not None and type(target) is owner_axis.key_type:
-                layout = ctx.layout_axis(owner_axis)
-                keys.append(f"{ctx.axis_source(owner_axis)}.keys[{layout.keys.index(target)}]")
-            else:
-                keys.append(repr(target))
+            keys.append(repr(target))
             continue
-        owner_axis = owner.tensor_domain.axes[owner.key_fields.index(key_field)]
-        runtime = ctx.runtime_labeller_for(owner_axis)
         if variable is not None and current == target:
             keys.append(variable)
             continue
-        # An unplanned axis has no emitted constant to index.
-        if runtime is not None and (
-            ctx.named_axes is None or not ctx.named_axes.contains(owner_axis)
-        ):
-            keys.append(repr(target))
-            continue
-        layout = ctx.layout_axis(owner_axis)
         if type(target) is int:
             driver = _integer_driver(ctx, key_field, field_axis)
             if driver is not None:
-                driver_field, variable, current = driver
-                if runtime is not None:
-                    host_axis = _host_axis(ctx, driver_field)
-                    if _integer_keys_share_scale(host_axis, layout):
-                        difference = layout.keys.index(target) - layout.keys.index(current)
-                        if ctx.host_uses_positions(owner_axis):
-                            sign = "+" if difference > 0 else "-"
-                            keys.append(
-                                variable
-                                if difference == 0
-                                else f"{variable} {sign} {abs(difference)}"
-                            )
-                        elif difference == 0:
-                            keys.append(variable)
-                        else:
-                            keys.append(
-                                f"{ctx.use('axis_step')}({ctx.axis_source(owner_axis)}, {variable}, {difference})"
-                            )
-                    else:
-                        keys.append(
-                            _cross_scale_integer_key(
-                                ctx,
-                                owner_axis,
-                                layout,
-                                host_axis,
-                                driver_field,
-                                variable,
-                                target,
-                                current,
-                            )
-                        )
-                    continue
+                _driver_field, variable, current = driver
                 difference = target - current
                 sign = "+" if difference > 0 else "-"
                 keys.append(variable if difference == 0 else f"{variable} {sign} {abs(difference)}")
@@ -1174,27 +783,8 @@ def _named_keys(
         if isinstance(target, str):
             driver = _string_driver(ctx, key_field, field_axis, target)
             if driver is not None:
-                if runtime is not None:
-                    driver_field = next(
-                        field for field, name in ctx.coordinate_vars.items() if name == driver
-                    )
-                    host_axis = ctx.host.tensor_domain.axes[ctx.host.key_fields.index(driver_field)]
-                    host_labeller = ctx.runtime_labeller_for(host_axis)
-                    owner_labeller = ctx.runtime_labeller_for(owner_axis)
-                    if (
-                        host_labeller is None
-                        or owner_labeller is None
-                        or host_labeller.series_id != owner_labeller.series_id
-                    ):
-                        raise InvertedTreeExportError(
-                            f"series {ctx.host.series_id!r}: cross-field key equality between "
-                            f"runtime axis {owner_axis.name!r} and a static axis is unsupported"
-                        )
                 keys.append(driver)
                 continue
-        if runtime is not None:
-            keys.append(f"{ctx.axis_source(owner_axis)}.keys[{layout.keys.index(target)}]")
-            continue
         keys.append(repr(target))
     return keys
 
@@ -1778,23 +1368,8 @@ def _named_range_view(
             return None
         first, last = keys.index(seen[0]), keys.index(seen[-1])
         constant = ctx.named_axes.constant(axis)
-        axis_src = ctx.axis_source(axis)
         start_key, end_key = first_keys[position], last_keys[position]
-        if ctx.runtime_labeller_for(axis) is not None:
-            layout_keys = ctx.layout_axis(axis).keys
-            if seen[0] not in layout_keys or seen[-1] not in layout_keys:
-                return None
-            layout_first = layout_keys.index(seen[0])
-            layout_last = layout_keys.index(seen[-1])
-            if seen != layout_keys[layout_first : layout_last + 1]:
-                return None
-            if layout_first == 0 and layout_last == len(layout_keys) - 1:
-                expr = f"{axis_src}.keys"
-            elif start_key == end_key:
-                expr = f"({start_key},)"
-            else:
-                expr = f"{ctx.use('span')}({axis_src}, {start_key}, {end_key})"
-        elif seen == keys[first : last + 1]:
+        if seen == keys[first : last + 1]:
             literal_corners = start_key == repr(keys[first]) and end_key == repr(keys[last])
             if literal_corners and first == 0 and last == len(keys) - 1:
                 expr = f"data.{constant}.keys"
@@ -2160,15 +1735,11 @@ def _emit_named_offset(node: FunctionCallNode, ctx: EmitContext) -> str:
         if axis is None or axis in static:
             continue
         owner_axis = domain.axes[position]
-        if ctx.runtime_labeller_for(owner_axis) is not None:
-            axis_src = ctx.axis_source(owner_axis)
-            keys[position] = f"{ctx.use('axis_step')}({axis_src}, {keys[position]}, {steps[axis]})"
-        else:
-            calls: set[str] = set()
-            layout = layout_keys_source(owner_axis, ctx.named_axes, module="data.", calls=calls)
-            if "span" in calls:
-                ctx.use("span")
-            keys[position] = f"{ctx.use('axis_step')}({layout}, {keys[position]}, {steps[axis]})"
+        calls: set[str] = set()
+        layout = layout_keys_source(owner_axis, ctx.named_axes, module="data.", calls=calls)
+        if "span" in calls:
+            ctx.use("span")
+        keys[position] = f"{ctx.use('axis_step')}({layout}, {keys[position]}, {steps[axis]})"
     return f"{name}[{', '.join(keys)}]"
 
 

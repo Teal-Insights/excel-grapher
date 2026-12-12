@@ -39,10 +39,8 @@ from excel_grapher.series_bindings.normalize import (
     input_mode,
 )
 from excel_grapher.series_bindings.ranges import (
-    apply_series_excludes,
     expand_bound_series_addresses,
     expand_bound_series_addresses_for_graph,
-    expand_data_range,
     series_data_ranges,
 )
 from excel_grapher.series_bindings.types import (
@@ -1424,25 +1422,6 @@ def _series_supports_direction(series: dict[str, Any], direction: BindingDirecti
     return has_output_direction(series)
 
 
-def labeller_evaluate_addresses(bindings: WorkbookSeriesBindings, workbook: Path | str) -> set[str]:
-    """Addresses of `axis_labels` series cells and their header sources.
-
-    Binding resolution evaluates uncached formulas only at these addresses so
-    ordinary data cells keep cache/`reader` values.
-    """
-    addresses: set[str] = set()
-    for entry in bindings.get("series", []):
-        if not isinstance(entry, dict) or not entry.get("axis_labels"):
-            continue
-        cells: list[str] = []
-        for data_range in series_data_ranges(entry):
-            cells.extend(expand_data_range(data_range, workbook=workbook))
-        cells = list(apply_series_excludes(cells, entry))
-        addresses.update(cells)
-        addresses.update(_structure_source_addresses(entry, cells))
-    return addresses
-
-
 def resolve_series_bindings(
     graph: DependencyGraph,
     bindings: WorkbookSeriesBindings,
@@ -1470,7 +1449,7 @@ def resolve_series_bindings(
     concept_scheme = bindings.get("concept_scheme")
     if not isinstance(concept_scheme, dict):
         concept_scheme = None
-    evaluate_addresses = labeller_evaluate_addresses(bindings, workbook)
+    evaluate_addresses: set[str] = set()
     evaluators: dict[int, Any] = {}
     with _WorkbookValues(workbook) as reader:
         for series in bindings.get("series", []):
