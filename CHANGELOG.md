@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.0.0 (2026-12-12)
+
+### Bug Fixes
+
+- **grapher**: Retain mapping refs in qualify cache and pass --no-sync in ruff test
+  ([`c149c3d`](https://github.com/Teal-Insights/excel-grapher/commit/c149c3d57245258f58118480553c15d929670efa))
+
+### Continuous Integration
+
+- **docs**: Split build and deploy jobs in docs workflow
+  ([`eeec43e`](https://github.com/Teal-Insights/excel-grapher/commit/eeec43e5598ccb4885b6d9377328c5cf4f6b1de3))
+
+### Features
+
+- **export**: Compile cell-level computed labels with staged inputs
+  ([`1699b09`](https://github.com/Teal-Insights/excel-grapher/commit/1699b09b741f35a906cdc51ae81dec8bfaec997e))
+
+### Breaking Changes
+
+- **export**: Removed axis_labels from series bindings and replaced flat constructors on
+  dynamically-labelled models/inputs with the 2-stage stage(...).bind(...) /
+  stage_from_defaults(...).from_defaults(...) API; deleted AxisTemplate, DomainTemplate,
+  SchemaTemplate, and TemplateSeriesSpec from the export runtime.
+
+
 ## v24.4.0 (2026-12-11)
 
 ### Bug Fixes
