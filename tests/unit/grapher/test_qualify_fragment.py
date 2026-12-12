@@ -127,3 +127,12 @@ class TestQualifyFragmentRegexCache:
             assert _qualify(expr, named) == "Sheet1!A6+Sheet1!A10"
         assert pair_ops["n"] == 1
         assert pattern_ops["n"] == 40
+
+    def test_freed_dict_id_reuse_does_not_return_stale_cache(self) -> None:
+        """Short-lived dicts whose `id()` is reused must not hit a stale cache entry."""
+        dynamic_refs_mod._qualify_pairs_cache.clear()
+        for i in range(32):
+            named = {f"Key{i}": ("Sheet1", f"A{i + 1}")}
+            ranges = {f"Range{i}": ("Sheet1", f"B{i + 1}", f"B{i + 3}")}
+            assert _qualify(f"Key{i}", named, ranges) == f"Sheet1!A{i + 1}"
+            assert _qualify(f"Range{i}", named, ranges) == f"Sheet1!B{i + 1}:Sheet1!B{i + 3}"

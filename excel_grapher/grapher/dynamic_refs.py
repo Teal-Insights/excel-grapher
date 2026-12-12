@@ -1449,7 +1449,12 @@ def _defined_name_token_pattern(name: str) -> re.Pattern[str]:
 
 
 _QualifyReplacementPairs = tuple[tuple[str, str], ...]
-_qualify_pairs_cache: dict[tuple[int, int], _QualifyReplacementPairs] = {}
+_QualifyPairsCacheEntry = tuple[
+    Mapping[str, tuple[str, str]],
+    Mapping[str, tuple[str, str, str]] | None,
+    _QualifyReplacementPairs,
+]
+_qualify_pairs_cache: dict[tuple[int, int], _QualifyPairsCacheEntry] = {}
 _QUALIFY_PAIRS_CACHE_MAX = 64
 
 
@@ -1488,11 +1493,13 @@ def _cached_qualify_replacement_pairs(
     )
     cached = _qualify_pairs_cache.get(key)
     if cached is not None:
-        return cached
+        cached_named, cached_ranges, cached_pairs = cached
+        if cached_named is named_ranges and cached_ranges is named_range_ranges:
+            return cached_pairs
     pairs = _qualify_replacement_pairs(named_ranges, named_range_ranges)
     if len(_qualify_pairs_cache) >= _QUALIFY_PAIRS_CACHE_MAX:
         _qualify_pairs_cache.clear()
-    _qualify_pairs_cache[key] = pairs
+    _qualify_pairs_cache[key] = (named_ranges, named_range_ranges, pairs)
     return pairs
 
 
