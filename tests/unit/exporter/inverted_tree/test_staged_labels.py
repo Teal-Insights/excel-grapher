@@ -336,6 +336,7 @@ def test_generated_staged_package_passes_ruff(tmp_path: Path) -> None:
         [
             "uv",
             "run",
+            "--no-sync",
             "ruff",
             "check",
             "--no-fix",
