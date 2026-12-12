@@ -89,8 +89,10 @@ Two exceptions:
 
 - A constant with `validation.intersect_graph_leaves: false` may lie entirely
   outside the closure. That is a lookup table, not a structural blank.
-- A series with `axis_labels` must keep every remaining cell inside the
-  closure. An outside-closure header cell fails export.
+- Formula-driven dimension label cells (`column_header`, `row_label`, `cell`)
+  are compiled directly into `labels.py` (with unbound label-only helper cells
+  and literals included automatically); no separate `axis_labels` series is
+  needed.
 
 `bindings burndown` and `bindings audit` build the graph from the current
 sidecar's `data_range` targets, so the worklist is residual **inside the bound

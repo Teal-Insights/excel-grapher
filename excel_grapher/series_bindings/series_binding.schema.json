@@ -1050,10 +1050,6 @@
           "$ref": "#/$defs/Layout",
           "description": "Optional analyst-facing layout intent; triggers layout-specific schema and validation rules when set."
         },
-        "axis_labels": {
-          "$ref": "#/$defs/DimensionId",
-          "description": "The sole key axis whose runtime labels are supplied by this series' values."
-        },
         "relations": {
           "type": "array",
           "items": {

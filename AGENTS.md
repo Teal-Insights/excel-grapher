@@ -53,9 +53,7 @@ The project aims for **behavioral parity** across **Excel** (reference), **`Form
 
 **Excel-facing tests:** Prefer validating against **live Excel** (xlwings on Windows/macOS, or Excel via COM from WSL) when comparing to the real engine. **Run-if-available:** if automation is missing, **`pytest.skip`** with a clear reason—do not fail CI. Cache-based comparisons (`excel_workbook_parity`) remain useful for environments without Excel. See `.cursor/rules/parity.mdc` for the full contract.
 
-When a series declares `axis_labels`, generated `internals` are keyed by the
-labeller's evaluated values (the same keys callers see on `compute_*` results),
-not by snapshot header literals.
+Computed/formula-driven axis labels are compiled at cell granularity into `labels.py` and applied at the public boundary (`Stage`, `{Output}Inputs`, `Model` attributes, `compute_*`, `cells()`). `internals.py` operates strictly on static layout coordinates.
 
 ## Cursor Cloud specific instructions
 

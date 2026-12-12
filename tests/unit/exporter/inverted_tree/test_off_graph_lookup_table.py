@@ -534,49 +534,6 @@ def test_unplanned_axis_callbacks_read_off_graph_values(tmp_path: Path) -> None:
     assert pkg.excel.xl_index(table, 2, 2) == "alpha"
 
 
-def test_unplanned_runtime_axis_emits_a_literal_key(tmp_path: Path) -> None:
-    from unittest.mock import patch
-
-    from excel_grapher.exporter.inverted_tree.ast_emit import _named_keys
-
-    workbook_path, bindings_path = _write_mcve(tmp_path)
-    bindings = load_series_bindings(bindings_path)
-    graph = create_dependency_graph(
-        workbook_path,
-        targets=["Calc!B2"],
-        dynamic_refs=DynamicRefConfig.from_bindings(
-            bindings, workbook_path, bindings_path=bindings_path
-        ),
-    )
-    catalog = build_catalog(bindings, workbook=workbook_path, graph=graph)
-    owner = catalog.get("text_attributes")
-    host = catalog.get("looked_up")
-    ctx = EmitContext(
-        host=host,
-        catalog=catalog,
-        deps=SeriesDeps(
-            host_id=host.series_id,
-            param_ids=(),
-            is_scan=False,
-            seed_id=None,
-            aligned_ids=frozenset(),
-            lookup_ids=frozenset(),
-            index_maps={},
-            affine_maps={},
-        ),
-        host_index=0,
-        host_cell=host.cells[0],
-        coordinate_vars={},
-        named_axes=NamedAxes.plan(()),
-        graph=graph,
-    )
-    point = owner.domain[0]
-    # SeriesCatalog is frozen, so the labeller is injected on the emit context.
-    with patch.object(ctx, "runtime_labeller_for", return_value=host):
-        keys = _named_keys(owner, point, ctx)
-    assert keys == [repr(point[field]) for field in owner.key_fields]
-
-
 def test_fingerprint_required_covers_emitted_off_graph_domain(tmp_path: Path) -> None:
     from unittest.mock import patch
 
@@ -623,7 +580,7 @@ def test_off_graph_input_is_checked_in_catalog_order(tmp_path: Path) -> None:
     )
     assert "Data!B2" not in graph
     assert (
-        '_INPUT_IDS: tuple[str, ...] = ("text_attributes", "lookup_key", "column_key")'
+        '_INPUT_IDS: ClassVar[tuple[str, ...]] = ("text_attributes", "lookup_key", "column_key")'
         in modules["model.py"]
     )
     pkg = load_package(modules, tmp_path, name="off_graph_input")

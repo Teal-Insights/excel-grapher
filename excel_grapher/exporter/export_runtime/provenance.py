@@ -1,26 +1,17 @@
 """Coordinate-to-cell provenance for generated named-coordinate modules.
 
 A regular series occupies a worksheet rectangle whose rows and columns
-enumerate its axes. `row_cells`, `column_cells`, and `block_cells` describe
-that rectangle once; every coordinate resolves to its authored cell on
+enumerate its axes. `row_cells`, `column_cells`, `block_cells`, and `grid_cells`
+describe that layout once; every coordinate resolves to its authored cell on
 demand, so provenance stays inspectable without listing each cell.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import Any, overload
+from collections.abc import Iterator, Mapping, Sequence
+from typing import Any
 
-from .tensor import (
-    Axis,
-    AxisError,
-    AxisTemplate,
-    Coordinate,
-    CoordinateError,
-    Domain,
-    DomainTemplate,
-    labeller_axis,
-)
+from .tensor import Axis, Coordinate, CoordinateError, Domain, SchemaError
 
 AxisGroup = tuple[tuple[str, ...], Mapping[Any, Any]]
 LayoutKeys = Axis | Sequence[str | int]
@@ -53,6 +44,26 @@ def column_index(letters: str) -> int:
     for char in letters.upper():
         index = index * 26 + (ord(char) - ord("A") + 1)
     return index
+
+
+def _axis_key_maps(old_domain: Domain, new_domain: Domain) -> list[dict[Any, Any]]:
+    if len(old_domain.axes) != len(new_domain.axes):
+        raise SchemaError(
+            f"cannot relabel provenance from rank {len(old_domain.axes)} to {len(new_domain.axes)}"
+        )
+    maps: list[dict[Any, Any]] = []
+    for old_axis, new_axis in zip(old_domain.axes, new_domain.axes, strict=True):
+        if old_axis.name != new_axis.name or len(old_axis.keys) != len(new_axis.keys):
+            raise SchemaError(
+                f"axis {old_axis.name!r}: cannot relabel provenance from "
+                f"{old_axis.keys!r} to {new_axis.keys!r}"
+            )
+        maps.append(dict(zip(old_axis.keys, new_axis.keys, strict=True)))
+    return maps
+
+
+def _remap_coordinate(coord: Coordinate, key_maps: Sequence[Mapping[Any, Any]]) -> Coordinate:
+    return tuple(mapping[key] for mapping, key in zip(key_maps, coord, strict=True))
 
 
 class RectangleCells(Mapping[Coordinate, str]):
@@ -142,96 +153,47 @@ class RectangleCells(Mapping[Coordinate, str]):
         cols = 1 if self._col_axis is None else len(self._col_axis)
         return rows * cols
 
+    def relabel(self, old_domain: Domain, new_domain: Domain) -> RectangleCells:
+        """Return a rectangle provenance bound to `new_domain`'s axes by position."""
+        key_maps = _axis_key_maps(old_domain, new_domain)
+        if self._row_axis is not None and self._col_axis is not None:
+            new_row_axis: LayoutKeys | None = new_domain.axes[1 if self._cols_first else 0]
+            new_col_axis: LayoutKeys | None = new_domain.axes[0 if self._cols_first else 1]
+        elif self._row_axis is not None:
+            new_row_axis = new_domain.axes[0]
+            new_col_axis = None
+        else:
+            new_row_axis = None
+            new_col_axis = new_domain.axes[0]
+        exceptions = (
+            {_remap_coordinate(coord, key_maps): addr for coord, addr in self._exceptions.items()}
+            if self._exceptions
+            else None
+        )
+        relabelled = object.__new__(RectangleCells)
+        relabelled._sheet = self._sheet
+        relabelled._first_row = self._first_row
+        relabelled._first_col = self._first_col
+        relabelled._row_axis = _layout_keys(new_row_axis)
+        relabelled._col_axis = _layout_keys(new_col_axis)
+        relabelled._cols_first = self._cols_first
+        relabelled._exceptions = dict(exceptions or {})
+        return relabelled
+
     def __repr__(self) -> str:
         return f"RectangleCells({self._sheet}, {dict(self)!r})"
 
 
-class ProvenanceTemplate:
-    """Authored cells that bind runtime axes before lookup."""
-
-    __slots__ = ("_bind", "_snapshot")
-
-    def __init__(
-        self,
-        bind: Callable[..., Mapping[Coordinate, str]],
-        snapshot: Callable[[], Mapping[Coordinate, str]] | None = None,
-    ) -> None:
-        self._bind = bind
-        self._snapshot = snapshot
-
-    def bind(self, **labellers: Any) -> Mapping[Coordinate, str]:
-        """Materialize authored cells over the bound runtime axes."""
-        return self._bind(**labellers)
-
-    def snapshot(self) -> Mapping[Coordinate, str]:
-        """Materialize authored cells over the export-snapshot axes."""
-        if self._snapshot is None:
-            raise TypeError("ProvenanceTemplate has no snapshot materializer")
-        return self._snapshot()
-
-
-def _axis_from_labellers(axis: Axis | AxisTemplate, labellers: Mapping[str, Any]) -> Axis:
-    if isinstance(axis, Axis):
-        return axis
-    labeller = labellers.get(axis.name)
-    if labeller is None:
-        raise AxisError(f"axis {axis.name!r}: missing labeller {axis.labeller!r}")
-    return axis.bind(labeller_axis(labeller, axis.name, labeller_id=axis.labeller))
-
-
-@overload
-def row_cells(sheet: str, row: int, first_column: str, axis: LayoutKeys) -> RectangleCells: ...
-
-
-@overload
-def row_cells(
-    sheet: str, row: int, first_column: str, axis: AxisTemplate
-) -> ProvenanceTemplate: ...
-
-
-def row_cells(
-    sheet: str, row: int, first_column: str, axis: LayoutKeys | AxisTemplate
-) -> RectangleCells | ProvenanceTemplate:
+def row_cells(sheet: str, row: int, first_column: str, axis: LayoutKeys) -> RectangleCells:
     """Cells of a one-row series whose columns enumerate `axis`."""
-    if isinstance(axis, AxisTemplate):
-
-        def bind_row(**labellers: Any) -> RectangleCells:
-            return row_cells(sheet, row, first_column, _axis_from_labellers(axis, labellers))
-
-        def snapshot_row() -> RectangleCells:
-            return row_cells(sheet, row, first_column, axis.snapshot_axis())
-
-        return ProvenanceTemplate(bind_row, snapshot_row)
     return RectangleCells(sheet, row, column_index(first_column), None, axis)
 
 
-@overload
-def column_cells(sheet: str, column: str, first_row: int, axis: LayoutKeys) -> RectangleCells: ...
-
-
-@overload
-def column_cells(
-    sheet: str, column: str, first_row: int, axis: AxisTemplate
-) -> ProvenanceTemplate: ...
-
-
-def column_cells(
-    sheet: str, column: str, first_row: int, axis: LayoutKeys | AxisTemplate
-) -> RectangleCells | ProvenanceTemplate:
+def column_cells(sheet: str, column: str, first_row: int, axis: LayoutKeys) -> RectangleCells:
     """Cells of a one-column series whose rows enumerate `axis`."""
-    if isinstance(axis, AxisTemplate):
-
-        def bind_column(**labellers: Any) -> RectangleCells:
-            return column_cells(sheet, column, first_row, _axis_from_labellers(axis, labellers))
-
-        def snapshot_column() -> RectangleCells:
-            return column_cells(sheet, column, first_row, axis.snapshot_axis())
-
-        return ProvenanceTemplate(bind_column, snapshot_column)
     return RectangleCells(sheet, first_row, column_index(column), axis, None)
 
 
-@overload
 def block_cells(
     sheet: str,
     first_row: int,
@@ -241,87 +203,8 @@ def block_cells(
     *,
     cols_first: bool = False,
     exceptions: Mapping[Coordinate, str] | None = None,
-) -> RectangleCells: ...
-
-
-@overload
-def block_cells(
-    sheet: str,
-    first_row: int,
-    first_column: str,
-    row_axis: AxisTemplate,
-    col_axis: LayoutKeys | AxisTemplate,
-    *,
-    cols_first: bool = False,
-    exceptions: Mapping[Coordinate, str] | None = None,
-) -> ProvenanceTemplate: ...
-
-
-@overload
-def block_cells(
-    sheet: str,
-    first_row: int,
-    first_column: str,
-    row_axis: LayoutKeys,
-    col_axis: AxisTemplate,
-    *,
-    cols_first: bool = False,
-    exceptions: Mapping[Coordinate, str] | None = None,
-) -> ProvenanceTemplate: ...
-
-
-def block_cells(
-    sheet: str,
-    first_row: int,
-    first_column: str,
-    row_axis: LayoutKeys | AxisTemplate,
-    col_axis: LayoutKeys | AxisTemplate,
-    *,
-    cols_first: bool = False,
-    exceptions: Mapping[Coordinate, str] | None = None,
-) -> RectangleCells | ProvenanceTemplate:
+) -> RectangleCells:
     """Cells of a matrix series whose rows and columns enumerate two axes."""
-    if isinstance(row_axis, AxisTemplate) or isinstance(col_axis, AxisTemplate):
-
-        def bind_block(**labellers: Any) -> RectangleCells:
-            rows: LayoutKeys = (
-                _axis_from_labellers(row_axis, labellers)
-                if isinstance(row_axis, AxisTemplate)
-                else row_axis
-            )
-            cols: LayoutKeys = (
-                _axis_from_labellers(col_axis, labellers)
-                if isinstance(col_axis, AxisTemplate)
-                else col_axis
-            )
-            return block_cells(
-                sheet,
-                first_row,
-                first_column,
-                rows,
-                cols,
-                cols_first=cols_first,
-                exceptions=exceptions,
-            )
-
-        def snapshot_block() -> RectangleCells:
-            rows: LayoutKeys = (
-                row_axis.snapshot_axis() if isinstance(row_axis, AxisTemplate) else row_axis
-            )
-            cols: LayoutKeys = (
-                col_axis.snapshot_axis() if isinstance(col_axis, AxisTemplate) else col_axis
-            )
-            return block_cells(
-                sheet,
-                first_row,
-                first_column,
-                rows,
-                cols,
-                cols_first=cols_first,
-                exceptions=exceptions,
-            )
-
-        return ProvenanceTemplate(bind_block, snapshot_block)
     return RectangleCells(
         sheet,
         first_row,
@@ -376,6 +259,41 @@ class GridCells(Mapping[Coordinate, str]):
             return mapping[coordinate[positions[0]]]
         return mapping[tuple(coordinate[position] for position in positions)]
 
+    @staticmethod
+    def _relabel_group(
+        group: tuple[tuple[int, ...], Mapping[Any, Any]],
+        key_maps: Sequence[Mapping[Any, Any]],
+    ) -> tuple[tuple[int, ...], Mapping[Any, Any]]:
+        positions, mapping = group
+        if not positions:
+            return group
+        if len(positions) == 1:
+            pos = positions[0]
+            axis_map = key_maps[pos]
+            return positions, {axis_map.get(k, k): v for k, v in mapping.items()}
+        remapped = {
+            tuple(
+                key_maps[pos].get(part, part) for pos, part in zip(positions, key, strict=True)
+            ): v
+            for key, v in mapping.items()
+        }
+        return positions, remapped
+
+    def relabel(self, old_domain: Domain, new_domain: Domain) -> GridCells:
+        """Return a grid provenance bound to `new_domain`'s axes by position."""
+        key_maps = _axis_key_maps(old_domain, new_domain)
+        relabelled = object.__new__(GridCells)
+        relabelled._domain = new_domain
+        relabelled._sheet = self._relabel_group(self._sheet, key_maps)
+        relabelled._rows = self._relabel_group(self._rows, key_maps)
+        relabelled._cols = self._relabel_group(self._cols, key_maps)
+        relabelled._exceptions = (
+            {_remap_coordinate(coord, key_maps): addr for coord, addr in self._exceptions.items()}
+            if self._exceptions
+            else {}
+        )
+        return relabelled
+
     def __getitem__(self, coordinate: Coordinate) -> str:
         if coordinate in self._exceptions:
             return self._exceptions[coordinate]
@@ -398,7 +316,6 @@ class GridCells(Mapping[Coordinate, str]):
         return f"GridCells({dict(self)!r})"
 
 
-@overload
 def grid_cells(
     sheet: str | AxisGroup,
     domain: Domain,
@@ -406,48 +323,20 @@ def grid_cells(
     rows: int | AxisGroup,
     cols: str | AxisGroup,
     exceptions: Mapping[Coordinate, str] | None = None,
-) -> GridCells: ...
-
-
-@overload
-def grid_cells(
-    sheet: str | AxisGroup,
-    domain: DomainTemplate,
-    *,
-    rows: int | AxisGroup,
-    cols: str | AxisGroup,
-    exceptions: Mapping[Coordinate, str] | None = None,
-) -> ProvenanceTemplate: ...
-
-
-def grid_cells(
-    sheet: str | AxisGroup,
-    domain: Domain | DomainTemplate,
-    *,
-    rows: int | AxisGroup,
-    cols: str | AxisGroup,
-    exceptions: Mapping[Coordinate, str] | None = None,
-) -> GridCells | ProvenanceTemplate:
+) -> GridCells:
     """Cells of a series whose worksheet positions follow groups of its key fields."""
-    if isinstance(domain, DomainTemplate):
-
-        def bind_grid(**labellers: Any) -> GridCells:
-            return grid_cells(
-                sheet,
-                domain.bind(**labellers),
-                rows=rows,
-                cols=cols,
-                exceptions=exceptions,
-            )
-
-        def snapshot_grid() -> GridCells:
-            return grid_cells(
-                sheet,
-                domain.snapshot(),
-                rows=rows,
-                cols=cols,
-                exceptions=exceptions,
-            )
-
-        return ProvenanceTemplate(bind_grid, snapshot_grid)
     return GridCells(sheet, domain, rows=rows, cols=cols, exceptions=exceptions)
+
+
+def relabel_cells(
+    cells: Mapping[Coordinate, str],
+    old_domain: Domain,
+    new_domain: Domain,
+) -> Mapping[Coordinate, str]:
+    """Rebind concrete coordinate provenance from `old_domain` onto `new_domain` by position."""
+    if old_domain == new_domain:
+        return cells
+    if isinstance(cells, RectangleCells | GridCells):
+        return cells.relabel(old_domain, new_domain)
+    key_maps = _axis_key_maps(old_domain, new_domain)
+    return {_remap_coordinate(coord, key_maps): addr for coord, addr in cells.items()}

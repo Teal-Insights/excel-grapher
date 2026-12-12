@@ -4,19 +4,30 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from itertools import product
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Generic, Self, TypeVar, cast, overload
-
-if TYPE_CHECKING:
-    from .provenance import ProvenanceTemplate
+from typing import Any, Generic, Self, TypeVar, cast, overload
 
 T = TypeVar("T")
 Coordinate = tuple[str | int, ...]
 SCHEMA_VERSION = 1
+
+_TRAILING_UNIT_RE = re.compile(r"\s*\([^)]*\)\s*$")
+_XL_ERROR_CODES = frozenset(
+    {
+        "#VALUE!",
+        "#REF!",
+        "#DIV/0!",
+        "#N/A",
+        "#NAME?",
+        "#NUM!",
+        "#NULL!",
+    }
+)
 
 
 class AxisError(ValueError):
@@ -101,6 +112,67 @@ def label_axis(name: str, values: Iterable[object], key_type: type[str] | type[i
         seen.add(value)
         keys.append(cast(str | int, value))
     return Axis(name, tuple(keys), key_type)
+
+
+def _normalize_label_text(text: str, normalize: str) -> str:
+    if normalize == "none":
+        return text
+    if normalize == "strip":
+        return text.strip()
+    if normalize == "strip_trailing_unit":
+        return _TRAILING_UNIT_RE.sub("", text).strip()
+    return text
+
+
+def coerce_axis_label(
+    value: object,
+    key_type: type[str] | type[int],
+    *,
+    normalize: str = "strip",
+    axis_name: str,
+    address: str,
+) -> str | int:
+    """Coerce and normalize an evaluated label cell value to `key_type`.
+
+    Raises:
+        SchemaError: `value` is blank, an Excel error code, or cannot be coerced.
+    """
+    if value is None or (isinstance(value, str) and value in _XL_ERROR_CODES):
+        raise SchemaError(
+            f"axis {axis_name!r}: label cell {address} evaluated to invalid value {value!r}"
+        )
+    if key_type is int:
+        if isinstance(value, bool):
+            raise SchemaError(
+                f"axis {axis_name!r}: label cell {address} value {value!r} must be int"
+            )
+        if type(value) is int:
+            return value
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        if isinstance(value, str):
+            stripped = value.strip()
+            try:
+                return int(stripped)
+            except ValueError:
+                try:
+                    parsed = float(stripped)
+                except ValueError as exc:
+                    raise SchemaError(
+                        f"axis {axis_name!r}: label cell {address} value {value!r} must be int"
+                    ) from exc
+                if parsed.is_integer():
+                    return int(parsed)
+        raise SchemaError(f"axis {axis_name!r}: label cell {address} value {value!r} must be int")
+    if isinstance(value, str):
+        text = _normalize_label_text(value, normalize)
+    elif isinstance(value, float) and value.is_integer():
+        text = _normalize_label_text(str(int(value)), normalize)
+    else:
+        text = _normalize_label_text(str(value), normalize)
+    if not text or (normalize != "none" and not text.strip()):
+        raise SchemaError(f"axis {axis_name!r}: label cell {address} evaluated to a blank label")
+    return text
 
 
 def coordinate_runs(
@@ -198,6 +270,52 @@ class Domain:
                 return item
         raise DomainError(f"domain has no axis {name!r}")
 
+    def relabel(self, **axes: Axis) -> Domain:
+        """Return a domain with named axes replaced by position, preserving order.
+
+        Raises:
+            SchemaError: A replacement differs in name, key type, or length.
+        """
+        if not axes:
+            return self
+        new_axes: list[Axis] = []
+        key_maps: list[dict[Any, Any] | None] = []
+        changed = False
+        for axis in self.axes:
+            replacement = axes.get(axis.name)
+            if replacement is None:
+                new_axes.append(axis)
+                key_maps.append(None)
+                continue
+            if (
+                replacement.name != axis.name
+                or replacement.key_type is not axis.key_type
+                or len(replacement.keys) != len(axis.keys)
+            ):
+                raise SchemaError(
+                    f"axis {axis.name!r}: cannot relabel {axis.keys!r} to "
+                    f"{replacement.name!r} {replacement.keys!r}"
+                )
+            if replacement.keys == axis.keys:
+                new_axes.append(axis)
+                key_maps.append(None)
+                continue
+            new_axes.append(replacement)
+            key_maps.append(dict(zip(axis.keys, replacement.keys, strict=True)))
+            changed = True
+        if not changed:
+            return self
+        if self.coordinates is None:
+            return Domain.product(*new_axes)
+        new_coords = tuple(
+            tuple(
+                key if mapping is None else mapping[key]
+                for mapping, key in zip(key_maps, coord, strict=True)
+            )
+            for coord in self.coordinates
+        )
+        return Domain.explicit(axes=tuple(new_axes), coordinates=new_coords)
+
     def require(self, coord: Coordinate) -> None:
         """Raise a coordinate error unless the complete coordinate exists."""
         self.position(coord)
@@ -277,329 +395,6 @@ class Domain:
         return hashlib.sha256(
             json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
-
-
-@dataclass(frozen=True, slots=True)
-class AxisTemplate:
-    """An axis whose keys are known only after its labeller is evaluated."""
-
-    name: str
-    key_type: type[str] | type[int]
-    size: int
-    labeller: str
-    snapshot: tuple[str | int, ...]
-    source: tuple[str | int, ...] | None = None
-    step: int | None = None
-    _source_positions: tuple[int, ...] | None = field(init=False, repr=False, compare=False)
-    _source_steps: tuple[tuple[int, int], ...] | None = field(init=False, repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        snapshot = tuple(self.snapshot)
-        label_axis(self.name, snapshot, self.key_type)
-        if type(self.size) is not int or self.size <= 0 or len(snapshot) != self.size:
-            raise AxisError(
-                f"axis {self.name!r}: expected {self.size} snapshot keys, received {len(snapshot)}"
-            )
-        object.__setattr__(self, "snapshot", snapshot)
-        if self.source is None:
-            if self.step is not None:
-                raise AxisError(f"axis {self.name!r}: step requires an explicit source axis")
-            object.__setattr__(self, "_source_positions", None)
-            object.__setattr__(self, "_source_steps", None)
-            return
-        source = tuple(self.source)
-        source_axis = label_axis(self.name, source, self.key_type)
-        if not source:
-            raise AxisError(f"axis {self.name!r}: source must be nonempty")
-        missing = tuple(key for key in snapshot if key not in source_axis)
-        if self.step is None:
-            if missing:
-                raise AxisError(
-                    f"axis {self.name!r}: snapshot keys {missing!r} are not in source {source!r}"
-                )
-            object.__setattr__(self, "source", source)
-            positions = (
-                None if source == snapshot else tuple(source_axis.position(k) for k in snapshot)
-            )
-            object.__setattr__(self, "_source_positions", positions)
-            object.__setattr__(self, "_source_steps", None)
-            return
-        if self.key_type is not int:
-            raise AxisError(f"axis {self.name!r}: step requires int keys")
-        if type(self.step) is not int or self.step <= 0:
-            raise AxisError(
-                f"axis {self.name!r}: step must be a positive int, received {self.step!r}"
-            )
-        int_snapshot = cast(tuple[int, ...], snapshot)
-        int_source = cast(tuple[int, ...], source)
-        if any(b <= a for a, b in zip(int_source, int_source[1:], strict=False)):
-            raise AxisError(
-                f"axis {self.name!r}: source keys {source!r} must be strictly ascending"
-            )
-        if any((b - a) % self.step != 0 for a, b in zip(int_source, int_source[1:], strict=False)):
-            raise AxisError(
-                f"axis {self.name!r}: source keys {source!r} do not align with step {self.step}"
-            )
-        if any(b <= a for a, b in zip(int_snapshot, int_snapshot[1:], strict=False)):
-            raise AxisError(
-                f"axis {self.name!r}: snapshot keys {snapshot!r} must be strictly ascending"
-            )
-        if not any(key in source_axis for key in int_snapshot):
-            raise AxisError(
-                f"axis {self.name!r}: snapshot {snapshot!r} does not overlap source {source!r}"
-            )
-        if any(
-            (a not in source_axis or b not in source_axis) and b - a != self.step
-            for a, b in zip(int_snapshot, int_snapshot[1:], strict=False)
-        ):
-            raise AxisError(
-                f"axis {self.name!r}: snapshot {snapshot!r} does not extend source {source!r} "
-                f"by step {self.step}"
-            )
-        steps: list[tuple[int, int]] = []
-        for key in int_snapshot:
-            if key in source_axis:
-                steps.append((source_axis.position(key), 0))
-            elif key < int_source[0]:
-                steps.append((0, key - int_source[0]))
-            elif key > int_source[-1]:
-                steps.append((len(int_source) - 1, key - int_source[-1]))
-            else:
-                anchor = max(pos for pos, candidate in enumerate(int_source) if candidate < key)
-                steps.append((anchor, key - int_source[anchor]))
-        object.__setattr__(self, "source", source)
-        object.__setattr__(self, "_source_positions", None)
-        object.__setattr__(self, "_source_steps", tuple(steps))
-
-    def _check_identity(self, axis: Axis) -> None:
-        if axis.name != self.name:
-            raise AxisError(
-                f"axis {self.name!r}: expected name {self.name!r}, received {axis.name!r}"
-            )
-        if axis.key_type is not self.key_type:
-            raise AxisError(
-                f"axis {self.name!r}: expected {self.key_type.__name__} keys, "
-                f"received {axis.key_type.__name__}"
-            )
-
-    def snapshot_axis(self) -> Axis:
-        """Return the static export-snapshot axis."""
-        return Axis(self.name, self.snapshot, self.key_type)
-
-    def validate_axis(self, axis: Axis) -> Axis:
-        """Check name, key type, and size of a tensor's own axis."""
-        self._check_identity(axis)
-        n_keys = len(axis.keys)
-        if n_keys != self.size:
-            raise AxisError(f"axis {self.name!r}: expected {self.size} keys, received {n_keys}")
-        return axis
-
-    def bind(self, axis: Axis) -> Axis:
-        """Select this series' keys from its evaluated `source`-ordered labeller axis.
-
-        `axis` must be the full labeller axis (`len(keys) == len(source)`).
-        Positions of `snapshot` inside `source` (plus integer endpoint offsets
-        when `step` is set) select the bound keys. Other lengths fail closed;
-        use `validate_axis` to check an already-sliced tensor's own axis and
-        `snapshot_axis` for the export snapshot.
-        """
-        self._check_identity(axis)
-        source = self.source if self.source is not None else self.snapshot
-        n_keys = len(axis.keys)
-        if n_keys != len(source):
-            raise AxisError(
-                f"axis {self.name!r}: expected {len(source)} labeller keys, received {n_keys}"
-            )
-        if self._source_steps is not None:
-            int_keys = tuple(cast(int, axis.keys[pos]) + delta for pos, delta in self._source_steps)
-            bound = label_axis(self.name, int_keys, self.key_type)
-            if any(b <= a for a, b in zip(int_keys, int_keys[1:], strict=False)):
-                raise AxisError(
-                    f"axis {self.name!r}: stepped labels {int_keys!r} must be strictly ascending"
-                )
-            return bound
-        if self._source_positions is None:
-            return axis
-        keys = tuple(axis.keys[pos] for pos in self._source_positions)
-        return Axis(self.name, keys, self.key_type)
-
-
-def labeller_axis(labeller: Tensor[Any], name: str, *, labeller_id: str) -> Axis:
-    """Return the axis named `name` on `labeller`.
-
-    A labeller may carry other keys. Binding an axis template selects the
-    axis with `name`, at whatever position that series declares it.
-
-    Args:
-        labeller: Evaluated labeller series.
-        name: Axis the template is binding.
-        labeller_id: Series id named by the template, used in errors.
-
-    Returns:
-        The domain axis named `name`.
-
-    Raises:
-        AxisError: `labeller` has no axis named `name`.
-    """
-    try:
-        return labeller.domain.axis(name)
-    except DomainError as exc:
-        raise AxisError(f"axis {name!r}: labeller {labeller_id!r} has no axis {name!r}") from exc
-
-
-def _bound_axis(axis: Axis | AxisTemplate, labellers: Mapping[str, Tensor[Any]]) -> Axis:
-    if isinstance(axis, Axis):
-        return axis
-    labeller = labellers.get(axis.name)
-    if labeller is None:
-        raise AxisError(f"axis {axis.name!r}: missing labeller {axis.labeller!r}")
-    return axis.bind(labeller_axis(labeller, axis.name, labeller_id=axis.labeller))
-
-
-@dataclass(frozen=True, slots=True)
-class DomainTemplate:
-    """A domain with one or more axes supplied by labellers at call time."""
-
-    axes: tuple[Axis | AxisTemplate, ...]
-    coordinates: tuple[tuple[int, ...], ...] | None = None
-
-    @classmethod
-    def product(cls, *axes: Axis | AxisTemplate) -> DomainTemplate:
-        """Construct a Cartesian template, with the final axis varying fastest."""
-        return cls(tuple(axes))
-
-    @classmethod
-    def explicit(
-        cls, *, axes: Iterable[Axis | AxisTemplate], coordinates: Iterable[tuple[int, ...]]
-    ) -> DomainTemplate:
-        """Store sparse membership as positions along each template axis."""
-        return cls(tuple(axes), tuple(tuple(coord) for coord in coordinates))
-
-    def axis(self, name: str) -> Axis | AxisTemplate:
-        """Return the axis or template named `name`.
-
-        Raises:
-            DomainError: No axis has `name`.
-        """
-        for item in self.axes:
-            if item.name == name:
-                return item
-        raise DomainError(f"domain has no axis {name!r}")
-
-    def axis_template(self, name: str) -> AxisTemplate:
-        """Return the `AxisTemplate` named `name`.
-
-        Raises:
-            DomainError: No axis template has `name`.
-        """
-        found = self.axis(name)
-        if not isinstance(found, AxisTemplate):
-            raise DomainError(f"domain axis {name!r} is not an AxisTemplate")
-        return found
-
-    def bind(self, **labellers: Tensor[Any]) -> Domain:
-        """Materialize axes from `labellers` keyed by axis name."""
-        axes = tuple(_bound_axis(axis, labellers) for axis in self.axes)
-        return self._domain(axes)
-
-    def snapshot(self) -> Domain:
-        """Materialize this template over its export-snapshot axes."""
-        axes = tuple(
-            axis.snapshot_axis() if isinstance(axis, AxisTemplate) else axis for axis in self.axes
-        )
-        return self._domain(axes)
-
-    def domain_from_axes(self, axes: Sequence[Axis]) -> Domain:
-        """Materialize this template over already-bound `axes`."""
-        if len(axes) != len(self.axes):
-            raise DomainError(f"expected {len(self.axes)} axes, received {len(axes)}")
-        return self._domain(tuple(axes))
-
-    def _domain(self, axes: tuple[Axis, ...]) -> Domain:
-        if self.coordinates is None:
-            return Domain.product(*axes)
-        coordinates = tuple(
-            tuple(axes[index].keys[position] for index, position in enumerate(coord))
-            for coord in self.coordinates
-        )
-        return Domain.explicit(axes=axes, coordinates=coordinates)
-
-    def __iter__(self) -> Iterator[Coordinate]:
-        raise TypeError("bind a DomainTemplate before iterating its coordinates")
-
-
-@dataclass(frozen=True, slots=True)
-class SchemaTemplate:
-    """A series contract whose runtime axes bind from labellers or the tensor itself."""
-
-    series_id: str
-    domain: DomainTemplate
-    value_types: tuple[type, ...]
-
-    def __post_init__(self) -> None:
-        if not self.series_id or not self.domain.axes or not self.value_types:
-            raise SchemaError(
-                "required series schema needs an identifier, nonempty domain, and value types"
-            )
-        object.__setattr__(self, "value_types", tuple(self.value_types))
-
-    def bind(self, **labellers: Tensor[Any]) -> TensorSchema:
-        """Bind runtime axes and return a concrete `TensorSchema`.
-
-        Raises:
-            SchemaError: A labeller is not a `Tensor`, or an axis cannot be bound.
-        """
-        for labeller in labellers.values():
-            if not isinstance(labeller, Tensor):
-                raise SchemaError(f"{self.series_id}: expected Tensor")
-        try:
-            domain = self.domain.bind(**labellers)
-        except AxisError as exc:
-            raise SchemaError(f"{self.series_id}: {exc}") from exc
-        return TensorSchema(self.series_id, domain, self.value_types)
-
-    def validate(self, tensor: object, *, exact: bool = False) -> None:
-        """Check size and type on runtime axes, resolving keys from `tensor`."""
-        if not isinstance(tensor, Tensor):
-            raise SchemaError(f"{self.series_id}: expected Tensor")
-        if len(tensor.domain.axes) != len(self.domain.axes):
-            expected = tuple(axis.name for axis in self.domain.axes)
-            actual = tuple(axis.name for axis in tensor.domain.axes)
-            raise SchemaError(f"{self.series_id}: expected axes {expected!r}, received {actual!r}")
-        bound: list[Axis] = []
-        for template, actual in zip(self.domain.axes, tensor.domain.axes, strict=True):
-            if isinstance(template, AxisTemplate):
-                try:
-                    bound.append(template.validate_axis(actual))
-                except AxisError as exc:
-                    raise SchemaError(f"{self.series_id}: {exc}") from exc
-                continue
-            if actual.name != template.name or actual.key_type is not template.key_type:
-                expected = tuple((axis.name, axis.key_type) for axis in self.domain.axes)
-                received = tuple((axis.name, axis.key_type) for axis in tensor.domain.axes)
-                raise SchemaError(
-                    f"{self.series_id}: expected axes {expected!r}, received {received!r}"
-                )
-            bound.append(template)
-        TensorSchema(
-            self.series_id, self.domain.domain_from_axes(bound), self.value_types
-        ).validate(tensor, exact=exact)
-
-    def coerce_series(
-        self,
-        tensor: object,
-        *,
-        cells: Mapping[Coordinate, str] | ProvenanceTemplate | None = None,
-    ) -> Series[Any]:
-        """Validate `tensor` and attach this template schema as a `Series`."""
-        self.validate(tensor)
-        assert isinstance(tensor, Tensor)
-        if isinstance(tensor, Series):
-            effective_cells = tensor.cells if tensor.cells is not None else cells
-            if tensor.schema is self and effective_cells is tensor.cells:
-                return tensor
-            return Series(tensor.domain, tensor._values, schema=self, cells=effective_cells)
-        return Series(tensor.domain, tensor._values, schema=self, cells=cells)
 
 
 @dataclass(frozen=True, slots=True)
@@ -803,12 +598,7 @@ class TensorSchema:
         object.__setattr__(self, "value_types", tuple(self.value_types))
 
     def validate(self, tensor: object, *, exact: bool = False) -> None:
-        """Check semantic axes, required coordinates, and values.
-
-        A same-rank tensor whose keys are neither a subset nor a superset of
-        the required keys raises `SchemaError` naming the unknown labels.
-        That message is not labelled-axis-specific.
-        """
+        """Check semantic axes, required coordinates, and values."""
         if not isinstance(tensor, Tensor):
             raise SchemaError(f"{self.series_id}: expected Tensor")
         expected = tuple((axis.name, axis.key_type) for axis in self.domain.axes)
@@ -845,7 +635,7 @@ class TensorSchema:
         self,
         tensor: object,
         *,
-        cells: Mapping[Coordinate, str] | ProvenanceTemplate | None = None,
+        cells: Mapping[Coordinate, str] | None = None,
     ) -> Series[Any]:
         """Validate `tensor` and attach this schema as a `Series`."""
         self.validate(tensor)
@@ -860,14 +650,14 @@ class TensorSchema:
 
 @dataclass(frozen=True, slots=True)
 class Series(Tensor[T]):
-    """A tensor bound to a series schema and optional cell provenance.
+    """A tensor bound to a concrete series schema and optional cell provenance.
 
     `define_series` constructs instances for inputs and constants. Formula
     series without observations use `SeriesSpec` with the same attributes.
     """
 
-    schema: TensorSchema | SchemaTemplate = field(kw_only=True, repr=False, compare=False)
-    cells: Mapping[Coordinate, str] | ProvenanceTemplate | None = field(
+    schema: TensorSchema = field(kw_only=True, repr=False, compare=False)
+    cells: Mapping[Coordinate, str] | None = field(
         default=None, kw_only=True, repr=False, compare=False
     )
 
@@ -877,7 +667,7 @@ class Series(Tensor[T]):
         self.schema.validate(self)
 
     @property
-    def required(self) -> Domain | DomainTemplate:
+    def required(self) -> Domain:
         """The schema's required coordinates, which may be a subset of `domain`."""
         return self.schema.domain
 
@@ -887,17 +677,26 @@ class Series(Tensor[T]):
         """Publish coordinate/value records over the series' required domain."""
         return cast(Self, _collect_series(type(self), self.schema, self.cells, records, domain))
 
-    @classmethod
-    def from_labels(
-        cls, source: SeriesSpec[T] | TemplateSeriesSpec[T] | Series[T], axis: Axis
+    def with_domain(
+        self,
+        domain: Domain,
+        *,
+        schema: TensorSchema | None = None,
+        cells: Mapping[Coordinate, str] | None = None,
     ) -> Series[T]:
-        """Publish the identity tensor mapping each label to itself.
-
-        `source` supplies the series id, value types, and cell provenance.
-        """
-        domain = Domain.product(axis)
-        schema = TensorSchema(source.schema.series_id, domain, source.schema.value_types)
-        return cls(domain, cast(tuple[T, ...], tuple(axis.keys)), schema=schema, cells=source.cells)
+        """Swap the domain wrapper without copying values (O(1) rekeying)."""
+        if len(domain) != len(self.domain):
+            raise SchemaError(
+                f"{self.schema.series_id}: cannot rebind domain of size {len(self.domain)} "
+                f"to size {len(domain)}"
+            )
+        target_schema = (
+            schema
+            if schema is not None
+            else TensorSchema(self.schema.series_id, domain, self.schema.value_types)
+        )
+        target_cells = self.cells if cells is None else cells
+        return Series(domain, self._values, schema=target_schema, cells=target_cells)
 
     def with_values(self, values: Sequence[T]) -> Self:
         """Return a series over the same domain, schema, and cells."""
@@ -916,19 +715,32 @@ class Series(Tensor[T]):
 
 @dataclass(frozen=True, slots=True)
 class SeriesSpec(Generic[T]):
-    """Schema, bound authored domain, and cell provenance without observations.
-
-    Series whose axes bind from labellers at call time use `TemplateSeriesSpec`.
-    """
+    """Concrete schema, bound authored domain, and cell provenance without observations."""
 
     schema: TensorSchema
     domain: Domain
-    cells: Mapping[Coordinate, str] | ProvenanceTemplate | None
+    cells: Mapping[Coordinate, str] | None
 
     @property
     def required(self) -> Domain:
         """The schema's required coordinates, which may be a subset of `domain`."""
         return self.schema.domain
+
+    def with_domain(
+        self,
+        domain: Domain,
+        *,
+        required: Domain | None = None,
+        cells: Mapping[Coordinate, str] | None = None,
+    ) -> SeriesSpec[T]:
+        """Return a concrete spec over `domain`, `required`, and `cells`."""
+        target_required = domain if required is None else required
+        schema = TensorSchema(self.schema.series_id, target_required, self.schema.value_types)
+        return SeriesSpec(
+            schema=schema,
+            domain=domain,
+            cells=self.cells if cells is None else cells,
+        )
 
     def collect(
         self, records: Iterable[tuple[Coordinate, T]], domain: Domain | None = None
@@ -951,40 +763,20 @@ class SeriesSpec(Generic[T]):
         return Series(tensor.domain, tensor._values, schema=self.schema, cells=self.cells)
 
 
-@dataclass(frozen=True, slots=True)
-class TemplateSeriesSpec(Generic[T]):
-    """A `SeriesSpec` whose domain has axes supplied by labellers at call time."""
-
-    schema: SchemaTemplate
-    domain: DomainTemplate
-    cells: Mapping[Coordinate, str] | ProvenanceTemplate | None
-
-    @property
-    def required(self) -> DomainTemplate:
-        """The schema's required coordinates, which may be a subset of `domain`."""
-        return self.schema.domain
-
-    def collect(self, records: Iterable[tuple[Coordinate, T]], domain: Domain) -> Series[T]:
-        """Publish coordinate/value records over the bound required `domain`."""
-        return _collect_series(Series, self.schema, self.cells, records, domain)
-
-
 def _collect_series(
     series_type: type[Series[T]],
-    schema: TensorSchema | SchemaTemplate,
-    cells: Mapping[Coordinate, str] | ProvenanceTemplate | None,
+    schema: TensorSchema,
+    cells: Mapping[Coordinate, str] | None,
     records: Iterable[tuple[Coordinate, T]],
     domain: Domain | None,
 ) -> Series[T]:
-    schema_domain = schema.domain
-    if domain is None:
-        if not isinstance(schema_domain, Domain):
-            raise TypeError("collect requires a bound domain")
-        domain = schema_domain
-    tensor = Tensor.from_records(domain=domain, records=records)
-    bound_schema: TensorSchema | SchemaTemplate = schema
-    if isinstance(schema, SchemaTemplate):
-        bound_schema = TensorSchema(schema.series_id, domain, schema.value_types)
+    target = schema.domain if domain is None else domain
+    tensor = Tensor.from_records(domain=target, records=records)
+    bound_schema = (
+        schema
+        if target == schema.domain
+        else TensorSchema(schema.series_id, target, schema.value_types)
+    )
     return series_type(tensor.domain, tensor._values, schema=bound_schema, cells=cells)
 
 
@@ -994,9 +786,9 @@ def define_series(
     domain: Domain,
     values: Sequence[T],
     *,
-    cells: Mapping[Coordinate, str] | ProvenanceTemplate | None,
+    cells: Mapping[Coordinate, str] | None,
     value_types: tuple[type, ...],
-    required: Domain | DomainTemplate | None = None,
+    required: Domain | None = None,
 ) -> Series[T]: ...
 
 
@@ -1006,54 +798,30 @@ def define_series(
     domain: Domain,
     values: None = None,
     *,
-    cells: Mapping[Coordinate, str] | ProvenanceTemplate | None,
+    cells: Mapping[Coordinate, str] | None,
     value_types: tuple[type, ...],
     required: Domain | None = None,
 ) -> SeriesSpec[Any]: ...
 
 
-@overload
 def define_series(
     series_id: str,
-    domain: DomainTemplate,
-    values: None = None,
-    *,
-    cells: Mapping[Coordinate, str] | ProvenanceTemplate | None,
-    value_types: tuple[type, ...],
-    required: DomainTemplate | None = None,
-) -> TemplateSeriesSpec[Any]: ...
-
-
-def define_series(
-    series_id: str,
-    domain: Domain | DomainTemplate,
+    domain: Domain,
     values: Sequence[T] | None = None,
     *,
-    cells: Mapping[Coordinate, str] | ProvenanceTemplate | None,
+    cells: Mapping[Coordinate, str] | None,
     value_types: tuple[type, ...],
-    required: Domain | DomainTemplate | None = None,
-) -> Series[T] | SeriesSpec[Any] | TemplateSeriesSpec[Any]:
-    """Bind a series schema, provenance, and optional default observations.
+    required: Domain | None = None,
+) -> Series[T] | SeriesSpec[Any]:
+    """Bind a concrete series schema, provenance, and optional default observations.
 
     `required` defaults to `domain`. Pass it only when the required
-    coordinates are a proper subset of the authored domain. Without `values`,
-    a bound `Domain` yields a `SeriesSpec` and a `DomainTemplate` yields a
-    `TemplateSeriesSpec`; `required` must be of the same kind as `domain`.
+    coordinates are a proper subset of the authored domain.
     """
     schema_domain = domain if required is None else required
-    schema: TensorSchema | SchemaTemplate
-    if isinstance(schema_domain, DomainTemplate):
-        schema = SchemaTemplate(series_id, schema_domain, value_types)
-    else:
-        schema = TensorSchema(series_id, schema_domain, value_types)
+    schema = TensorSchema(series_id, schema_domain, value_types)
     if values is None:
-        if isinstance(domain, DomainTemplate) and isinstance(schema, SchemaTemplate):
-            return TemplateSeriesSpec(schema=schema, domain=domain, cells=cells)
-        if isinstance(domain, Domain) and isinstance(schema, TensorSchema):
-            return SeriesSpec(schema=schema, domain=domain, cells=cells)
-        raise TypeError("define_series without values needs domain and required of one kind")
-    if not isinstance(domain, Domain):
-        raise TypeError("define_series with values requires a bound Domain")
+        return SeriesSpec(schema=schema, domain=domain, cells=cells)
     return Series(domain, tuple(values), schema=schema, cells=cells)
 
 
@@ -1072,98 +840,18 @@ def relabel_series(series: Series[T], **axes: Axis) -> Series[T]:
         `series` when no axis changes, otherwise a series on the new domain.
 
     Raises:
-        SchemaError: A replacement differs in name or length from its axis.
+        SchemaError: A replacement differs in name, key type, or length.
     """
     if not axes:
         return series
-    key_maps: list[dict[Any, Any] | None] = []
-    new_axes: list[Axis] = []
-    changed = False
-    series_id = series.schema.series_id
-    for axis in series.domain.axes:
-        replacement = axes.get(axis.name)
-        if replacement is None or replacement.keys == axis.keys:
-            key_maps.append(None)
-            new_axes.append(axis)
-            continue
-        if replacement.name != axis.name or len(replacement.keys) != len(axis.keys):
-            raise SchemaError(
-                f"{series_id}: axis {axis.name!r} cannot be relabelled "
-                f"from {axis.keys!r} to {replacement.keys!r}"
-            )
-        key_maps.append(dict(zip(axis.keys, replacement.keys, strict=True)))
-        new_axes.append(replacement)
-        changed = True
-    if not changed:
+    new_domain = series.domain.relabel(**axes)
+    if new_domain is series.domain:
         return series
-    records: list[tuple[Coordinate, T]] = []
-    for coord, value in series.items():
-        rewritten: list[Any] = []
-        for index, key in enumerate(coord):
-            mapping = key_maps[index]
-            rewritten.append(key if mapping is None else mapping[key])
-        records.append((tuple(rewritten), value))
-    if series.domain.coordinates is None:
-        domain = Domain.product(*new_axes)
-    else:
-        domain = Domain.explicit(
-            axes=tuple(new_axes), coordinates=tuple(coord for coord, _value in records)
-        )
-    tensor = Tensor.from_records(domain=domain, records=records)
-    return type(series)(tensor.domain, tensor._values, schema=series.schema, cells=series.cells)
+    new_required = series.schema.domain.relabel(**axes)
+    new_schema = TensorSchema(series.schema.series_id, new_required, series.schema.value_types)
+    new_cells = series.cells
+    if new_cells is not None:
+        from .provenance import relabel_cells
 
-
-@overload
-def align_runtime_keys(series: Series[T], **labellers: Tensor[Any]) -> Series[T]: ...
-
-
-@overload
-def align_runtime_keys(series: object, **labellers: Tensor[Any]) -> object: ...
-
-
-def align_runtime_keys(series: object, **labellers: Tensor[Any]) -> object:
-    """Move snapshot-keyed values onto labeller keys, preserving position.
-
-    A series already on the labeller's keys is returned unchanged. Keys that
-    are neither the export snapshot nor those labels fail closed. Values that
-    are not a `Series`, including `UNSET`, pass through.
-
-    Args:
-        series: Input series read on the export snapshot, or an already
-            labelled series.
-        **labellers: Labeller tensors keyed by axis name.
-
-    Returns:
-        `series`, or the same values on the labeller's keys.
-
-    Raises:
-        SchemaError: `series` is on neither the snapshot nor the labeller, or
-            a labeller cannot bind the axis template.
-    """
-    if not isinstance(series, Series):
-        return series
-    schema = series.schema
-    if not isinstance(schema, SchemaTemplate):
-        return series
-    templates = {axis.name: axis for axis in schema.domain.axes if isinstance(axis, AxisTemplate)}
-    replacements: dict[str, Axis] = {}
-    for axis in series.domain.axes:
-        template = templates.get(axis.name)
-        labeller = labellers.get(axis.name)
-        if template is None or labeller is None:
-            continue
-        try:
-            bound = template.bind(labeller_axis(labeller, axis.name, labeller_id=template.labeller))
-        except AxisError as exc:
-            raise SchemaError(f"{schema.series_id}: {exc}") from exc
-        if axis.keys == bound.keys:
-            continue
-        if axis.keys != template.snapshot:
-            raise SchemaError(
-                f"{schema.series_id}: axis {axis.name!r} keys {axis.keys!r} "
-                f"do not match snapshot {template.snapshot!r} or labels {bound.keys!r}"
-            )
-        replacements[axis.name] = bound
-    if not replacements:
-        return series
-    return relabel_series(series, **replacements)
+        new_cells = relabel_cells(new_cells, series.domain, new_domain)
+    return Series(new_domain, series._values, schema=new_schema, cells=new_cells)

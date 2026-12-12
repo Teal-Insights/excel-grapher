@@ -174,6 +174,7 @@ def _ragged_labelled_workbook(tmp_path: Path) -> Path:
                 "E4": "=B4+C4+D4+B5+C5",
             },
         },
+        cached_values={"Data": {"B1": 2017, "C1": 2018, "D1": 2019}},
     )
 
 
@@ -187,7 +188,6 @@ def _ragged_labelled_bindings() -> dict[str, Any]:
             direction="internal",
             dtype="int",
             header_row=1,
-            axis_labels="TIME_PERIOD",
         ),
         {
             "id": "stock",

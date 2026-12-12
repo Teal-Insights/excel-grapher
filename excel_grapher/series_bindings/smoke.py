@@ -125,8 +125,11 @@ def _compute_input_names(compute: Callable[..., Any]) -> list[str]:
         annotation = compute.__annotations__.get("inputs")
         if isinstance(annotation, str):
             annotation = getattr(compute, "__globals__", {}).get(annotation)
-        if annotation is not None and dataclasses.is_dataclass(annotation):
-            return [field.name for field in dataclasses.fields(annotation)]
+        if annotation is not None:
+            if hasattr(annotation, "_INPUT_IDS") and annotation._INPUT_IDS:
+                return list(annotation._INPUT_IDS)
+            if dataclasses.is_dataclass(annotation):
+                return [field.name for field in dataclasses.fields(annotation)]
     names: list[str] = []
     for name, param in parameters.items():
         if param.kind in {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}:
@@ -142,7 +145,19 @@ def _call_compute(pkg: Any, compute: Callable[..., Any], kwargs: dict[str, Any])
     annotation = compute.__annotations__.get("inputs")
     if isinstance(annotation, str):
         annotation = getattr(pkg, annotation, None)
-    if annotation is None or not hasattr(annotation, "from_defaults"):
+    if annotation is None:
+        raise TypeError(
+            f"{getattr(compute, '__name__', compute)}() expected an Inputs class "
+            "with from_defaults() or stage_from_defaults(), not leaf keywords"
+        )
+    stage1_inputs = getattr(annotation, "STAGE1_INPUTS", ())
+    if stage1_inputs:
+        s1_set = set(stage1_inputs)
+        s1_kwargs = {k: v for k, v in kwargs.items() if k in s1_set}
+        s2_kwargs = {k: v for k, v in kwargs.items() if k not in s1_set}
+        stage = annotation.stage_from_defaults(**s1_kwargs)
+        return compute(stage.from_defaults(**s2_kwargs))
+    if not hasattr(annotation, "from_defaults"):
         raise TypeError(
             f"{getattr(compute, '__name__', compute)}() expected an Inputs class "
             "with from_defaults(), not leaf keywords"

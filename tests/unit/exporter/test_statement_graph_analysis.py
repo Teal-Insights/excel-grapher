@@ -68,7 +68,6 @@ def test_statement_nodes_copy_binding_labels_and_keep_one_shape_each(tmp_path: P
         assert node.labels.measure_concept == "OBS_VALUE"
         assert node.labels.measure_name == "Observation value"
         assert node.labels.measure_description == "Measured path value"
-        assert node.labels.axis_labels is None
         assert node.labels.series_context == (("SCENARIO", "baseline"),)
 
 

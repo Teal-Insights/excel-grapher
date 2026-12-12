@@ -6,8 +6,6 @@ series:
     data_range: Engine!C5:G5
     layout: row_series
     internal: {}
-    domain: { from_workbook: true }
-    axis_labels: TIME_PERIOD
     structure:
       measure:
         concept: OBS_VALUE
