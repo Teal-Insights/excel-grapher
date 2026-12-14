@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.0.1 (2026-12-14)
+
+### Bug Fixes
+
+- **export**: Fix range offsets, key mapping, overrides, and text parity in staged labels
+  ([`8cfb537`](https://github.com/Teal-Insights/excel-grapher/commit/8cfb537f9088380ec49a73a4e706bee33eade3fc))
+
+
 ## v25.0.0 (2026-12-12)
 
 ### Bug Fixes
