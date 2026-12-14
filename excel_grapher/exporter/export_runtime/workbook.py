@@ -9,7 +9,7 @@ than scraped from cached workbook header XML.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -148,6 +148,27 @@ def _read_override(
     return _read_override_value(_worksheet_cell(book, _scalar_address(cells)))
 
 
+def _read_names(
+    names: Sequence[str],
+    *,
+    value_book: Any,
+    formula_book: Any,
+    data_module: object,
+    overrides: set[str],
+    spec_map: Mapping[str, SeriesSpec[Any]],
+) -> dict[str, object]:
+    values: dict[str, object] = {}
+    for name in names:
+        spec = spec_map.get(name)
+        if name in overrides:
+            assert formula_book is not None
+            values[name] = _read_override(formula_book, name, data_module, spec=spec)
+        else:
+            assert value_book is not None
+            values[name] = _read_series(value_book, name, data_module, spec=spec)
+    return values
+
+
 def read_bound_inputs(
     workbook: Path | str,
     names: Sequence[str],
@@ -188,16 +209,103 @@ def read_bound_inputs(
         load_workbook(path, data_only=False, keep_vba=keep_vba) if needs_formulas else None
     )
     try:
-        values: dict[str, object] = {}
-        for name in names:
-            spec = spec_map.get(name)
-            if name in overrides:
-                assert formula_book is not None
-                values[name] = _read_override(formula_book, name, data_module, spec=spec)
-            else:
-                assert value_book is not None
-                values[name] = _read_series(value_book, name, data_module, spec=spec)
-        return values
+        return _read_names(
+            names,
+            value_book=value_book,
+            formula_book=formula_book,
+            data_module=data_module,
+            overrides=overrides,
+            spec_map=spec_map,
+        )
+    finally:
+        if value_book is not None:
+            value_book.close()
+        if formula_book is not None:
+            formula_book.close()
+
+
+def read_staged_inputs(
+    workbook: Path | str,
+    stage1_names: Sequence[str],
+    stage2_names: Sequence[str],
+    stage_fn: Callable[[Mapping[str, Any]], Any],
+    data_module: object,
+    *,
+    override_names: Sequence[str] = (),
+    overrides: Mapping[str, object] | None = None,
+    translate: Callable[[str, object], object] | None = None,
+) -> tuple[Any, dict[str, object]]:
+    """Read Stage-1 and Stage-2 inputs in a single workbook open pass.
+
+    Opens `workbook` once per needed mode (`data_only=True` for regular inputs,
+    `data_only=False` for overrides), evaluates Stage 1 in Python via
+    `stage_fn`, and reads Stage-2 cells using the materialized Stage-1 specs.
+
+    Args:
+        workbook: Path to a populated workbook of this export vintage.
+        stage1_names: Stage-1 input series ids.
+        stage2_names: Stage-2 input series ids.
+        stage_fn: Callable taking Stage-1 values and returning a Stage object
+            exposing `_spec_map`.
+        data_module: Generated `data` module exposing `*_DEFAULT` and `*_CELLS`.
+        override_names: Input ids whose cells may still be template formulas.
+        overrides: Optional keyword overrides across Stage-1 and Stage-2 inputs.
+        translate: Optional value-map translator applied to raw workbook values
+            before caller overrides.
+
+    Returns:
+        `(stage, stage2_values)` ready for `stage.bind(**stage2_values)`.
+
+    Raises:
+        TypeError: `overrides` contains an unknown input name.
+        KeyError: A bound input address names a sheet that is not in `workbook`.
+    """
+    from fastpyxl import load_workbook
+
+    all_names = (*stage1_names, *stage2_names)
+    override_map = dict(overrides or {})
+    unknown = override_map.keys() - set(all_names)
+    if unknown:
+        raise TypeError(f"unknown inputs: {sorted(unknown)}")
+    s1_set = set(stage1_names)
+    s1_overrides = {k: v for k, v in override_map.items() if k in s1_set}
+    s2_overrides = {k: v for k, v in override_map.items() if k not in s1_set}
+
+    path = Path(workbook)
+    keep_vba = path.suffix.lower() == ".xlsm"
+    ovr_set = set(override_names)
+    needs_values = any(name not in ovr_set for name in all_names)
+    needs_formulas = any(name in ovr_set for name in all_names)
+    value_book = load_workbook(path, data_only=True, keep_vba=keep_vba) if needs_values else None
+    formula_book = (
+        load_workbook(path, data_only=False, keep_vba=keep_vba) if needs_formulas else None
+    )
+    try:
+        s1_values: dict[str, Any] = _read_names(
+            stage1_names,
+            value_book=value_book,
+            formula_book=formula_book,
+            data_module=data_module,
+            overrides=ovr_set,
+            spec_map={},
+        )
+        if translate is not None:
+            s1_values = {k: translate(k, v) for k, v in s1_values.items()}
+        s1_values.update(s1_overrides)
+        stage = stage_fn(s1_values)
+        concrete_specs = {k: v for k, v in stage._spec_map.items() if v is not None}
+        s2_values: dict[str, Any] = _read_names(
+            stage2_names,
+            value_book=value_book,
+            formula_book=formula_book,
+            data_module=data_module,
+            overrides=ovr_set,
+            spec_map=concrete_specs,
+        )
+        if translate is not None:
+            s2_values = {k: translate(k, v) for k, v in s2_values.items()}
+        s2_values.update(s2_overrides)
+        return stage, s2_values
     finally:
         if value_book is not None:
             value_book.close()

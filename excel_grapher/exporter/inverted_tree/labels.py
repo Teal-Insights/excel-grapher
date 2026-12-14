@@ -97,6 +97,7 @@ _DIRECT_FUNC_HELPERS: dict[str, str] = {
     "INDEX": "xl_index",
     "LARGE": "xl_large",
     "LEFT": "xl_left",
+    "LEN": "xl_len",
     "LOOKUP": "xl_lookup",
     "LOWER": "xl_lower",
     "MATCH": "xl_match",
@@ -113,9 +114,12 @@ _DIRECT_FUNC_HELPERS: dict[str, str] = {
     "ROUND": "xl_round",
     "ROUNDDOWN": "xl_rounddown",
     "STDEV": "xl_stdev",
+    "SUBSTITUTE": "xl_substitute",
     "SUM": "xl_sum",
     "SUMPRODUCT": "xl_sumproduct",
     "TEXT": "xl_text",
+    "TRIM": "xl_trim",
+    "UPPER": "xl_upper",
     "VALUE": "xl_value",
     "VLOOKUP": "xl_vlookup",
     "XLOOKUP": "xl_xlookup",
@@ -508,6 +512,8 @@ def plan_labels(
                             and dep not in cell_formulas
                         ):
                             unbound_literals.setdefault(dep, static_value_of(dep))
+                else:
+                    unbound_literals.setdefault(cell, static_value_of(cell))
                 res = frozenset(found)
                 inputs_of[cell] = res
                 return res
@@ -548,17 +554,29 @@ def plan_labels(
 
     pending_sources = dict(axis_sources)
     seen_formula_addrs: set[CanonicalAddress] = set()
+    seen_direct_input_addrs: set[CanonicalAddress] = set()
     while pending_sources:
         candidate_addrs = sorted(
             {
                 addr
                 for _norm, addrs in pending_sources.values()
                 for addr in addrs
-                if addr is not None and addr not in seen_formula_addrs
+                if addr is not None
+                and addr not in seen_formula_addrs
+                and addr not in seen_direct_input_addrs
             }
         )
         formula_addrs = _stored_formula_addresses(workbook, candidate_addrs)
         seen_formula_addrs.update(formula_addrs)
+        direct_input_addrs: set[CanonicalAddress] = set()
+        for (sid, _axis_name), (_norm, addrs) in pending_sources.items():
+            for addr in addrs:
+                if addr is None or addr in formula_addrs or addr in seen_direct_input_addrs:
+                    continue
+                owner = catalog.series_for(addr)
+                if owner is not None and owner.direction == "input" and owner.series_id != sid:
+                    direct_input_addrs.add(addr)
+        seen_direct_input_addrs.update(direct_input_addrs)
         missing_roots = sorted(
             addr
             for addr in formula_addrs
@@ -575,7 +593,7 @@ def plan_labels(
                 )
             )
         discovered_inputs: set[str] = set()
-        for addr in sorted(formula_addrs):
+        for addr in sorted(formula_addrs | direct_input_addrs):
             discovered_inputs.update(walk(addr))
 
         # Any newly discovered input driver (not yet in `active`) must also have
@@ -592,7 +610,7 @@ def plan_labels(
         pending_sources = _series_axis_sources(newly_active, workbook, graph)
         axis_sources.update(pending_sources)
 
-    if not seen_formula_addrs:
+    if not seen_formula_addrs and not seen_direct_input_addrs:
         return empty_label_plan()
 
     # Deduplicate dynamic axes and attach per-series plans.
@@ -732,7 +750,7 @@ def plan_labels(
     stage1_inputs = tuple(sid for sid in catalog.order if sid in stage1_set)
     ordered_all_drivers = tuple(sid for sid in catalog.order if sid in all_drivers)
 
-    # Prune cell_formulas to only cells reachable from kept DynamicAxisPlans.
+    # Prune cell_formulas, refs, and literals to only cells reachable from kept DynamicAxisPlans.
     needed_roots = {
         as_canonical(str(val))
         for plan in axes_by_id.values()
@@ -740,6 +758,7 @@ def plan_labels(
         if kind == "cell"
     }
     kept_cells: set[CanonicalAddress] = set()
+    kept_addrs: set[CanonicalAddress] = set(needed_roots)
     prune_stack = list(needed_roots)
     while prune_stack:
         c = prune_stack.pop()
@@ -750,11 +769,19 @@ def plan_labels(
         if g is not None:
             for dep in g.get_dependencies(c):
                 d = as_canonical(dep)
+                kept_addrs.add(d)
                 if d in cell_formulas:
                     prune_stack.append(d)
 
     kept_order = tuple(c for c in cell_order if c in kept_cells)
     kept_formulas = MappingProxyType({c: cell_formulas[c] for c in kept_order})
+    kept_bound_refs = MappingProxyType({c: ref for c, ref in bound_refs.items() if c in kept_addrs})
+    kept_override_refs = MappingProxyType(
+        {c: ref for c, ref in override_refs.items() if c in kept_addrs}
+    )
+    kept_unbound_literals = MappingProxyType(
+        {c: val for c, val in unbound_literals.items() if c in kept_addrs}
+    )
     return LabelPlan(
         axes=MappingProxyType(axes_by_id),
         series=MappingProxyType(series_plans),
@@ -762,9 +789,9 @@ def plan_labels(
         all_driver_inputs=ordered_all_drivers,
         cell_formulas=kept_formulas,
         cell_order=kept_order,
-        bound_refs=MappingProxyType(bound_refs),
-        override_refs=MappingProxyType(override_refs),
-        unbound_literals=MappingProxyType(unbound_literals),
+        bound_refs=kept_bound_refs,
+        override_refs=kept_override_refs,
+        unbound_literals=kept_unbound_literals,
     )
 
 
@@ -905,20 +932,6 @@ class _LabelEmitCtx:
             return f"{helper}({', '.join(args)})"
         if name == "OFFSET":
             return self._emit_offset(node, host_cell)
-        if name == "TRIM":
-            arg = self.emit_expr(node.args[0], host_cell)
-            return f"(' '.join(str({arg} or '').split()))"
-        if name == "UPPER":
-            arg = self.emit_expr(node.args[0], host_cell)
-            return f"str({arg} or '').upper()"
-        if name == "LEN":
-            arg = self.emit_expr(node.args[0], host_cell)
-            return f"len(str({arg} or ''))"
-        if name == "SUBSTITUTE":
-            text = self.emit_expr(node.args[0], host_cell)
-            old = self.emit_expr(node.args[1], host_cell)
-            new = self.emit_expr(node.args[2], host_cell)
-            return f"str({text} or '').replace(str({old} or ''), str({new} or ''))"
         helper = _DIRECT_FUNC_HELPERS.get(name)
         if helper is None:
             raise InvertedTreeExportError(
@@ -969,6 +982,26 @@ def emit_labels_module(plan: LabelPlan, catalog: SeriesCatalog) -> str:
                 compiled_cells.append((addr, ctx.emit_cell_address(addr)))
                 compiled_set.add(addr)
 
+    const_cell_map: dict[str, tuple[str, Any]] = {}
+    input_cell_map: dict[str, tuple[str, Any]] = {}
+    override_cell_map: dict[str, tuple[str, Any]] = {}
+    if ctx.needs_range or ctx.needs_offset:
+        const_cell_map = {
+            str(addr): (sid, coord)
+            for addr, (sid, coord) in plan.bound_refs.items()
+            if catalog.get(sid).direction == "constant"
+        }
+        input_cell_map = {
+            str(addr): (sid, coord)
+            for addr, (sid, coord) in plan.bound_refs.items()
+            if catalog.get(sid).direction == "input"
+        }
+        override_cell_map = {
+            str(addr): (sid, coord) for addr, (sid, coord) in plan.override_refs.items()
+        }
+
+    needs_unset = ctx.needs_unset or bool(override_cell_map)
+
     stdlib = [
         "from collections.abc import Iterable, Mapping",
         "from typing import Any",
@@ -977,12 +1010,8 @@ def emit_labels_module(plan: LabelPlan, catalog: SeriesCatalog) -> str:
         stdlib.append("from datetime import datetime")
 
     local: list[str] = []
-    if ctx.needs_data or plan.bound_refs:
-        has_const_ref = any(
-            catalog.get(sid).direction == "constant" for sid, _coord in plan.bound_refs.values()
-        )
-        if ctx.needs_data or has_const_ref:
-            local.append("from . import data")
+    if ctx.needs_data or const_cell_map:
+        local.append("from . import data")
     excel_names = sorted(ctx.used_excel | {"XlError"})
     if ctx.needs_range:
         excel_names = sorted({*excel_names, "Range"})
@@ -1006,7 +1035,7 @@ def emit_labels_module(plan: LabelPlan, catalog: SeriesCatalog) -> str:
         "coerce_axis_label",
         "label_axis",
     ]
-    if ctx.needs_unset or plan.override_refs:
+    if needs_unset:
         tensor_imports.insert(0, "UNSET")
     tensor_import_line = f"from .tensor import {', '.join(tensor_imports)}"
     if len(tensor_import_line) > 100:
@@ -1046,20 +1075,11 @@ def emit_labels_module(plan: LabelPlan, catalog: SeriesCatalog) -> str:
         lines.append("_LITERALS: dict[str, Any] = {}")
 
     # Emit cell-resolver maps when Range/OFFSET can look up cells dynamically
-    const_cell_map: dict[str, tuple[str, Any]] = {}
     if ctx.needs_range or ctx.needs_offset:
-        const_cell_map = {
-            str(addr): (sid, coord)
-            for addr, (sid, coord) in plan.bound_refs.items()
-            if catalog.get(sid).direction == "constant"
-        }
-        input_cell_map = {
-            str(addr): (sid, coord)
-            for addr, (sid, coord) in plan.bound_refs.items()
-            if catalog.get(sid).direction == "input"
-        }
         if const_cell_map:
             lines.append(f"_CONST_CELLS: dict[str, tuple[str, Any]] = {const_cell_map!r}")
+        if override_cell_map:
+            lines.append(f"_OVERRIDE_CELLS: dict[str, tuple[str, Any]] = {override_cell_map!r}")
         lines.append(f"_INPUT_CELLS: dict[str, tuple[str, Any]] = {input_cell_map!r}")
 
     # Emit axis specs
@@ -1097,7 +1117,7 @@ def emit_labels_module(plan: LabelPlan, catalog: SeriesCatalog) -> str:
                 "        r2,",
                 "        c2,",
                 "        lambda address: resolve(address),",
-                "        _coord_resolver=lambda r, c: resolve(_format_cell_addr(sheet, r1 + r - 1, c1 + c - 1)),",
+                "        _coord_resolver=lambda r, c: resolve(_format_cell_addr(sheet, r, c)),",
                 "    )",
             ]
         )
@@ -1166,7 +1186,7 @@ def emit_labels_module(plan: LabelPlan, catalog: SeriesCatalog) -> str:
             "        return value",
         ]
     )
-    if ctx.needs_unset or plan.override_refs:
+    if needs_unset:
         lines.extend(
             [
                 "",
@@ -1187,6 +1207,20 @@ def emit_labels_module(plan: LabelPlan, catalog: SeriesCatalog) -> str:
             [
                 "",
                 "    def _resolve(address: str) -> Any:",
+            ]
+        )
+        if override_cell_map:
+            lines.extend(
+                [
+                    "        if address in _OVERRIDE_CELLS:",
+                    "            sid, coord = _OVERRIDE_CELLS[address]",
+                    "            if coord is None:",
+                    "                return _ovr_scalar(sid, address)",
+                    "            return _ovr_coord(sid, coord, address)",
+                ]
+            )
+        lines.extend(
+            [
                 "        if address in _INPUT_CELLS:",
                 "            sid, coord = _INPUT_CELLS[address]",
                 "            val = inputs[sid]",
@@ -1219,7 +1253,8 @@ def emit_labels_module(plan: LabelPlan, catalog: SeriesCatalog) -> str:
         [
             "",
             "    def _compute(address: str) -> Any:",
-            "        return _CELL_EVALUATORS[address]()",
+            "        fn = _CELL_EVALUATORS.get(address)",
+            "        return _LITERALS.get(address) if fn is None else fn()",
             "",
             "    selected = tuple(_AXIS_SPECS) if axis_ids is None else tuple(axis_ids)",
             "    resolved: dict[str, Axis] = {}",

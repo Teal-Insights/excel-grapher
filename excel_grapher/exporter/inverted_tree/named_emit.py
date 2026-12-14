@@ -1296,7 +1296,7 @@ def _argument_source(
         and label_plan.series_plan(series_id) is not None
     ):
         if series.direction == "input":
-            return f"_to_internal_value({series_id!r}, self.{series_id}, self._schemas.get({series_id!r}))"
+            return f"_to_internal_value({series_id!r}, self.{series_id}, self._specs.get({series_id!r}))"
         return f"_to_internal_value({series_id!r}, self.{series_id})"
     return f"self.{series_id}"
 
@@ -1596,7 +1596,7 @@ def _model_attribute(
         lines.append(f'        _override = getattr(self, "_{series_id}__override", data.UNSET)')
         if has_dynamic:
             lines.append(
-                f"        _override = _to_internal_value({series_id!r}, _override, self._schemas.get({series_id!r}))"
+                f"        _override = _to_internal_value({series_id!r}, _override, self._specs.get({series_id!r}))"
             )
         call_args.append("_override=_override")
     if has_dynamic:
@@ -1892,7 +1892,7 @@ def _model_init(
     extra = (
         [
             "            self._resolved_axes: dict[str, Axis] = {}",
-            "            self._schemas: dict[str, TensorSchema] = {}",
+            "            self._specs: dict[str, SeriesSpec[Any]] = {}",
         ]
         if label_plan is not None and label_plan.has_dynamic_labels
         else []
@@ -1900,7 +1900,7 @@ def _model_init(
     extra_kw = (
         [
             "        self._resolved_axes = {}",
-            "        self._schemas = {}",
+            "        self._specs = {}",
         ]
         if label_plan is not None and label_plan.has_dynamic_labels
         else []
@@ -2359,13 +2359,16 @@ def emit_named_model(
     local.append(f"from .runtime import {', '.join(runtime_names)}")
     tensor_imports = [
         name
-        for name in ("Axis", "Series", "SeriesSpec", "TensorSchema", "Unset")
+        for name in ("Axis", "Series", "SeriesSpec", "Tensor", "TensorSchema", "Unset")
         if re.search(rf"\b{name}\b", body)
     ]
     if tensor_imports:
         local.append(f"from .tensor import {', '.join(tensor_imports)}")
-    if "read_bound_inputs" in body:
-        local.append("from .workbook import read_bound_inputs")
+    workbook_imports = [
+        name for name in ("read_bound_inputs", "read_staged_inputs") if name in body
+    ]
+    if workbook_imports:
+        local.append(f"from .workbook import {', '.join(workbook_imports)}")
     lines = [
         *_generated_module_preamble(
             "Memoized evaluator and per-output input bundles.",
