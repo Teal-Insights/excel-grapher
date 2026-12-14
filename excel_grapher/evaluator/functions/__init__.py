@@ -54,11 +54,15 @@ from excel_grapher.runtime.reference import xl_address
 from excel_grapher.runtime.text import (
     xl_concatenate,
     xl_left,
+    xl_len,
     xl_lower,
     xl_mid,
     xl_numbervalue,
     xl_right,
+    xl_substitute,
     xl_text,
+    xl_trim,
+    xl_upper,
     xl_value,
 )
 
@@ -115,6 +119,10 @@ FUNCTIONS: dict[str, Callable[..., CellValue]] = {
     "CONCATENATE": xl_concatenate,
     "TEXT": xl_text,
     "LOWER": xl_lower,
+    "UPPER": xl_upper,
+    "TRIM": xl_trim,
+    "LEN": xl_len,
+    "SUBSTITUTE": xl_substitute,
     "VALUE": xl_value,
     "NUMBERVALUE": xl_numbervalue,
 }

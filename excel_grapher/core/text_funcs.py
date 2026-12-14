@@ -10,13 +10,19 @@ from .types import CellValue, XlError
 __all__ = [
     "concatenate_cells",
     "left_chars",
+    "len_text",
     "lower_text",
     "mid_chars",
     "numbervalue_parse",
     "right_chars",
+    "substitute_text",
     "text_format",
+    "trim_text",
+    "upper_text",
     "value_from_text",
 ]
+
+_SUBSTITUTE_ALL = object()
 
 
 def left_chars(text: CellValue, num_chars: CellValue = 1) -> str | XlError:
@@ -188,9 +194,80 @@ def numbervalue_parse(
 
 def lower_text(text: CellValue) -> str | XlError:
     """Return lowercase text."""
-    if isinstance(text, XlError):
-        return text
-    return to_string(text).lower()
+    scalar = as_scalar(text)
+    if isinstance(scalar, XlError):
+        return scalar
+    return to_string(cast(CellValue, scalar)).lower()
+
+
+def upper_text(text: CellValue) -> str | XlError:
+    """Return uppercase text."""
+    scalar = as_scalar(text)
+    if isinstance(scalar, XlError):
+        return scalar
+    return to_string(cast(CellValue, scalar)).upper()
+
+
+def trim_text(text: CellValue) -> str | XlError:
+    """Remove leading, trailing, and repeated ASCII spaces (Excel `TRIM`)."""
+    scalar = as_scalar(text)
+    if isinstance(scalar, XlError):
+        return scalar
+    s = to_string(cast(CellValue, scalar))
+    return " ".join(part for part in s.split(" ") if part)
+
+
+def len_text(text: CellValue) -> int | XlError:
+    """Return the character length of text (Excel `LEN`)."""
+    scalar = as_scalar(text)
+    if isinstance(scalar, XlError):
+        return scalar
+    return len(to_string(cast(CellValue, scalar)))
+
+
+def substitute_text(
+    text: CellValue,
+    old_text: CellValue,
+    new_text: CellValue,
+    instance_num: object = _SUBSTITUTE_ALL,
+) -> str | XlError:
+    """Replace occurrences of `old_text` with `new_text` (Excel `SUBSTITUTE`)."""
+    text_scalar = as_scalar(text)
+    if isinstance(text_scalar, XlError):
+        return text_scalar
+    old_scalar = as_scalar(old_text)
+    if isinstance(old_scalar, XlError):
+        return old_scalar
+    new_scalar = as_scalar(new_text)
+    if isinstance(new_scalar, XlError):
+        return new_scalar
+
+    s = to_string(cast(CellValue, text_scalar))
+    old_str = to_string(cast(CellValue, old_scalar))
+    new_str = to_string(cast(CellValue, new_scalar))
+
+    if instance_num is _SUBSTITUTE_ALL:
+        if old_str == "":
+            return s
+        return s.replace(old_str, new_str)
+
+    inst_num = to_number(cast(CellValue, instance_num))
+    if isinstance(inst_num, XlError):
+        return inst_num
+    occurrence = int(inst_num)
+    if occurrence < 1:
+        return XlError.VALUE
+    if old_str == "":
+        return s
+
+    start = 0
+    for _ in range(occurrence):
+        pos = s.find(old_str, start)
+        if pos == -1:
+            return s
+        start = pos + len(old_str)
+    pos = start - len(old_str)
+    return s[:pos] + new_str + s[start:]
 
 
 def value_from_text(text: CellValue) -> float | XlError:

@@ -38,21 +38,43 @@ def emit_label_runtime_helpers(
         "",
         "",
         "def _to_internal_value(",
-        "    series_id: str, value: object, schema: TensorSchema | None = None",
+        "    series_id: str, value: object, spec: SeriesSpec[Any] | None = None",
         ") -> Any:",
-        '    """Swap a validated runtime-labelled `Series` onto static snapshot coordinates."""',
-        "    if not isinstance(value, Series):",
+        '    """Swap a validated runtime-labelled tensor onto static snapshot coordinates."""',
+        "    if not isinstance(value, Tensor):",
+        "        return value",
+        "    if series_id not in labels.SERIES_DYNAMIC_AXES:",
         "        return value",
         "    base = getattr(data, series_id.upper())",
-        "    if value.domain == base.domain:",
-        "        return value",
-        "    if len(value.domain) == len(base.domain) and tuple(",
-        "        (ax.name, ax.key_type, len(ax.keys)) for ax in value.domain.axes",
-        "    ) == tuple((ax.name, ax.key_type, len(ax.keys)) for ax in base.domain.axes):",
-        "        return value.with_domain(base.domain, schema=base.schema, cells=base.cells)",
-        "    active = schema.domain if schema is not None else value.domain",
+        "    if spec is not None:",
+        "        if isinstance(value, Series):",
+        "            if value.domain == spec.domain:",
+        "                if value.domain == base.domain:",
+        "                    return value",
+        "                return value.with_domain(base.domain, schema=base.schema, cells=base.cells)",
+        "            if value.domain == spec.required:",
+        "                if value.domain == base.required:",
+        "                    return value",
+        "                return value.with_domain(base.required, schema=base.schema, cells=base.cells)",
+        "        if len(base.domain) != len(base.required):",
+        "            try:",
+        "                return base.with_records(",
+        "                    [(snap, value[run]) for snap, run in zip(base.domain, spec.domain, strict=True)]",
+        "                )",
+        "            except KeyError:",
+        "                pass",
+        "        return base.collect(",
+        "            [(snap, value[run]) for snap, run in zip(base.required, spec.required, strict=True)]",
+        "        )",
+        "    if isinstance(value, Series):",
+        "        if value.domain == base.domain:",
+        "            return value",
+        "        if len(value.domain) == len(base.domain):",
+        "            return value.with_domain(base.domain, schema=base.schema, cells=base.cells)",
+        "        if len(value.domain) == len(base.required):",
+        "            return value.with_domain(base.required, schema=base.schema, cells=base.cells)",
         "    return base.collect(",
-        "        [(snap, value[run]) for snap, run in zip(base.required, active, strict=True)]",
+        "        [(snap, value[run]) for snap, run in zip(base.required, value.domain, strict=True)]",
         "    )",
     ]
     if not is_staged:
@@ -259,6 +281,36 @@ def _emit_annotations_map_lines(
     return lines
 
 
+def _emit_staged_from_workbook(
+    return_type: str,
+    *,
+    translate_workbook_values: bool,
+    override_ids: Sequence[str],
+) -> list[str]:
+    """Emit a single-open staged `from_workbook` classmethod."""
+    call_args = [
+        "            Path(workbook),",
+        "            cls.STAGE1_INPUTS,",
+        "            cls._STAGE2_INPUTS,",
+        "            lambda values: cls.stage(**values),",
+        "            data,",
+    ]
+    if override_ids:
+        call_args.append("            override_names=data.OVERRIDE_INPUTS,")
+    call_args.append("            overrides=overrides,")
+    if translate_workbook_values:
+        call_args.append("            translate=_public_workbook_value,")
+    return [
+        "    @classmethod",
+        f"    def from_workbook(cls, workbook: Path | str, **overrides: object) -> {return_type}:",
+        '        """Read Stage-1 and Stage-2 inputs from `workbook`, applying optional overrides."""',
+        "        stage, s2_values = read_staged_inputs(",
+        *call_args,
+        "        )",
+        "        return stage.bind(**s2_values)",
+    ]
+
+
 def emit_staged_output_classes(
     *,
     output: BoundSeries,
@@ -349,7 +401,7 @@ def emit_staged_output_classes(
         [
             '        """Validate Stage-2 inputs against materialized schemas and build bundle."""',
             "        values: dict[str, Any] = dict(self._stage1_values)",
-            "        schemas: dict[str, TensorSchema] = {}",
+            "        specs: dict[str, SeriesSpec[Any]] = {}",
         ]
     )
     for series in s2_series:
@@ -359,7 +411,7 @@ def emit_staged_output_classes(
             lines.extend(
                 [
                     f"        _spec = self._spec_map[{sid!r}]",
-                    f"        schemas[{sid!r}] = _spec.schema",
+                    f"        specs[{sid!r}] = _spec",
                     f"        if {sid!r} in labels.SERIES_DYNAMIC_AXES:",
                     f"            values[{sid!r}] = {sid} if _check is None else _check({sid}, schema=_spec.schema)",
                     "        else:",
@@ -368,7 +420,7 @@ def emit_staged_output_classes(
             )
         else:
             lines.append(f"        values[{sid!r}] = {sid} if _check is None else _check({sid})")
-    lines.append(f"        return {class_name}._construct(values, self._resolved_axes, schemas)")
+    lines.append(f"        return {class_name}._construct(values, self._resolved_axes, specs)")
     lines.append("")
 
     # stage.from_defaults(...)
@@ -464,13 +516,13 @@ def emit_staged_output_classes(
             "        cls,",
             "        values: Mapping[str, Any],",
             "        resolved_axes: Mapping[str, Axis],",
-            "        schemas: Mapping[str, TensorSchema],",
+            "        specs: Mapping[str, SeriesSpec[Any]],",
             f"    ) -> {class_name}:",
             "        instance = object.__new__(cls)",
             "        for name, value in values.items():",
             "            object.__setattr__(instance, name, value)",
             '        object.__setattr__(instance, "_resolved_axes", dict(resolved_axes))',
-            '        object.__setattr__(instance, "_schemas", dict(schemas))',
+            '        object.__setattr__(instance, "_specs", dict(specs))',
             "        return instance",
             "",
             "    @classmethod",
@@ -517,61 +569,11 @@ def emit_staged_output_classes(
             *(f"            {s.series_id}={s.series_id}," for s in s1_series),
             "        )",
             "",
-            "    @classmethod",
-            f"    def from_workbook(cls, workbook: Path | str, **overrides: object) -> {class_name}:",
-            '        """Read Stage-1 and Stage-2 inputs from `workbook`, applying optional overrides."""',
-            "        unknown = overrides.keys() - set(cls._INPUT_IDS)",
-            "        if unknown:",
-            '            raise TypeError(f"unknown inputs: {sorted(unknown)}")',
-            "        s1_set = set(cls.STAGE1_INPUTS)",
-            "        s1_overrides = {k: v for k, v in overrides.items() if k in s1_set}",
-            "        s2_overrides = {k: v for k, v in overrides.items() if k not in s1_set}",
-            *(
-                [
-                    "        s1_values: dict[str, Any] = dict(read_bound_inputs(",
-                    "            Path(workbook), cls.STAGE1_INPUTS, data, override_names=data.OVERRIDE_INPUTS",
-                    "        ))",
-                ]
-                if override_ids
-                else [
-                    "        s1_values: dict[str, Any] = dict(read_bound_inputs(Path(workbook), cls.STAGE1_INPUTS, data))"
-                ]
+            *_emit_staged_from_workbook(
+                class_name,
+                translate_workbook_values=translate_workbook_values,
+                override_ids=override_ids,
             ),
-            *(
-                [
-                    "        s1_values = {k: _public_workbook_value(k, v) for k, v in s1_values.items()}"
-                ]
-                if translate_workbook_values
-                else []
-            ),
-            "        s1_values.update(s1_overrides)",
-            "        stage = cls.stage(**s1_values)",
-            *(
-                [
-                    "        s2_values: dict[str, Any] = dict(read_bound_inputs(",
-                    "            Path(workbook),",
-                    "            cls._STAGE2_INPUTS,",
-                    "            data,",
-                    "            override_names=data.OVERRIDE_INPUTS,",
-                    "            specs=stage._spec_map,",
-                    "        ))",
-                ]
-                if override_ids
-                else [
-                    "        s2_values: dict[str, Any] = dict(read_bound_inputs(",
-                    "            Path(workbook), cls._STAGE2_INPUTS, data, specs=stage._spec_map",
-                    "        ))",
-                ]
-            ),
-            *(
-                [
-                    "        s2_values = {k: _public_workbook_value(k, v) for k, v in s2_values.items()}"
-                ]
-                if translate_workbook_values
-                else []
-            ),
-            "        s2_values.update(s2_overrides)",
-            "        return stage.bind(**s2_values)",
             "",
             "    @classmethod",
             "    def describe(cls) -> dict[str, InputField]:",
@@ -679,7 +681,7 @@ def emit_model_stage_classes(
         [
             '        """Validate supplied Stage-2 inputs and return a `Model`."""',
             "        values: dict[str, Any] = dict(self._stage1_values)",
-            "        schemas: dict[str, TensorSchema] = {}",
+            "        specs: dict[str, SeriesSpec[Any]] = {}",
         ]
     )
     for series in s2_series:
@@ -690,7 +692,7 @@ def emit_model_stage_classes(
             lines.extend(
                 [
                     f"            _spec = self.spec({sid!r})",
-                    f"            schemas[{sid!r}] = _spec.schema",
+                    f"            specs[{sid!r}] = _spec",
                     f"            if {sid!r} in labels.SERIES_DYNAMIC_AXES:",
                     f"                values[{sid!r}] = {sid} if _check is None else _check({sid}, schema=_spec.schema)",
                     "            else:",
@@ -701,7 +703,7 @@ def emit_model_stage_classes(
             lines.append(
                 f"            values[{sid!r}] = {sid} if _check is None else _check({sid})"
             )
-    lines.append("        return Model._construct(values, self._resolved_axes, schemas)")
+    lines.append("        return Model._construct(values, self._resolved_axes, specs)")
     lines.append("")
 
     # ModelStage.from_defaults(...)
@@ -797,7 +799,7 @@ def emit_staged_model_methods(
         "            values = {name: getattr(bundle, name) for name in names}",
         "            _bind_inputs(self, values, validate=False)",
         '            self._resolved_axes: dict[str, Axis] = dict(getattr(bundle, "_resolved_axes", {}))',
-        '            self._schemas: dict[str, TensorSchema] = dict(getattr(bundle, "_schemas", {}))',
+        '            self._specs: dict[str, SeriesSpec[Any]] = dict(getattr(bundle, "_specs", {}))',
         "            return",
         "        raise TypeError(",
         '            "Model requires a 2-stage workflow because input axis labels "',
@@ -810,12 +812,12 @@ def emit_staged_model_methods(
         "        cls,",
         "        values: Mapping[str, Any],",
         "        resolved_axes: Mapping[str, Axis],",
-        "        schemas: Mapping[str, TensorSchema],",
+        "        specs: Mapping[str, SeriesSpec[Any]],",
         "    ) -> Model:",
         "        instance = object.__new__(cls)",
         "        _bind_inputs(instance, dict(values), validate=False)",
         "        instance._resolved_axes = dict(resolved_axes)",
-        "        instance._schemas = dict(schemas)",
+        "        instance._specs = dict(specs)",
         "        return instance",
         "",
         "    @classmethod",
@@ -841,10 +843,17 @@ def emit_staged_model_methods(
         "        for name, value in supplied.items():",
         "            check: Any = validation.CHECKS.get(name)",
         "            validated[name] = value if check is None else check(value)",
+        "        stage2_axis_ids = tuple(",
+        "            dict.fromkeys(",
+        "                aid",
+        f"                for sid in {stage2_ids!r}",
+        "                for aid in labels.SERIES_DYNAMIC_AXES.get(sid, {}).values()",
+        "            )",
+        "        )",
         "        ready_axes = tuple(",
         "            aid",
-        "            for aid, drivers in labels.AXIS_INPUTS.items()",
-        "            if set(drivers) <= validated.keys()",
+        "            for aid in stage2_axis_ids",
+        "            if set(labels.AXIS_INPUTS[aid]) <= validated.keys()",
         "        )",
         "        resolved_axes = labels.evaluate_axes(validated, ready_axes) if ready_axes else {}",
         f"        spec_map = _materialize_stage_specs({stage2_ids!r}, resolved_axes)",
@@ -865,58 +874,11 @@ def emit_staged_model_methods(
         *(f"            {s.series_id}={s.series_id}," for s in s1_series),
         "        )",
         "",
-        "    @classmethod",
-        "    def from_workbook(cls, workbook: Path | str, **overrides: object) -> Model:",
-        '        """Read Stage-1 and Stage-2 inputs from `workbook`, applying optional overrides."""',
-        "        unknown = overrides.keys() - set(cls._INPUT_IDS)",
-        "        if unknown:",
-        '            raise TypeError(f"unknown inputs: {sorted(unknown)}")',
-        "        s1_set = set(cls.STAGE1_INPUTS)",
-        "        s1_overrides = {k: v for k, v in overrides.items() if k in s1_set}",
-        "        s2_overrides = {k: v for k, v in overrides.items() if k not in s1_set}",
-        *(
-            [
-                "        s1_values: dict[str, Any] = dict(read_bound_inputs(",
-                "            Path(workbook), cls.STAGE1_INPUTS, data, override_names=data.OVERRIDE_INPUTS",
-                "        ))",
-            ]
-            if override_ids
-            else [
-                "        s1_values: dict[str, Any] = dict(read_bound_inputs(Path(workbook), cls.STAGE1_INPUTS, data))"
-            ]
+        *_emit_staged_from_workbook(
+            "Model",
+            translate_workbook_values=translate_workbook_values,
+            override_ids=override_ids,
         ),
-        *(
-            ["        s1_values = {k: _public_workbook_value(k, v) for k, v in s1_values.items()}"]
-            if translate_workbook_values
-            else []
-        ),
-        "        s1_values.update(s1_overrides)",
-        "        stage = cls.stage(**s1_values)",
-        "        concrete_specs = {k: v for k, v in stage._spec_map.items() if v is not None}",
-        *(
-            [
-                "        s2_values: dict[str, Any] = dict(read_bound_inputs(",
-                "            Path(workbook),",
-                "            cls._STAGE2_INPUTS,",
-                "            data,",
-                "            override_names=data.OVERRIDE_INPUTS,",
-                "            specs=concrete_specs,",
-                "        ))",
-            ]
-            if override_ids
-            else [
-                "        s2_values: dict[str, Any] = dict(read_bound_inputs(",
-                "            Path(workbook), cls._STAGE2_INPUTS, data, specs=concrete_specs",
-                "        ))",
-            ]
-        ),
-        *(
-            ["        s2_values = {k: _public_workbook_value(k, v) for k, v in s2_values.items()}"]
-            if translate_workbook_values
-            else []
-        ),
-        "        s2_values.update(s2_overrides)",
-        "        return stage.bind(**s2_values)",
         "",
         "    @classmethod",
         "    def describe(cls) -> dict[str, InputField]:",
@@ -956,12 +918,12 @@ def emit_model_label_methods(override_ids: Sequence[str]) -> list[str]:
                 '                    raw = getattr(self, f"_{drv}__override", data.UNSET)',
                 "                else:",
                 "                    raw = getattr(self, drv)",
-                "                driver_values[drv] = _to_internal_value(drv, raw, self._schemas.get(drv))",
+                "                driver_values[drv] = _to_internal_value(drv, raw, self._specs.get(drv))",
             ]
         )
     else:
         lines.append(
-            "                driver_values[drv] = _to_internal_value(drv, getattr(self, drv), self._schemas.get(drv))"
+            "                driver_values[drv] = _to_internal_value(drv, getattr(self, drv), self._specs.get(drv))"
         )
     lines.extend(
         [

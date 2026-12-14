@@ -63,11 +63,15 @@ from excel_grapher.exporter.export_runtime.math import xl_rounddown as _shared_r
 from excel_grapher.exporter.export_runtime.math import xl_stdev as _shared_stdev
 from excel_grapher.exporter.export_runtime.text import xl_concatenate as _shared_concatenate
 from excel_grapher.exporter.export_runtime.text import xl_left as _shared_left
+from excel_grapher.exporter.export_runtime.text import xl_len as _shared_len
 from excel_grapher.exporter.export_runtime.text import xl_lower as _shared_lower
 from excel_grapher.exporter.export_runtime.text import xl_mid as _shared_mid
 from excel_grapher.exporter.export_runtime.text import xl_numbervalue as _shared_numbervalue
 from excel_grapher.exporter.export_runtime.text import xl_right as _shared_right
+from excel_grapher.exporter.export_runtime.text import xl_substitute as _shared_substitute
 from excel_grapher.exporter.export_runtime.text import xl_text as _shared_text
+from excel_grapher.exporter.export_runtime.text import xl_trim as _shared_trim
+from excel_grapher.exporter.export_runtime.text import xl_upper as _shared_upper
 from excel_grapher.series_bindings.input_coerce import (
     apply_input_value_map as apply_input_value_map,
 )
@@ -679,6 +683,26 @@ def xl_concatenate(*args: object) -> object:
 def xl_lower(*args: object) -> object:
     """Convert text to lowercase with the shared Excel implementation."""
     return _shared_value(_shared_lower, *args)
+
+
+def xl_upper(*args: object) -> object:
+    """Convert text to uppercase with the shared Excel implementation."""
+    return _shared_value(_shared_upper, *args)
+
+
+def xl_trim(*args: object) -> object:
+    """Trim leading, trailing, and repeated ASCII spaces with the shared Excel implementation."""
+    return _shared_value(_shared_trim, *args)
+
+
+def xl_len(*args: object) -> object:
+    """Return text character length with the shared Excel implementation."""
+    return _shared_value(_shared_len, *args)
+
+
+def xl_substitute(*args: object) -> object:
+    """Replace substrings with the shared Excel implementation."""
+    return _shared_value(_shared_substitute, *args)
 
 
 def xl_hlookup(*args: object) -> object:

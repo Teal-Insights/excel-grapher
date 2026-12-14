@@ -349,3 +349,173 @@ def test_generated_staged_package_passes_ruff(tmp_path: Path) -> None:
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_reordered_series_and_plain_tensor_inputs_preserve_key_mapping(tmp_path: Path) -> None:
+    """Reordered Series and plain Tensor inputs must map by runtime key, never scramble positionally."""
+    wb_same_set = write_workbook(
+        tmp_path / "perm_same.xlsx",
+        {
+            "Inputs": {
+                "A1": 0,
+                "B1": '=IF(A1=0,"A","B")',
+                "C1": '=IF(A1=0,"B","A")',
+                "B2": 10.0,
+                "C2": 20.0,
+            },
+            "Outputs": {"A1": "=Inputs!B2*100 + Inputs!C2"},
+        },
+        cached_values={"Inputs": {"B1": "A", "C1": "B"}},
+    )
+    wb_diff_set = write_workbook(
+        tmp_path / "perm_diff.xlsx",
+        {
+            "Inputs": {
+                "A1": 0,
+                "B1": '=IF(A1=0,"X","B")',
+                "C1": '=IF(A1=0,"Y","A")',
+                "B2": 10.0,
+                "C2": 20.0,
+            },
+            "Outputs": {"A1": "=Inputs!B2*100 + Inputs!C2"},
+        },
+        cached_values={"Inputs": {"B1": "X", "C1": "Y"}},
+    )
+    bindings = bindings_document(
+        series_entry("swap", "Inputs!A1", layout="scalar", direction="input", dtype="int"),
+        series_entry(
+            "vals",
+            "Inputs!B2:C2",
+            layout="series",
+            direction="input",
+            header_row=1,
+            key_concept="ITEM",
+            key_read="string",
+        ),
+        series_entry("out", "Outputs!A1", layout="scalar", direction="output"),
+    )
+    bindings["concept_scheme"]["concepts"].append({"id": "ITEM", "dtype": "string"})
+
+    for name, wb in (("perm_same_pkg", wb_same_set), ("perm_diff_pkg", wb_diff_set)):
+        pkg = load_package(generate_inverted(wb, bindings), tmp_path, name=name)
+        stage = pkg.Model.stage(swap=1)
+        assert stage.specs.vals.domain.axes[0].keys == ("B", "A")
+
+        # 1. Reordered Series with keys ("A", "B"): A=1.0, B=5.0 -> cell B2 ("B")=5.0, cell C2 ("A")=1.0.
+        reordered_dom = pkg.Domain.product(pkg.Axis("ITEM", ("A", "B"), str))
+        reordered_series = pkg.Series(reordered_dom, (1.0, 5.0), schema=stage.specs.vals.schema)
+        model = stage.bind(vals=reordered_series)
+        assert model.out == pytest.approx(501.0)
+
+        # 2. Plain Tensor in matching order ("B", "A").
+        plain_matching = pkg.Tensor.from_records(
+            domain=stage.specs.vals.domain, records=[(("B",), 5.0), (("A",), 1.0)]
+        )
+        assert stage.bind(vals=plain_matching).out == pytest.approx(501.0)
+
+        # 3. Plain Tensor in reversed order ("A", "B").
+        plain_reordered = pkg.Tensor.from_records(
+            domain=reordered_dom, records=[(("A",), 1.0), (("B",), 5.0)]
+        )
+        assert stage.bind(vals=plain_reordered).out == pytest.approx(501.0)
+
+        # 4. Also via per-output staged Inputs bundle and compute_out().
+        out_stage = pkg.OutInputs.stage(swap=1)
+        assert pkg.compute_out(out_stage.bind(vals=reordered_series)) == pytest.approx(501.0)
+        assert pkg.compute_out(out_stage.bind(vals=plain_reordered)) == pytest.approx(501.0)
+
+
+def test_model_stage_does_not_eagerly_evaluate_output_only_axes(tmp_path: Path) -> None:
+    """Model.stage evaluates Stage-2 input axes only; output-only axes evaluate lazily."""
+    wb = write_workbook(
+        tmp_path / "lazy_out_axis.xlsx",
+        {
+            "Inputs": {
+                "A1": 1,
+                "B1": "=A1",
+                "C1": "=B1+1",
+                "B2": 10.0,
+                "C2": 20.0,
+            },
+            "Outputs": {
+                "B1": "=IF(Inputs!A1=0, 1/0, Inputs!A1)",
+                "C1": "=B1+1",
+                "B2": "=Inputs!B2",
+                "C2": "=Inputs!C2",
+                "A5": "=Inputs!B2+Inputs!C2",
+            },
+        },
+        cached_values={
+            "Inputs": {"B1": 1, "C1": 2},
+            "Outputs": {"B1": 1, "C1": 2},
+        },
+    )
+    bindings = bindings_document(
+        series_entry("flag", "Inputs!A1", layout="scalar", direction="input", dtype="int"),
+        series_entry(
+            "vals",
+            "Inputs!B2:C2",
+            layout="series",
+            direction="input",
+            header_row=1,
+            key_read="int",
+        ),
+        series_entry(
+            "bad_out",
+            "Outputs!B2:C2",
+            layout="series",
+            direction="output",
+            header_row=1,
+            key_read="int",
+        ),
+        series_entry("good_out", "Outputs!A5", layout="scalar", direction="output"),
+    )
+    pkg = load_package(generate_inverted(wb, bindings), tmp_path, name="lazy_out_axis_pkg")
+
+    # flag=0 is valid for vals (keys 0, 1) and good_out; only bad_out's output header divides by 0.
+    stage = pkg.Model.stage(flag=0)
+    assert stage.specs.vals.domain.axes[0].keys == (0, 1)
+    model = stage.bind(vals=stage.specs.vals.with_values((3.0, 4.0)))
+    assert model.good_out == pytest.approx(7.0)
+
+    # Accessing bad_out lazily evaluates its output-only axis and fails on #DIV/0!.
+    with pytest.raises(pkg.tensor.SchemaError, match="DIV/0"):
+        _ = model.bad_out
+
+
+def test_staged_from_workbook_loads_xlsx_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Staged Model.from_workbook and {Output}Inputs.from_workbook open the workbook only once."""
+    import fastpyxl
+
+    wb = _two_axis_workbook(tmp_path / "template.xlsx")
+    pkg = load_package(generate_inverted(wb, _two_axis_bindings()), tmp_path, name="single_open")
+    case = _two_axis_workbook(
+        tmp_path / "case.xlsx",
+        first_year=2027,
+        lang="French",
+        growth=(10.0, 20.0, 30.0),
+        commodities=(7.0, 8.0),
+        static_scalar=3.0,
+        with_cache=False,
+    )
+
+    real_load = fastpyxl.load_workbook
+    calls: list[bool] = []
+
+    def counting_load(*args: Any, **kwargs: Any) -> Any:
+        calls.append(bool(kwargs.get("data_only", False)))
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(fastpyxl, "load_workbook", counting_load)
+
+    loaded = pkg.Model.from_workbook(case)
+    assert len(calls) == 1
+    assert loaded.growth_out.domain.axes[0].keys == (2027, 2028, 2029)
+    assert loaded.commodity_out.domain.axes[0].keys == ("Métal de base", "Énergie")
+
+    calls.clear()
+    out_inputs = pkg.GrowthOutInputs.from_workbook(case)
+    assert len(calls) == 1
+    assert pkg.compute_growth_out(out_inputs)[2027] == pytest.approx(30.0)
