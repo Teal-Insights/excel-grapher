@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.0.3 (2026-12-15)
+
+### Bug Fixes
+
+- **export**: Relabel bind.kind data_cell dimensions dynamically
+  ([`d48d866`](https://github.com/Teal-Insights/excel-grapher/commit/d48d866a9a89d277a559d14f9d22cd372e0bf622))
+
+
 ## v25.0.2 (2026-12-15)
 
 ### Bug Fixes
