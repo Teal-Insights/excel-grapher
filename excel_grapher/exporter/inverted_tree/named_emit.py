@@ -1345,13 +1345,40 @@ def _binding_dtype(series: BoundSeries) -> str:
     return {"str": "string", "integer": "int", "date": "datetime"}.get(raw, raw)
 
 
-def _union_enum_literal(domain: Mapping[str, Any] | None) -> str | None:
-    """Return a generated `enum=` literal for a union domain, if it has one."""
-    if domain is None or "enum" not in domain:
+def _coerce_enum_literal(
+    dtype: str,
+    domain: Mapping[str, Any] | None,
+    constraint: object | None = None,
+) -> str | None:
+    """Return a generated `enum=` literal when coercion could alter an enum member.
+
+    Union domains always pass their enum arm so integer codes on float series
+    and explicit empty-string sentinels stay untouched. Pure enum domains also
+    pass `enum=` on numeric dtypes when a member would otherwise be rewritten
+    (`""` on any numeric dtype, or `int` on `float`).
+    """
+    is_union = (
+        domain is not None
+        and "enum" in domain
+        and ("between" in domain or "real_between" in domain)
+    )
+    enum: object | None = domain["enum"] if domain is not None and "enum" in domain else None
+    if enum is None and isinstance(constraint, RenderedAnnotation) and constraint.enum is not None:
+        enum = constraint.enum
+        if " | " in constraint:
+            is_union = True
+    if not isinstance(enum, (set, frozenset, list, tuple)):
         return None
-    if "between" not in domain and "real_between" not in domain:
+    if is_union:
+        return _python_literal(enum)
+    if dtype not in {"float", "int", "number"}:
         return None
-    return _python_literal(domain["enum"])
+    if any(
+        (isinstance(member, str) and member == "") or (dtype == "float" and type(member) is int)
+        for member in enum
+    ):
+        return _python_literal(enum)
+    return None
 
 
 def _coerce_input_lines(
@@ -1359,10 +1386,12 @@ def _coerce_input_lines(
     series_id: str,
     quoted_id: str,
     measure_domain: Mapping[str, Any] | None,
+    constraint: object | None = None,
 ) -> list[str]:
-    """Emit dtype coercion, preserving union enum members."""
-    dtype_lit = _python_literal(_binding_dtype(series))
-    enum_literal = _union_enum_literal(measure_domain)
+    """Emit dtype coercion, preserving explicit enum members."""
+    dtype = _binding_dtype(series)
+    dtype_lit = _python_literal(dtype)
+    enum_literal = _coerce_enum_literal(dtype, measure_domain, constraint)
     if enum_literal is None:
         one_line = (
             f"    {series_id} = coerce_input_measure("
@@ -1425,9 +1454,9 @@ def _input_check(
     else:
         required = ""
     measure_domain = measure_domain_from_series(series.raw)
-    used.add("coerce_input_measure")
-    lines.extend(_coerce_input_lines(series, series_id, quoted_id, measure_domain))
     element = _constraint_element(series, domains)
+    used.add("coerce_input_measure")
+    lines.extend(_coerce_input_lines(series, series_id, quoted_id, measure_domain, element))
     if element is not None:
         used.add("require_annotated_domain")
         element = splices.annotation(element)

@@ -624,3 +624,204 @@ def test_from_workbook_displaces_one_cell_of_an_override_series(tmp_path: Path) 
     model = Model.from_workbook(partial)
     assert model.result[1] == pytest.approx(0.09)
     assert model.result[2] == pytest.approx(0.11)
+
+
+def _replace_placeholder_with_empty_string(path: Path, placeholder: str = "PLACEHOLDER") -> None:
+    """Rewrite a placeholder string in XML to an empty string (`<t></t>`)."""
+    with zipfile.ZipFile(path) as archive:
+        entries = {name: archive.read(name) for name in archive.namelist()}
+    replaced = False
+    for name, raw in list(entries.items()):
+        if not name.endswith(".xml"):
+            continue
+        text = raw.decode("utf-8")
+        needle = f"<t>{placeholder}</t>"
+        if needle in text:
+            entries[name] = text.replace(needle, "<t></t>").encode("utf-8")
+            replaced = True
+    assert replaced, f"placeholder {placeholder!r} not found in {path}"
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, raw in entries.items():
+            archive.writestr(name, raw)
+
+
+def test_from_workbook_coerces_empty_string_cells_on_numeric_inputs(tmp_path: Path) -> None:
+    """Issue 1100: empty-string cells (`''`) on real_between/between inputs coerce to None."""
+    from importlib import import_module
+
+    template = write_workbook(
+        tmp_path / "template.xlsx",
+        {
+            "Inputs": {
+                "B1": 0.25,
+                "C1": 0.5,
+                "B2": 3,
+                "B10": 1,
+                "C10": 2,
+            },
+            "Outputs": {
+                "A1": "=SUM(Inputs!B1:C1)",
+                "A2": "=SUM(Inputs!B2)",
+            },
+        },
+    )
+    document = bindings_document(
+        series_entry(
+            "rate",
+            "Inputs!B1:C1",
+            layout="series",
+            direction="input",
+            header_row=10,
+            domain={"real_between": {"min": 0, "max": 1}},
+        ),
+        series_entry(
+            "years",
+            "Inputs!B2",
+            layout="scalar",
+            direction="input",
+            dtype="int",
+            domain={"between": {"min": 0, "max": 10}},
+        ),
+        series_entry("total", "Outputs!A1", layout="scalar", direction="output"),
+        series_entry("years_out", "Outputs!A2", layout="scalar", direction="output", dtype="int"),
+    )
+    pkg = load_package(
+        generate_inverted(template, document),
+        tmp_path,
+        name="from_workbook_empty_str",
+    )
+
+    case = write_workbook(
+        tmp_path / "case_empty_str.xlsx",
+        {
+            "Inputs": {
+                "B1": 0.25,
+                "C1": "PLACEHOLDER",
+                "B2": "PLACEHOLDER_INT",
+                "B10": 1,
+                "C10": 2,
+            },
+            "Outputs": {
+                "A1": "=SUM(Inputs!B1:C1)",
+                "A2": "=SUM(Inputs!B2)",
+            },
+        },
+    )
+    _replace_placeholder_with_empty_string(case, "PLACEHOLDER")
+    _replace_placeholder_with_empty_string(case, "PLACEHOLDER_INT")
+
+    # Confirm fastpyxl actually reads `''` (str, not None) from the workbook XML.
+    fb = load_workbook(case, data_only=True)
+    assert fb["Inputs"]["C1"].value == ""
+    assert fb["Inputs"]["B2"].value == ""
+    fb.close()
+
+    model = pkg.Model.from_workbook(case)
+    assert model.rate[1] == pytest.approx(0.25)
+    assert model.rate[2] is None
+    assert model.years is None
+    assert model.total == pytest.approx(0.25)
+    assert model.years_out == 0
+
+    total_inputs = pkg.TotalInputs.from_workbook(case)
+    assert total_inputs.rate[2] is None
+    assert pkg.compute_total(total_inputs) == pytest.approx(0.25)
+
+    # Direct validator call with `''` in a Series (MCVE from issue 1100).
+    validation = import_module(f"{pkg.__name__}.validation")
+    series_with_empty = pkg.data.RATE_DEFAULT.with_records(
+        (coord, "" if coord == (2,) else value) for coord, value in pkg.data.RATE_DEFAULT.items()
+    )
+    checked = validation.CHECKS["rate"](series_with_empty)
+    assert checked[2] is None
+
+    # Non-empty non-numeric text still fails validation.
+    bad = write_workbook(
+        tmp_path / "case_bad_str.xlsx",
+        {
+            "Inputs": {
+                "B1": 0.25,
+                "C1": "abc",
+                "B2": 3,
+                "B10": 1,
+                "C10": 2,
+            },
+            "Outputs": {
+                "A1": "=SUM(Inputs!B1:C1)",
+                "A2": "=SUM(Inputs!B2)",
+            },
+        },
+    )
+    with pytest.raises(
+        ValueError, match=r"rate\(2,\) has type str; real_between requires int or float"
+    ):
+        pkg.Model.from_workbook(bad)
+
+
+def test_from_workbook_staged_and_override_empty_string_cells(tmp_path: Path) -> None:
+    """Empty-string cells also coerce to None on staged Stage-2 and override numeric inputs."""
+    # Staged workbook: Stage-1 anchor drives Stage-2 series headers; Stage-2 has real_between.
+    template = _formula_header_workbook(
+        tmp_path / "staged_template.xlsx", anchor=2024, left=0.2, right=0.8
+    )
+    _plant_formula_cache(template, "A2", "2024")
+    _plant_formula_cache(template, "B2", "2025")
+    staged_bindings = bindings_document(
+        series_entry("anchor", "Inputs!A1", direction="input", dtype="int"),
+        series_entry(
+            "amount",
+            "Inputs!A3:B3",
+            layout="series",
+            direction="input",
+            header_row=2,
+            domain={"real_between": {"min": 0, "max": 1}},
+        ),
+        series_entry(
+            "path",
+            "Inputs!A4:B4",
+            layout="series",
+            direction="output",
+            header_row=2,
+        ),
+    )
+    staged_pkg = load_package(
+        generate_inverted(template, staged_bindings),
+        tmp_path,
+        name="from_workbook_staged_empty_str",
+    )
+    staged_case = write_workbook(
+        tmp_path / "staged_case.xlsx",
+        {
+            "Inputs": {
+                "A1": 2025,
+                "A2": "=A1",
+                "B2": "=A2+1",
+                "A3": 0.4,
+                "B3": "PLACEHOLDER",
+                "A4": "=A3+1",
+                "B4": "=B3+1",
+            }
+        },
+    )
+    _replace_placeholder_with_empty_string(staged_case, "PLACEHOLDER")
+    staged_model = staged_pkg.Model.from_workbook(staged_case)
+    assert staged_model.amount[2025] == pytest.approx(0.4)
+    assert staged_model.amount[2026] is None
+    assert staged_model.path[2025] == pytest.approx(1.4)
+    assert staged_model.path[2026] == pytest.approx(1.0)
+
+    # Override input: formula displaced by an empty-string literal on a real_between input.
+    ovr_template = _override_workbook(tmp_path / "ovr_template.xlsx")
+    ovr_pkg = load_package(
+        generate_inverted(
+            ovr_template,
+            _override_bindings(domain={"real_between": {"min": 0, "max": 1}}),
+        ),
+        tmp_path,
+        name="from_workbook_override_empty_str",
+    )
+    ovr_case = _override_workbook(tmp_path / "ovr_case.xlsx", seed=0.07, slot="PLACEHOLDER")
+    _replace_placeholder_with_empty_string(ovr_case, "PLACEHOLDER")
+    ovr_model = ovr_pkg.Model.from_workbook(ovr_case)
+    assert ovr_model.slot is None
+    assert ovr_model.result == pytest.approx(0.07)
