@@ -610,3 +610,176 @@ def test_empty_string_enum_member_is_preserved_on_numeric_domain(tmp_path: Path)
     )
     assert constraint_pkg.OutAInputs(union_rate="").union_rate == ""
     assert constraint_pkg.compute_out_a(constraint_pkg.OutAInputs(union_rate="")) == -1.0
+
+    # Dict-domain (no `dynamic_refs`) pure enum with `""` on numeric dtype also preserves `""`.
+    dict_pkg = load_package(
+        generate_inverted(workbook, document),
+        tmp_path,
+        name="empty_enum_preserved_dict",
+    )
+    assert dict_pkg.OutAInputs(union_rate="").union_rate == ""
+    assert dict_pkg.OutBInputs(pure_enum_rate="").pure_enum_rate == ""
+
+
+def test_empty_string_rejected_on_non_numeric_enum_and_value_map(tmp_path: Path) -> None:
+    """Pure string enums with default dtype and `value_map` inputs must not coerce `""` to None."""
+    from excel_grapher.grapher.dynamic_refs import DynamicRefConfig
+
+    workbook = write_workbook(
+        tmp_path / "enum_vmap.xlsx",
+        {
+            "Inputs": {"A1": "On", "B1": 1.5, "C1": 0.5},
+            "Outputs": {
+                "A1": '=IF(Inputs!A1="On", 1, 0)',
+                "B1": "=Inputs!B1",
+                "C1": "=SUM(Inputs!C1)",
+            },
+        },
+    )
+    choice = series_entry(
+        "choice",
+        "Inputs!A1",
+        layout="scalar",
+        direction="input",
+        domain={"enum": ["On", "Off"]},
+    )
+    del choice["structure"]["measure"]["dtype"]
+    mapped = series_entry(
+        "mapped",
+        "Inputs!B1",
+        layout="scalar",
+        direction="input",
+        dtype="float",
+        value_map={"Low": 1.5, "High": 2.5},
+    )
+    numeric_enum = series_entry(
+        "step",
+        "Inputs!C1",
+        layout="scalar",
+        direction="input",
+        dtype="float",
+        domain={"enum": [0.0, 0.5, 1.0]},
+    )
+    document = bindings_document(
+        choice,
+        mapped,
+        numeric_enum,
+        series_entry("out_a", "Outputs!A1", layout="scalar", direction="output", dtype="int"),
+        series_entry("out_b", "Outputs!B1", layout="scalar", direction="output", dtype="float"),
+        series_entry("out_c", "Outputs!C1", layout="scalar", direction="output", dtype="float"),
+        schema_version="1.22.0",
+    )
+    bindings = validate_bindings_document(document)
+    for suffix, dynamic_refs in (
+        ("dict", None),
+        ("annotated", DynamicRefConfig.from_bindings(bindings, workbook)),
+    ):
+        pkg = load_package(
+            generate_inverted(workbook, document, dynamic_refs=dynamic_refs),
+            tmp_path,
+            name=f"enum_vmap_empty_str_{suffix}",
+        )
+        with pytest.raises(ValueError, match=r"choice out of domain: ''"):
+            pkg.OutAInputs(choice="")
+        with pytest.raises(ValueError, match=r"mapped out of domain: ''"):
+            pkg.OutBInputs(mapped="")
+        assert pkg.OutCInputs(step="").step is None
+        assert pkg.OutCInputs(step=0).step == 0.0
+        assert type(pkg.OutCInputs(step=0).step) is float
+
+
+def test_empty_string_coerces_on_auto_read_interval_domain(tmp_path: Path) -> None:
+    """`bind.read: auto` with `real_between` still coerces `""` to None and `int` to float."""
+    from excel_grapher.grapher.dynamic_refs import DynamicRefConfig
+
+    workbook = write_workbook(
+        tmp_path / "auto_read.xlsx",
+        {
+            "Inputs": {"A1": 0.5},
+            "Outputs": {"A1": "=SUM(Inputs!A1)"},
+        },
+    )
+    rate = series_entry(
+        "rate",
+        "Inputs!A1",
+        layout="scalar",
+        direction="input",
+        domain={"real_between": {"min": 0, "max": 1}},
+    )
+    del rate["structure"]["measure"]["dtype"]
+    rate["structure"]["measure"]["bind"] = {"kind": "data_cell", "read": "auto"}
+    document = bindings_document(
+        rate,
+        series_entry("out", "Outputs!A1", layout="scalar", direction="output", dtype="float"),
+        schema_version="1.22.0",
+    )
+    bindings = validate_bindings_document(document)
+    for suffix, dynamic_refs in (
+        ("dict", None),
+        ("annotated", DynamicRefConfig.from_bindings(bindings, workbook)),
+    ):
+        pkg = load_package(
+            generate_inverted(workbook, document, dynamic_refs=dynamic_refs),
+            tmp_path,
+            name=f"auto_read_interval_{suffix}",
+        )
+        assert pkg.OutInputs(rate="").rate is None
+        assert pkg.compute_out(pkg.OutInputs(rate="")) == 0.0
+        assert type(pkg.OutInputs(rate=1).rate) is float
+        with pytest.raises(
+            ValueError, match=r"rate has type str; real_between requires int or float"
+        ):
+            pkg.OutInputs(rate="abc")
+
+
+def test_constraint_enum_precedes_measure_domain_and_pipe_literal_is_not_union(
+    tmp_path: Path,
+) -> None:
+    """`cell_type_env` enum takes precedence over bindings domain; `' | '` in a literal is not a union."""
+    from typing import Annotated, Literal
+
+    from excel_grapher.core.cell_types import RealBetween
+    from excel_grapher.grapher.dynamic_refs import DynamicRefConfig
+
+    workbook = write_workbook(
+        tmp_path / "constraint_precedence.xlsx",
+        {
+            "Inputs": {"A1": 0.5, "B1": "c"},
+            "Outputs": {
+                "A1": "=IF(ISNUMBER(Inputs!A1), Inputs!A1, -1)",
+                "B1": '=IF(Inputs!B1="c", 1, 0)',
+            },
+        },
+    )
+    document = bindings_document(
+        series_entry(
+            "rate",
+            "Inputs!A1",
+            layout="scalar",
+            direction="input",
+            dtype="float",
+            domain={"enum": ["n.a."], "real_between": {"min": 0.0, "max": 1.0}},
+        ),
+        series_entry("pipe", "Inputs!B1", layout="scalar", direction="input", dtype="string"),
+        series_entry("out_a", "Outputs!A1", layout="scalar", direction="output", dtype="float"),
+        series_entry("out_b", "Outputs!B1", layout="scalar", direction="output", dtype="int"),
+        schema_version="1.22.0",
+    )
+    modules = generate_inverted(
+        workbook,
+        document,
+        dynamic_refs=DynamicRefConfig.from_constraints(
+            {
+                "Inputs!A1": Literal["", "n.a."] | Annotated[float, RealBetween(0.0, 1.0)],
+                "Inputs!B1": Literal["a | b", "c"],
+            }
+        ),
+    )
+    validation = modules["validation.py"]
+    assert 'coerce_input_measure(pipe, dtype="string", series_id="pipe")' in validation
+    pkg = load_package(modules, tmp_path, name="constraint_precedence")
+    assert pkg.OutAInputs(rate="").rate == ""
+    assert pkg.compute_out_a(pkg.OutAInputs(rate="")) == -1.0
+    assert pkg.OutBInputs(pipe="a | b").pipe == "a | b"
+    with pytest.raises(ValueError, match=r"pipe out of domain"):
+        pkg.OutBInputs(pipe="")

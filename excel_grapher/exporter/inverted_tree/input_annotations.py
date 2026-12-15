@@ -46,22 +46,27 @@ class RenderedAnnotation(str):
     `names` is chosen with the kind (`Literal`, `Annotated`, `Between`,
     `RealBetween`) and stays on this object. Modules that splice the text
     import those names. A later `str` built from the text does not. `enum`
-    retains literal members when the annotation carries a `Literal` arm so
-    input coercion preserves explicit enum values.
+    retains literal members when the annotation carries a `Literal` arm, and
+    `is_union` marks `Literal[...] | Annotated[...]` unions so input coercion
+    preserves explicit enum values without re-parsing rendered text.
     """
 
     names: frozenset[str]
     enum: frozenset[object] | None
+    is_union: bool
 
     def __new__(
         cls,
         text: str,
         names: frozenset[str],
         enum: frozenset[object] | None = None,
+        *,
+        is_union: bool = False,
     ) -> RenderedAnnotation:
         rendered = str.__new__(cls, text)
         rendered.names = names
         rendered.enum = enum
+        rendered.is_union = is_union
         return rendered
 
 
@@ -313,6 +318,7 @@ def _render(domain: _PublicDomain) -> RenderedAnnotation:
             f"{literal} | {interval}",
             literal.names | interval.names,
             enum=domain.enum,
+            is_union=True,
         )
     if domain.kind == "enum":
         assert domain.enum is not None
