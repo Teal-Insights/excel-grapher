@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.0.2 (2026-12-15)
+
+### Bug Fixes
+
+- **export**: Coerce empty strings to None on numeric inputs
+  ([`5cd1b96`](https://github.com/Teal-Insights/excel-grapher/commit/5cd1b963faaf5b0569a43937b3a06e3db2ab1ab6))
+
+- **export**: Refine numeric empty-string coercion for enums, value maps, and auto reads
+  ([`3f90ba9`](https://github.com/Teal-Insights/excel-grapher/commit/3f90ba9d12527a6547a4fb58609b28aeb22110cc))
+
+
 ## v25.0.1 (2026-12-14)
 
 ### Bug Fixes
