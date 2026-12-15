@@ -1339,10 +1339,77 @@ def _check_signature(series_id: str, annotation: str, extra: Sequence[str] = ())
     return f"def {name}(\n    {series_id}: {annotation},\n) -> {annotation}:"
 
 
+_NUMERIC_COERCE_DTYPES = frozenset({"float", "int", "number"})
+
+
 def _binding_dtype(series: BoundSeries) -> str:
     """Return the setter dtype used to coerce a public compute argument."""
     raw = series.dtype
     return {"str": "string", "integer": "int", "date": "datetime"}.get(raw, raw)
+
+
+def _active_domain_info(
+    domain: Mapping[str, Any] | None,
+    constraint: object | None,
+) -> tuple[object | None, bool, str | None]:
+    """Return `(enum, is_union, interval_kind)` for the enforced input domain.
+
+    When `constraint` is a `RenderedAnnotation`, `_input_check` validates
+    against it rather than `domain`, so `constraint` takes precedence here too.
+    """
+    if isinstance(constraint, RenderedAnnotation):
+        interval_kind: str | None = None
+        if "Between" in constraint.names:
+            interval_kind = "between"
+        elif "RealBetween" in constraint.names:
+            interval_kind = "real_between"
+        return constraint.enum, constraint.is_union, interval_kind
+    if domain is None:
+        return None, False, None
+    interval_kind = (
+        "between" if "between" in domain else "real_between" if "real_between" in domain else None
+    )
+    enum = domain.get("enum")
+    is_union = enum is not None and interval_kind is not None
+    return enum, is_union, interval_kind
+
+
+def _has_numeric_enum_member(enum: object) -> bool:
+    """Return whether an enum collection contains any non-bool `int` or `float`."""
+    if not isinstance(enum, (set, frozenset, list, tuple)):
+        return False
+    return any(isinstance(member, (int, float)) and not isinstance(member, bool) for member in enum)
+
+
+def _effective_coerce_dtype(
+    series: BoundSeries,
+    domain: Mapping[str, Any] | None,
+    constraint: object | None = None,
+    *,
+    has_value_map: bool = False,
+) -> str:
+    """Return the coercion dtype for `series` based on its public input domain.
+
+    Numeric coercion (`""` -> `None`, `int` -> `float`) is disabled (`"auto"`)
+    when the caller passes `input.value_map` keys or a pure non-numeric `enum`
+    whose binding omitted `dtype` (defaulting to `float`). Conversely,
+    `bind.read: "auto"` paired with a `between` / `real_between` interval uses
+    the interval's numeric dtype so empty-string cells still coerce to `None`.
+    """
+    dtype = _binding_dtype(series)
+    if has_value_map and dtype in _NUMERIC_COERCE_DTYPES:
+        return "auto"
+    enum, is_union, interval_kind = _active_domain_info(domain, constraint)
+    if (
+        dtype in _NUMERIC_COERCE_DTYPES
+        and enum is not None
+        and not is_union
+        and not _has_numeric_enum_member(enum)
+    ):
+        return "auto"
+    if dtype == "auto" and interval_kind is not None:
+        return "int" if interval_kind == "between" else "float"
+    return dtype
 
 
 def _coerce_enum_literal(
@@ -1357,21 +1424,12 @@ def _coerce_enum_literal(
     pass `enum=` on numeric dtypes when a member would otherwise be rewritten
     (`""` on any numeric dtype, or `int` on `float`).
     """
-    is_union = (
-        domain is not None
-        and "enum" in domain
-        and ("between" in domain or "real_between" in domain)
-    )
-    enum: object | None = domain["enum"] if domain is not None and "enum" in domain else None
-    if enum is None and isinstance(constraint, RenderedAnnotation) and constraint.enum is not None:
-        enum = constraint.enum
-        if " | " in constraint:
-            is_union = True
+    enum, is_union, _interval_kind = _active_domain_info(domain, constraint)
     if not isinstance(enum, (set, frozenset, list, tuple)):
         return None
     if is_union:
         return _python_literal(enum)
-    if dtype not in {"float", "int", "number"}:
+    if dtype not in _NUMERIC_COERCE_DTYPES:
         return None
     if any(
         (isinstance(member, str) and member == "") or (dtype == "float" and type(member) is int)
@@ -1387,9 +1445,16 @@ def _coerce_input_lines(
     quoted_id: str,
     measure_domain: Mapping[str, Any] | None,
     constraint: object | None = None,
+    *,
+    has_value_map: bool = False,
 ) -> list[str]:
     """Emit dtype coercion, preserving explicit enum members."""
-    dtype = _binding_dtype(series)
+    dtype = _effective_coerce_dtype(
+        series,
+        measure_domain,
+        constraint,
+        has_value_map=has_value_map,
+    )
     dtype_lit = _python_literal(dtype)
     enum_literal = _coerce_enum_literal(dtype, measure_domain, constraint)
     if enum_literal is None:
@@ -1455,8 +1520,18 @@ def _input_check(
         required = ""
     measure_domain = measure_domain_from_series(series.raw)
     element = _constraint_element(series, domains)
+    mapping = input_value_map_from_series(series.raw)
     used.add("coerce_input_measure")
-    lines.extend(_coerce_input_lines(series, series_id, quoted_id, measure_domain, element))
+    lines.extend(
+        _coerce_input_lines(
+            series,
+            series_id,
+            quoted_id,
+            measure_domain,
+            element,
+            has_value_map=mapping is not None,
+        )
+    )
     if element is not None:
         used.add("require_annotated_domain")
         element = splices.annotation(element)
@@ -1501,7 +1576,6 @@ def _input_check(
             lines.append(
                 f"        require_input_domain({series_id}[coordinate], {domain_literal}, series_id={quoted_id} + repr(coordinate))"
             )
-    mapping = input_value_map_from_series(series.raw)
     if mapping is not None:
         used.add("apply_input_value_map")
         lines.append(
