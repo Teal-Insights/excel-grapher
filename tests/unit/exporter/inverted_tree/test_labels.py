@@ -866,3 +866,345 @@ def test_pruned_constant_only_header_does_not_emit_unused_data_import(tmp_path: 
         check=False,
     )
     assert res.returncode == 0, res.stdout + res.stderr
+
+
+def _data_cell_series_entry(
+    series_id: str,
+    data_range: str,
+    *,
+    direction: str = "output",
+    dtype: str = "int",
+    key_concept: str = "TIME_PERIOD",
+    key_read: str = "int",
+    input_mode: str | None = None,
+) -> dict[str, Any]:
+    entry = series_entry(
+        series_id,
+        data_range,
+        layout="series",
+        direction=direction,
+        dtype=dtype,
+    )
+    entry["structure"]["dimensions"] = [
+        {
+            "id": key_concept,
+            "concept": key_concept,
+            "role": "key",
+            "scope": "cell",
+            "bind": {"kind": "data_cell", "read": key_read},
+        }
+    ]
+    entry["key"] = [key_concept]
+    if input_mode is not None:
+        entry["input"] = {"mode": input_mode}
+    return entry
+
+
+def test_data_cell_formula_output_relabels_and_dedups_int_axis_with_column_header(
+    tmp_path: Path,
+) -> None:
+    """Formula-driven `data_cell` output shares a dynamic int axis with `column_header`."""
+    wb = write_workbook(
+        tmp_path / "data_cell_years.xlsx",
+        {
+            "Sheet1": {
+                "A1": 2024,
+                "B1": "=A1",
+                "C1": "=B1+1",
+                "D1": "=C1+1",
+                "B2": "=B1*10",
+                "C2": "=C1*10",
+                "D2": "=D1*10",
+            }
+        },
+        cached_values={
+            "Sheet1": {
+                "B1": 2024,
+                "C1": 2025,
+                "D1": 2026,
+                "B2": 20240,
+                "C2": 20250,
+                "D2": 20260,
+            }
+        },
+    )
+    bindings = bindings_document(
+        series_entry("base_year", "Sheet1!A1", layout="scalar", direction="input", dtype="int"),
+        _data_cell_series_entry("year_headers", "Sheet1!B1:D1", direction="output", dtype="int"),
+        series_entry(
+            "values_by_year",
+            "Sheet1!B2:D2",
+            layout="series",
+            direction="output",
+            dtype="float",
+            header_row=1,
+            key_read="int",
+        ),
+        schema_version="1.22.0",
+    )
+    catalog, _deps, _graph, plan = _build_plan(
+        wb, bindings, targets=["Sheet1!B1:D1", "Sheet1!B2:D2"]
+    )
+    assert plan.has_dynamic_labels
+    assert not plan.is_staged
+    assert "year_headers" in plan.series
+    assert "values_by_year" in plan.series
+    # Same int cells -> single deduplicated DynamicAxisPlan.
+    assert (
+        plan.series["year_headers"].dynamic_axes["TIME_PERIOD"]
+        == plan.series["values_by_year"].dynamic_axes["TIME_PERIOD"]
+    )
+    assert len(plan.axes) == 1
+
+    labels_mod = _load_labels_pkg(tmp_path, "lbl_data_cell_int", emit_labels_module(plan, catalog))
+    axis_id = plan.series["year_headers"].dynamic_axes["TIME_PERIOD"]
+    assert labels_mod.evaluate_axes({"base_year": 2025}, (axis_id,))[axis_id] == labels_mod.Axis(
+        "TIME_PERIOD", (2025, 2026, 2027), int
+    )
+
+
+def test_data_cell_string_labels_preserve_whitespace_matching_resolve(tmp_path: Path) -> None:
+    """`data_cell` string dimensions do not strip whitespace, matching `resolve.py`."""
+    wb = write_workbook(
+        tmp_path / "data_cell_str.xlsx",
+        {
+            "START": {"A1": "en"},
+            "Out": {
+                "A1": '=IF(START!$A$1="en", " Base metal ", " Métal de base ")',
+                "A2": '=IF(START!$A$1="en", " Energy ", " Énergie ")',
+                "B1": "=10",
+                "B2": "=20",
+            },
+        },
+        cached_values={
+            "Out": {"A1": " Base metal ", "A2": " Energy ", "B1": 10, "B2": 20},
+        },
+    )
+    bindings = bindings_document(
+        series_entry(
+            "lang",
+            "START!A1",
+            layout="scalar",
+            direction="input",
+            dtype="string",
+            domain={"enum": ["en", "fr"]},
+        ),
+        _data_cell_series_entry(
+            "labels_col",
+            "Out!A1:A2",
+            direction="output",
+            dtype="string",
+            key_concept="LABEL",
+            key_read="string",
+        ),
+        series_entry(
+            "vals_col",
+            "Out!B1:B2",
+            layout="series",
+            direction="output",
+            label_column="A",
+            key_concept="LABEL",
+            key_read="string",
+        ),
+        schema_version="1.22.0",
+    )
+    bindings["concept_scheme"]["concepts"].append({"id": "LABEL", "dtype": "string"})
+    catalog, _deps, _graph, plan = _build_plan(wb, bindings, targets=["Out!A1:A2", "Out!B1:B2"])
+    assert "labels_col" in plan.series
+    assert "vals_col" in plan.series
+    # `data_cell` uses normalize="none", while `row_label` defaults to normalize="strip".
+    lbl_axis_id = plan.series["labels_col"].dynamic_axes["LABEL"]
+    val_axis_id = plan.series["vals_col"].dynamic_axes["LABEL"]
+    assert lbl_axis_id != val_axis_id
+
+    labels_mod = _load_labels_pkg(tmp_path, "lbl_data_cell_str", emit_labels_module(plan, catalog))
+    en = labels_mod.evaluate_axes({"lang": "en"}, (lbl_axis_id, val_axis_id))
+    assert en[lbl_axis_id] == labels_mod.Axis("LABEL", (" Base metal ", " Energy "), str)
+    assert en[val_axis_id] == labels_mod.Axis("LABEL", ("Base metal", "Energy"), str)
+    fr = labels_mod.evaluate_axes({"lang": "fr"}, (lbl_axis_id, val_axis_id))
+    assert fr[lbl_axis_id] == labels_mod.Axis("LABEL", (" Métal de base ", " Énergie "), str)
+    assert fr[val_axis_id] == labels_mod.Axis("LABEL", ("Métal de base", "Énergie"), str)
+
+
+def test_data_cell_constant_only_output_stays_static(tmp_path: Path) -> None:
+    """`data_cell` formulas driven only by literals/constants fold to static."""
+    wb = write_workbook(
+        tmp_path / "data_cell_static.xlsx",
+        {
+            "Sheet1": {
+                "A1": 2024,
+                "B1": "=A1",
+                "C1": "=B1+1",
+            }
+        },
+        cached_values={"Sheet1": {"B1": 2024, "C1": 2025}},
+    )
+    bindings = bindings_document(
+        series_entry("seed", "Sheet1!A1", layout="scalar", direction="constant", dtype="int"),
+        _data_cell_series_entry("years", "Sheet1!B1:C1", direction="output", dtype="int"),
+        schema_version="1.22.0",
+    )
+    _catalog, _deps, _graph, plan = _build_plan(wb, bindings, targets=["Sheet1!B1:C1"])
+    assert not plan.has_dynamic_labels
+
+
+def test_data_cell_self_keyed_literal_input_stays_static_and_drives_dependents(
+    tmp_path: Path,
+) -> None:
+    """Self-keyed literal `data_cell` input stays static while other series referencing it relabel."""
+    wb = write_workbook(
+        tmp_path / "data_cell_self_input.xlsx",
+        {
+            "Inputs": {
+                "B1": "ColA",
+                "C1": "ColB",
+                "B2": 1.0,
+                "C2": 2.0,
+            },
+            "Outputs": {"A1": "=Inputs!B2+Inputs!C2"},
+        },
+    )
+    bindings = bindings_document(
+        _data_cell_series_entry(
+            "headers",
+            "Inputs!B1:C1",
+            direction="input",
+            dtype="string",
+            key_concept="COL",
+            key_read="string",
+        ),
+        series_entry(
+            "vals",
+            "Inputs!B2:C2",
+            layout="series",
+            direction="input",
+            header_row=1,
+            key_concept="COL",
+            key_read="string",
+        ),
+        series_entry("out", "Outputs!A1", layout="scalar", direction="output"),
+        schema_version="1.22.0",
+    )
+    bindings["concept_scheme"]["concepts"].append({"id": "COL", "dtype": "string"})
+    _catalog, _deps, _graph, plan = _build_plan(wb, bindings, targets=["Outputs!A1"])
+    assert plan.stage1_inputs == ("headers",)
+    assert "headers" not in plan.series
+    assert "vals" in plan.series
+
+
+def test_data_cell_override_input_on_formulas_fails_closed_with_cycle(tmp_path: Path) -> None:
+    """Self-keyed override input with `data_cell` formulas fails closed as a label cycle."""
+    wb = write_workbook(
+        tmp_path / "data_cell_ovr_cycle.xlsx",
+        {
+            "Inputs": {
+                "A1": 2024,
+                "B1": "=A1",
+                "C1": "=B1+1",
+            },
+            "Outputs": {"A1": "=Inputs!B1+Inputs!C1"},
+        },
+        cached_values={"Inputs": {"B1": 2024, "C1": 2025}},
+    )
+    bindings = bindings_document(
+        series_entry("seed", "Inputs!A1", layout="scalar", direction="input", dtype="int"),
+        _data_cell_series_entry(
+            "ovr_years",
+            "Inputs!B1:C1",
+            direction="input",
+            dtype="int",
+            input_mode="override",
+        ),
+        series_entry("out", "Outputs!A1", layout="scalar", direction="output"),
+        schema_version="1.22.0",
+    )
+    with pytest.raises(InvertedTreeExportError, match="cycle"):
+        _build_plan(wb, bindings, targets=["Outputs!A1"])
+
+
+def test_data_cell_off_graph_plain_input_with_stored_formula_stays_static_for_self(
+    tmp_path: Path,
+) -> None:
+    """Plain non-override `data_cell` input with stored formulas stays static for itself."""
+    wb = write_workbook(
+        tmp_path / "data_cell_plain_formula_input.xlsx",
+        {
+            "Inputs": {
+                "A1": 2024,
+                "B1": "=A1",
+                "C1": "=B1+1",
+                "B2": 10.0,
+                "C2": 20.0,
+            },
+            "Outputs": {"A1": "=Inputs!B2+Inputs!C2"},
+        },
+        cached_values={"Inputs": {"B1": 2024, "C1": 2025}},
+    )
+    bindings = bindings_document(
+        _data_cell_series_entry("headers", "Inputs!B1:C1", direction="input", dtype="int"),
+        series_entry(
+            "vals",
+            "Inputs!B2:C2",
+            layout="series",
+            direction="input",
+            header_row=1,
+            key_read="int",
+        ),
+        series_entry("out", "Outputs!A1", layout="scalar", direction="output"),
+        schema_version="1.22.0",
+    )
+    _catalog, _deps, _graph, plan = _build_plan(wb, bindings, targets=["Outputs!A1"])
+    assert plan.stage1_inputs == ("headers",)
+    assert "headers" not in plan.series
+    assert "vals" in plan.series
+
+
+def test_data_cell_output_driven_by_stage2_input_includes_stage1_driver(tmp_path: Path) -> None:
+    """`data_cell` output depending on a Stage-2 input surfaces the Stage-1 driver."""
+    wb = write_workbook(
+        tmp_path / "data_cell_stage2_drv.xlsx",
+        {
+            "Inputs": {
+                "A1": 2024,
+                "B1": "=A1",
+                "C1": "=B1+1",
+                "B2": 10,
+                "C2": 20,
+            },
+            "Outputs": {
+                "B1": "=Inputs!B2*2",
+                "C1": "=Inputs!C2*2",
+            },
+        },
+        cached_values={
+            "Inputs": {"B1": 2024, "C1": 2025},
+            "Outputs": {"B1": 20, "C1": 40},
+        },
+    )
+    bindings = bindings_document(
+        series_entry("base_year", "Inputs!A1", layout="scalar", direction="input", dtype="int"),
+        series_entry(
+            "rates",
+            "Inputs!B2:C2",
+            layout="series",
+            direction="input",
+            dtype="int",
+            header_row=1,
+            key_read="int",
+        ),
+        _data_cell_series_entry(
+            "buckets",
+            "Outputs!B1:C1",
+            direction="output",
+            dtype="int",
+            key_concept="BUCKET",
+            key_read="int",
+        ),
+        schema_version="1.22.0",
+    )
+    bindings["concept_scheme"]["concepts"].append({"id": "BUCKET", "dtype": "int"})
+    catalog, deps, _graph, plan = _build_plan(wb, bindings, targets=["Outputs!B1:C1"])
+    assert plan.stage1_inputs == ("base_year",)
+    assert plan.stage1_inputs_for_output("buckets", catalog, deps) == ("base_year",)
+    assert plan.all_inputs_for_output("buckets", catalog, deps) == ("base_year", "rates")
+    assert "buckets" in plan.series

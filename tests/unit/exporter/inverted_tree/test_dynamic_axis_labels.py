@@ -292,3 +292,150 @@ def test_self_referential_label_cycle_fails_closed(tmp_path: Path) -> None:
     )
     with pytest.raises(InvertedTreeExportError, match="cycle"):
         generate_inverted(wb, doc)
+
+
+def test_data_cell_output_relabels_end_to_end_matching_column_header(tmp_path: Path) -> None:
+    """Issue #1102 MCVE: `bind.kind: data_cell` output relabels alongside `column_header`."""
+    wb = write_workbook(
+        tmp_path / "issue_1102.xlsx",
+        {
+            "Sheet1": {
+                "A1": 2024,
+                "B1": "=A1",
+                "C1": "=B1+1",
+                "D1": "=C1+1",
+                "B2": "=B1*10",
+                "C2": "=C1*10",
+                "D2": "=D1*10",
+            }
+        },
+        cached_values={
+            "Sheet1": {
+                "B1": 2024,
+                "C1": 2025,
+                "D1": 2026,
+                "B2": 20240,
+                "C2": 20250,
+                "D2": 20260,
+            }
+        },
+    )
+    year_headers = series_entry(
+        "year_headers",
+        "Sheet1!B1:D1",
+        layout="series",
+        direction="output",
+        dtype="int",
+    )
+    year_headers["structure"]["dimensions"] = [
+        {
+            "id": "TIME_PERIOD",
+            "concept": "TIME_PERIOD",
+            "role": "key",
+            "scope": "cell",
+            "bind": {"kind": "data_cell", "read": "int"},
+        }
+    ]
+    year_headers["key"] = ["TIME_PERIOD"]
+    doc = bindings_document(
+        series_entry(
+            "base_year",
+            "Sheet1!A1",
+            layout="scalar",
+            direction="input",
+            dtype="int",
+            domain={"between": {"min": 2000, "max": 2100}},
+        ),
+        year_headers,
+        series_entry(
+            "values_by_year",
+            "Sheet1!B2:D2",
+            layout="series",
+            direction="output",
+            dtype="float",
+            header_row=1,
+            key_read="int",
+        ),
+        schema_version="1.22.0",
+    )
+    modules = generate_inverted(wb, doc)
+    pkg = load_package(modules, tmp_path, name="issue_1102_pkg")
+
+    vals = pkg.compute_values_by_year(pkg.ValuesByYearInputs.from_defaults(base_year=2025))
+    hdrs = pkg.compute_year_headers(pkg.YearHeadersInputs.from_defaults(base_year=2025))
+
+    assert vals.domain.axis("TIME_PERIOD").keys == (2025, 2026, 2027)
+    assert list(vals.items()) == [((2025,), 20250.0), ((2026,), 20260.0), ((2027,), 20270.0)]
+    assert hdrs.domain.axis("TIME_PERIOD").keys == (2025, 2026, 2027)
+    assert list(hdrs.items()) == [((2025,), 2025), ((2026,), 2026), ((2027,), 2027)]
+
+    model = pkg.Model.from_defaults(base_year=2025)
+    assert model.year_headers.domain.axis("TIME_PERIOD").keys == (2025, 2026, 2027)
+    assert dict(model.cells("year_headers")) == {
+        (2025,): "Sheet1!B1",
+        (2026,): "Sheet1!C1",
+        (2027,): "Sheet1!D1",
+    }
+
+
+def test_data_cell_output_driven_by_stage2_input_end_to_end(tmp_path: Path) -> None:
+    """`data_cell` output driven by a dynamically-labelled Stage-2 input relabels end to end."""
+    wb = write_workbook(
+        tmp_path / "data_cell_stage2_e2e.xlsx",
+        {
+            "Inputs": {
+                "A1": 2024,
+                "B1": "=A1",
+                "C1": "=B1+1",
+                "B2": 10,
+                "C2": 20,
+            },
+            "Outputs": {
+                "B1": "=Inputs!B2*2",
+                "C1": "=Inputs!C2*2",
+            },
+        },
+        cached_values={
+            "Inputs": {"B1": 2024, "C1": 2025},
+            "Outputs": {"B1": 20, "C1": 40},
+        },
+    )
+    buckets = series_entry(
+        "buckets",
+        "Outputs!B1:C1",
+        layout="series",
+        direction="output",
+        dtype="int",
+    )
+    buckets["structure"]["dimensions"] = [
+        {
+            "id": "BUCKET",
+            "concept": "BUCKET",
+            "role": "key",
+            "scope": "cell",
+            "bind": {"kind": "data_cell", "read": "int"},
+        }
+    ]
+    buckets["key"] = ["BUCKET"]
+    doc = bindings_document(
+        series_entry("base_year", "Inputs!A1", layout="scalar", direction="input", dtype="int"),
+        series_entry(
+            "rates",
+            "Inputs!B2:C2",
+            layout="series",
+            direction="input",
+            dtype="int",
+            header_row=1,
+            key_read="int",
+        ),
+        buckets,
+        schema_version="1.22.0",
+    )
+    doc["concept_scheme"]["concepts"].append({"id": "BUCKET", "dtype": "int"})
+    pkg = load_package(generate_inverted(wb, doc), tmp_path, name="data_cell_stage2_pkg")
+
+    stage = pkg.BucketsInputs.stage(base_year=2025)
+    rates = stage.specs.rates.with_values((15, 30))
+    res = pkg.compute_buckets(stage.bind(rates=rates))
+    assert res.domain.axis("BUCKET").keys == (30, 60)
+    assert list(res.items()) == [((30,), 30), ((60,), 60)]

@@ -1,6 +1,6 @@
 """Cell-level dynamic label planning, stratification, and standalone emission.
 
-Bound dimension label cells (`column_header`, `row_label`, `cell`) are
+Bound dimension label cells (`column_header`, `row_label`, `cell`, `data_cell`) are
 classified against the workbook dependency graph:
 
 * Literal cells and formula cells whose leaf closure contains zero bound
@@ -64,7 +64,7 @@ if TYPE_CHECKING:
     from excel_grapher.grapher.graph import DependencyGraph
     from excel_grapher.series_bindings.types import WorkbookSeriesBindings
 
-_LABEL_BIND_KINDS = frozenset({"column_header", "row_label", "cell"})
+_LABEL_BIND_KINDS = frozenset({"column_header", "row_label", "cell", "data_cell"})
 
 _BINARY_HELPERS: dict[str, str] = {
     "+": "xl_add",
@@ -198,10 +198,12 @@ class LabelPlan:
     ) -> tuple[str, ...]:
         """Minimal Stage-1 inputs required to materialize inputs of `output_id`."""
         leaves = leaf_closure(output_id, catalog=catalog, deps=dict(deps))
+        needed = {sid for sid in leaves if catalog.get(sid).direction == "input"}
+        out_plan = self.series.get(output_id)
+        if out_plan is not None:
+            needed.update(out_plan.driver_input_ids)
         stage1_set: set[str] = set()
-        for sid in leaves:
-            if catalog.get(sid).direction != "input":
-                continue
+        for sid in needed:
             plan = self.series.get(sid)
             if plan is not None:
                 stage1_set.update(plan.driver_input_ids)
@@ -216,13 +218,13 @@ class LabelPlan:
         """All inputs required for `output_id`: value leaves + input/output label drivers."""
         leaves = leaf_closure(output_id, catalog=catalog, deps=dict(deps))
         needed: set[str] = {sid for sid in leaves if catalog.get(sid).direction == "input"}
+        out_plan = self.series.get(output_id)
+        if out_plan is not None:
+            needed.update(out_plan.driver_input_ids)
         for sid in list(needed):
             plan = self.series.get(sid)
             if plan is not None:
                 needed.update(plan.driver_input_ids)
-        out_plan = self.series.get(output_id)
-        if out_plan is not None:
-            needed.update(out_plan.driver_input_ids)
         return tuple(sid for sid in catalog.order if sid in needed)
 
 
@@ -317,7 +319,11 @@ def _series_axis_sources(
                 else:
                     first_cell_for_key[key] = as_canonical(sources[0])
             per_key = tuple(first_cell_for_key.get(key) for key in axis.keys)
-            normalize = str(bind_dict.get("normalize", "strip"))
+            normalize = (
+                "none"
+                if bind_dict.get("kind") == "data_cell"
+                else str(bind_dict.get("normalize", "strip"))
+            )
             result[(series.series_id, field_name)] = (normalize, per_key)
     finally:
         if fill_reader is not None:
@@ -641,7 +647,7 @@ def plan_labels(
             continue
         series_dyn: dict[str, str] = {}
         series_drivers: set[str] = set()
-        series_cells = set(series.cells)
+        series_cells = set(series.cells if series.authored_cells is None else series.authored_cells)
         for axis in series.tensor_domain.axes:
             entry = axis_sources.get((series.series_id, axis.name))
             if entry is None:
@@ -655,7 +661,7 @@ def plan_labels(
                     addr is not None
                     and addr in inputs_of
                     and inputs_of[addr]
-                    and (addr in seen_formula_addrs or addr not in series_cells)
+                    and (addr in cell_formulas or addr not in series_cells)
                 ):
                     sources.append(("cell", str(addr)))
                     axis_drivers.update(inputs_of[addr])
@@ -665,7 +671,8 @@ def plan_labels(
             if not has_dynamic:
                 continue
             sources_tuple = tuple(sources)
-            dedup_key = (axis.name, axis.key_type, normalize, sources_tuple)
+            dedup_normalize = "" if axis.key_type is int else normalize
+            dedup_key = (axis.name, axis.key_type, dedup_normalize, sources_tuple)
             axis_plan = axes_by_key.get(dedup_key)
             if axis_plan is None:
                 axis_id = alloc_axis_id(axis.name)
