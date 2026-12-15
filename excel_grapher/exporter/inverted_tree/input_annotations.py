@@ -45,14 +45,23 @@ class RenderedAnnotation(str):
 
     `names` is chosen with the kind (`Literal`, `Annotated`, `Between`,
     `RealBetween`) and stays on this object. Modules that splice the text
-    import those names. A later `str` built from the text does not.
+    import those names. A later `str` built from the text does not. `enum`
+    retains literal members when the annotation carries a `Literal` arm so
+    input coercion preserves explicit enum values.
     """
 
     names: frozenset[str]
+    enum: frozenset[object] | None
 
-    def __new__(cls, text: str, names: frozenset[str]) -> RenderedAnnotation:
+    def __new__(
+        cls,
+        text: str,
+        names: frozenset[str],
+        enum: frozenset[object] | None = None,
+    ) -> RenderedAnnotation:
         rendered = str.__new__(cls, text)
         rendered.names = names
+        rendered.enum = enum
         return rendered
 
 
@@ -300,11 +309,15 @@ def _render(domain: _PublicDomain) -> RenderedAnnotation:
         interval = _render(
             _PublicDomain(domain.interval_kind, minimum=domain.minimum, maximum=domain.maximum)
         )
-        return RenderedAnnotation(f"{literal} | {interval}", literal.names | interval.names)
+        return RenderedAnnotation(
+            f"{literal} | {interval}",
+            literal.names | interval.names,
+            enum=domain.enum,
+        )
     if domain.kind == "enum":
         assert domain.enum is not None
         members = ", ".join(_render_member(value) for value in _sorted_members(domain.enum))
-        return RenderedAnnotation(f"Literal[{members}]", frozenset({"Literal"}))
+        return RenderedAnnotation(f"Literal[{members}]", frozenset({"Literal"}), enum=domain.enum)
     if domain.kind == "between":
         return RenderedAnnotation(
             "Annotated[int, Between("

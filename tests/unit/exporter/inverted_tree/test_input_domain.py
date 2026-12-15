@@ -458,3 +458,155 @@ def test_compute_series_float_coerces_int_members(tmp_path: Path) -> None:
     assert type(checked[2]) is float
     result = pkg.compute_out(pkg.OutInputs(rate=rate))
     assert (result[1], result[2]) == pytest.approx((0.0, 1.0))
+
+
+def test_empty_string_coerces_to_none_on_numeric_domains_and_rejects_nonempty_text(
+    tmp_path: Path,
+) -> None:
+    """Issue 1100: empty string is coerced to None on numeric interval domains."""
+    from excel_grapher.grapher.dynamic_refs import DynamicRefConfig
+
+    workbook = write_workbook(
+        tmp_path / "bounds.xlsx",
+        {
+            "Inputs": {"A1": 0.5, "B1": 5, "C1": "On"},
+            "Outputs": {
+                "A1": "=SUM(Inputs!A1)",
+                "B1": "=SUM(Inputs!B1)",
+                "C1": '=IF(Inputs!C1="On", 1, 0)',
+            },
+        },
+    )
+    document = bindings_document(
+        series_entry(
+            "rate",
+            "Inputs!A1",
+            layout="scalar",
+            direction="input",
+            dtype="float",
+            domain={"real_between": {"min": 0, "max": 1}},
+        ),
+        series_entry(
+            "years",
+            "Inputs!B1",
+            layout="scalar",
+            direction="input",
+            dtype="int",
+            domain={"between": {"min": 0, "max": 10}},
+        ),
+        series_entry(
+            "flag",
+            "Inputs!C1",
+            layout="scalar",
+            direction="input",
+            dtype="string",
+            domain={"enum": ["On", "Off"]},
+        ),
+        series_entry("rate_out", "Outputs!A1", layout="scalar", direction="output", dtype="float"),
+        series_entry("years_out", "Outputs!B1", layout="scalar", direction="output", dtype="int"),
+        series_entry("flag_out", "Outputs!C1", layout="scalar", direction="output", dtype="int"),
+        schema_version="1.22.0",
+    )
+    bindings = validate_bindings_document(document)
+    for suffix, dynamic_refs in (
+        ("dict", None),
+        ("annotated", DynamicRefConfig.from_bindings(bindings, workbook)),
+    ):
+        pkg = load_package(
+            generate_inverted(workbook, document, dynamic_refs=dynamic_refs),
+            tmp_path,
+            name=f"empty_str_domain_{suffix}",
+        )
+        rate_inputs = pkg.RateOutInputs(rate="")
+        assert rate_inputs.rate is None
+        assert pkg.compute_rate_out(rate_inputs) == 0.0
+        years_inputs = pkg.YearsOutInputs(years="")
+        assert years_inputs.years is None
+        assert pkg.compute_years_out(years_inputs) == 0
+        with pytest.raises(
+            ValueError, match=r"rate has type str; real_between requires int or float"
+        ):
+            pkg.RateOutInputs(rate="abc")
+        with pytest.raises(
+            ValueError, match=r"rate has type str; real_between requires int or float"
+        ):
+            pkg.RateOutInputs(rate=" ")
+        with pytest.raises(ValueError, match=r"years has type str; between requires int"):
+            pkg.YearsOutInputs(years="abc")
+        with pytest.raises(ValueError, match=r"flag out of domain"):
+            pkg.FlagOutInputs(flag="")
+
+
+def test_empty_string_enum_member_is_preserved_on_numeric_domain(tmp_path: Path) -> None:
+    """When `""` is explicitly declared in a numeric enum/union domain, keep `""`."""
+    from excel_grapher.grapher.dynamic_refs import DynamicRefConfig
+
+    workbook = write_workbook(
+        tmp_path / "empty_enum.xlsx",
+        {
+            "Inputs": {"A1": 0.5, "B1": "n.a."},
+            "Outputs": {
+                "A1": "=IF(ISNUMBER(Inputs!A1), Inputs!A1, -1)",
+                "B1": "=IF(ISNUMBER(Inputs!B1), Inputs!B1, -1)",
+            },
+        },
+    )
+    document = bindings_document(
+        series_entry(
+            "union_rate",
+            "Inputs!A1",
+            layout="scalar",
+            direction="input",
+            dtype="float",
+            domain={"enum": ["", "n.a."], "real_between": {"min": 0.0, "max": 1.0}},
+        ),
+        series_entry(
+            "pure_enum_rate",
+            "Inputs!B1",
+            layout="scalar",
+            direction="input",
+            dtype="float",
+            domain={"enum": ["", "n.a."]},
+        ),
+        series_entry("out_a", "Outputs!A1", layout="scalar", direction="output", dtype="float"),
+        series_entry("out_b", "Outputs!B1", layout="scalar", direction="output", dtype="float"),
+        schema_version="1.22.0",
+    )
+    bindings = validate_bindings_document(document)
+    pkg = load_package(
+        generate_inverted(
+            workbook,
+            document,
+            dynamic_refs=DynamicRefConfig.from_bindings(bindings, workbook),
+        ),
+        tmp_path,
+        name="empty_enum_preserved",
+    )
+    assert pkg.OutAInputs(union_rate="").union_rate == ""
+    assert pkg.OutBInputs(pure_enum_rate="").pure_enum_rate == ""
+    assert pkg.compute_out_a(pkg.OutAInputs(union_rate="")) == -1.0
+    assert pkg.compute_out_b(pkg.OutBInputs(pure_enum_rate="")) == -1.0
+
+    # Constraint-only union (`cell_type_env` without `input.domain` in bindings).
+    from typing import Annotated, Literal
+
+    from excel_grapher.core.cell_types import RealBetween
+
+    constraint_doc = bindings_document(
+        series_entry("union_rate", "Inputs!A1", layout="scalar", direction="input", dtype="float"),
+        series_entry("out_a", "Outputs!A1", layout="scalar", direction="output", dtype="float"),
+        schema_version="1.22.0",
+    )
+    constraint_pkg = load_package(
+        generate_inverted(
+            workbook,
+            constraint_doc,
+            dynamic_refs=DynamicRefConfig.from_constraints(
+                {"Inputs!A1": Literal["", "n.a."] | Annotated[float, RealBetween(0.0, 1.0)]}
+            ),
+        ),
+        tmp_path,
+        name="empty_constraint_preserved",
+    )
+    assert constraint_pkg.OutAInputs(union_rate="").union_rate == ""
+    assert constraint_pkg.compute_out_a(constraint_pkg.OutAInputs(union_rate="")) == -1.0

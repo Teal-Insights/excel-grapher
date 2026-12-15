@@ -615,3 +615,28 @@ def test_coerce_input_measure_float_rewrites_int() -> None:
     assert coerce_input_measure((0, 1), dtype="float", series_id="share") == (0.0, 1.0)
     assert coerce_input_measure(0, dtype="int", series_id="years") == 0
     assert coerce_input_measure(0.0, dtype="int", series_id="years") == 0.0
+
+
+def test_coerce_input_measure_empty_string_for_numeric_dtypes() -> None:
+    """Empty string coerces to None on numeric dtypes unless declared in enum (#1100)."""
+    assert coerce_input_measure("", dtype="float", series_id="rate") is None
+    assert coerce_input_measure("", dtype="int", series_id="years") is None
+    assert coerce_input_measure("", dtype="number", series_id="amount") is None
+    assert coerce_input_measure(("", 1, None), dtype="float", series_id="rate") == (
+        None,
+        1.0,
+        None,
+    )
+    assert (
+        coerce_input_measure("", dtype="float", series_id="rate", enum=frozenset({"n.a."})) is None
+    )
+    assert (
+        coerce_input_measure("", dtype="float", series_id="rate", enum=frozenset({"", "n.a."}))
+        == ""
+    )
+    assert coerce_input_measure("", dtype="int", series_id="years", enum=frozenset({"", 0})) == ""
+    assert coerce_input_measure("", dtype="string", series_id="label") == ""
+    assert coerce_input_measure("", dtype="bool", series_id="flag") == ""
+    assert coerce_input_measure("", dtype="datetime", series_id="as_of") == ""
+    assert coerce_input_measure("abc", dtype="float", series_id="rate") == "abc"
+    assert coerce_input_measure(" ", dtype="float", series_id="rate") == " "

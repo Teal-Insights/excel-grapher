@@ -402,14 +402,21 @@ def _reject_out_of_domain(
         )
 
 
-def _coerce_one(value: object, dtype: str, enum: object | None = None) -> object:
-    """Rewrite `int` to `float` when `dtype` is `float`, keeping enum members.
+_NUMERIC_MEASURE_DTYPES = frozenset({"float", "int", "number"})
 
-    A value that is already a member of `enum` is returned unchanged so a
-    later type-strict domain check still sees the caller's type.
+
+def _coerce_one(value: object, dtype: str, enum: object | None = None) -> object:
+    """Apply safe scalar input coercions while preserving explicit enum members.
+
+    Rewrites `int` to `float` when `dtype` is `float`, and empty string `""` to
+    `None` for numeric dtypes (`float`, `int`, `number`). A value that is
+    already a member of `enum` is returned unchanged so a later type-strict
+    domain check still sees the caller's value and type.
     """
     if enum is not None and _enum_contains(value, enum):
         return value
+    if isinstance(value, str) and value == "" and dtype in _NUMERIC_MEASURE_DTYPES:
+        return None
     if dtype == "float" and not isinstance(value, bool) and isinstance(value, int):
         return float(value)
     return value
@@ -437,23 +444,26 @@ def coerce_input_measure(
 ) -> V:
     """Rewrite a public compute input using setter dtype rules.
 
-    `int` becomes `float` when `dtype` is `float`. Sequences and tensors are
-    rewritten memberwise. Other measure values (`str` error codes, bools,
-    `None`) pass through. `float` is never narrowed to `int`.
+    `int` becomes `float` when `dtype` is `float`, and empty string `""` becomes
+    `None` when `dtype` is numeric (`float`, `int`, or `number`) so empty-string
+    workbook cells behave like blanks on numeric inputs. Sequences and tensors
+    are rewritten memberwise. Other measure values (non-empty `str` values,
+    bools, `None`) pass through. `float` is never narrowed to `int`.
 
-    When `enum` is the literal arm of a union, members are returned unchanged.
-    A value that is not a member is coerced, then the domain check can still
-    accept it through the interval or through an enum member of the coerced type.
+    When `enum` is provided, members are returned unchanged (including `""` when
+    declared as an enum member). A value that is not a member is coerced, then
+    the domain check can still accept it through the interval or through an enum
+    member of the coerced type.
 
     Args:
         value: One measure, a catalog-order sequence, or a named tensor.
         dtype: Binding measure dtype (`float`, `int`, `number`, ...).
         series_id: Binding series id; reserved for type-error messages.
-        enum: Optional union enum. Members keep the caller's runtime type.
+        enum: Optional enum members that keep the caller's runtime value and type.
 
     Returns:
-        The value in the same shape and container type, possibly after a safe
-        `int` -> `float` coercion of its members.
+        The value in the same shape and container type, possibly after safe
+        `int` -> `float` or numeric `""` -> `None` coercion of its members.
     """
     return cast(V, _coerce_measure(value, dtype, enum))
 
