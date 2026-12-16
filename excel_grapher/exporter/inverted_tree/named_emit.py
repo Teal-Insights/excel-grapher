@@ -1282,10 +1282,63 @@ def _model_method_def(name: str, return_type: str) -> list[str]:
     ]
 
 
+def _raw_formula_attr(series_id: str) -> str:
+    """Private cached snapshot-coordinate property name for a dynamic formula series."""
+    return f"_{series_id}__raw"
+
+
+def _relabel_return_lines(series_id: str, value_expr: str) -> list[str]:
+    """Render `return labels.relabel_series_for(...)`, wrapping past 100 columns."""
+    one_line = (
+        f"        return labels.relabel_series_for("
+        f"{series_id!r}, {value_expr}, self._eval_axes_for({series_id!r}))"
+    )
+    if len(one_line) <= 100:
+        return [one_line]
+    return [
+        "        return labels.relabel_series_for(",
+        f"            {series_id!r},",
+        f"            {value_expr},",
+        f"            self._eval_axes_for({series_id!r}),",
+        "        )",
+    ]
+
+
+def _consumed_raw_formula_ids(
+    catalog: SeriesCatalog,
+    deps: Mapping[str, SeriesDeps],
+    scc_map: Mapping[str, tuple[str, ...]],
+    label_plan: LabelPlan | None,
+) -> frozenset[str]:
+    """Standalone retained dynamic formula series consumed by another formula series."""
+    if label_plan is None or not label_plan.has_dynamic_labels:
+        return frozenset()
+    retained = {series.series_id for series in _retained_formula_series(catalog)}
+    consumed: set[str] = set()
+    for series in _retained_formula_series(catalog):
+        sid = series.series_id
+        scc = scc_map.get(sid, (sid,))
+        params = (
+            scc_external_params(scc, deps, catalog.order) if len(scc) > 1 else deps[sid].param_ids
+        )
+        for param_id in params:
+            if param_id == sid or param_id not in retained:
+                continue
+            if len(scc_map.get(param_id, (param_id,))) > 1:
+                continue
+            param_series = catalog.get(param_id)
+            if not param_series.single_valued and label_plan.series_plan(param_id) is not None:
+                consumed.add(param_id)
+    return frozenset(consumed)
+
+
 def _argument_source(
     series_id: str,
     catalog: SeriesCatalog,
     label_plan: LabelPlan | None = None,
+    *,
+    scc_map: Mapping[str, tuple[str, ...]] | None = None,
+    raw_formula_ids: Collection[str] = (),
 ) -> str:
     series = catalog.get(series_id)
     if series.direction == "constant":
@@ -1295,6 +1348,12 @@ def _argument_source(
         and not series.single_valued
         and label_plan.series_plan(series_id) is not None
     ):
+        if series_id in raw_formula_ids:
+            return f"self.{_raw_formula_attr(series_id)}"
+        if scc_map is not None:
+            scc = scc_map.get(series_id, (series_id,))
+            if len(scc) > 1:
+                return f"self._{scan_function_name(scc)}.{series_id}"
         if series.direction == "input":
             return f"_to_internal_value({series_id!r}, self.{series_id}, self._specs.get({series_id!r}))"
         return f"_to_internal_value({series_id!r}, self.{series_id})"
@@ -1679,34 +1738,52 @@ def _model_attribute(
     catalog: SeriesCatalog,
     domains: Mapping[str, str] = _NO_DOMAINS,
     *,
+    scc_map: Mapping[str, tuple[str, ...]] | None = None,
+    raw_formula_ids: Collection[str] = (),
     label_plan: LabelPlan | None = None,
     splices: _Splices,
 ) -> list[str]:
     series_id = series.series_id
     call_args = [
-        f"{sid}={_argument_source(sid, catalog, label_plan)}" for sid in deps[series_id].param_ids
+        f"{sid}={_argument_source(sid, catalog, label_plan, scc_map=scc_map, raw_formula_ids=raw_formula_ids)}"
+        for sid in deps[series_id].param_ids
     ]
-    lines = [
-        "    @cached_property",
-        *_model_method_def(series_id, splices.annotation(_annotation(series, domains))),
-    ]
+    return_type = splices.annotation(_annotation(series, domains))
     has_dynamic = (
         not series.single_valued
         and label_plan is not None
         and label_plan.series_plan(series_id) is not None
     )
+    override_lines: list[str] = []
     if _is_override_series(series):
-        lines.append(f'        _override = getattr(self, "_{series_id}__override", data.UNSET)')
+        override_lines.append(
+            f'        _override = getattr(self, "_{series_id}__override", data.UNSET)'
+        )
         if has_dynamic:
-            lines.append(
+            override_lines.append(
                 f"        _override = _to_internal_value({series_id!r}, _override, self._specs.get({series_id!r}))"
             )
         call_args.append("_override=_override")
+    if has_dynamic and series_id in raw_formula_ids:
+        raw_attr = _raw_formula_attr(series_id)
+        return [
+            "    @cached_property",
+            *_model_method_def(raw_attr, return_type),
+            *override_lines,
+            *_model_return_call(f"internals.{series_id}", call_args),
+            "",
+            "    @cached_property",
+            *_model_method_def(series_id, return_type),
+            *_relabel_return_lines(series_id, f"self.{raw_attr}"),
+        ]
+    lines = [
+        "    @cached_property",
+        *_model_method_def(series_id, return_type),
+        *override_lines,
+    ]
     if has_dynamic:
         lines.extend(_model_assign_call("_result", f"internals.{series_id}", call_args))
-        lines.append(
-            f"        return labels.relabel_series_for({series_id!r}, _result, self._eval_axes_for({series_id!r}))"
-        )
+        lines.extend(_relabel_return_lines(series_id, "_result"))
     else:
         lines.extend(_model_return_call(f"internals.{series_id}", call_args))
     return lines
@@ -1718,12 +1795,17 @@ def _model_recurrence_group(
     catalog: SeriesCatalog,
     domains: Mapping[str, str] = _NO_DOMAINS,
     *,
+    scc_map: Mapping[str, tuple[str, ...]] | None = None,
+    raw_formula_ids: Collection[str] = (),
     label_plan: LabelPlan | None = None,
     splices: _Splices,
 ) -> list[str]:
     name = scan_function_name(scc)
     params = scc_external_params(scc, deps, catalog.order)
-    call_args = [f"{sid}={_argument_source(sid, catalog, label_plan)}" for sid in params]
+    call_args = [
+        f"{sid}={_argument_source(sid, catalog, label_plan, scc_map=scc_map, raw_formula_ids=raw_formula_ids)}"
+        for sid in params
+    ]
     lines = [
         "    @cached_property",
         *_model_method_def(f"_{name}", f"internals.{_result_type(scc)}"),
@@ -1736,17 +1818,17 @@ def _model_recurrence_group(
             and label_plan is not None
             and label_plan.series_plan(sid) is not None
         )
-        ret = (
-            f"        return labels.relabel_series_for({sid!r}, self._{name}.{sid}, self._eval_axes_for({sid!r}))"
+        ret_lines = (
+            _relabel_return_lines(sid, f"self._{name}.{sid}")
             if has_dynamic
-            else f"        return self._{name}.{sid}"
+            else [f"        return self._{name}.{sid}"]
         )
         lines.extend(
             [
                 "",
                 "    @cached_property",
                 *_model_method_def(sid, splices.annotation(_annotation(member, domains))),
-                ret,
+                *ret_lines,
             ]
         )
     return lines
@@ -2176,6 +2258,7 @@ def _model_class(
         )
     if plan.has_dynamic_labels:
         model.extend(emit_model_label_methods(override_ids))
+    raw_formula_ids = _consumed_raw_formula_ids(catalog, deps, scc_map, plan)
     emitted_groups: set[tuple[str, ...]] = set()
     for series in _retained_formula_series(catalog):
         scc = scc_map.get(series.series_id, (series.series_id,))
@@ -2188,12 +2271,28 @@ def _model_class(
             _refuse_override_recurrence(scc, catalog)
             model.extend(
                 _model_recurrence_group(
-                    scc, deps, catalog, domains, label_plan=plan, splices=splices
+                    scc,
+                    deps,
+                    catalog,
+                    domains,
+                    scc_map=scc_map,
+                    raw_formula_ids=raw_formula_ids,
+                    label_plan=plan,
+                    splices=splices,
                 )
             )
             continue
         model.extend(
-            _model_attribute(series, deps, catalog, domains, label_plan=plan, splices=splices)
+            _model_attribute(
+                series,
+                deps,
+                catalog,
+                domains,
+                scc_map=scc_map,
+                raw_formula_ids=raw_formula_ids,
+                label_plan=plan,
+                splices=splices,
+            )
         )
     return model
 

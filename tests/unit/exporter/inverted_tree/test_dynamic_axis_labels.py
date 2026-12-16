@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -439,3 +440,417 @@ def test_data_cell_output_driven_by_stage2_input_end_to_end(tmp_path: Path) -> N
     res = pkg.compute_buckets(stage.bind(rates=rates))
     assert res.domain.axis("BUCKET").keys == (30, 60)
     assert list(res.items()) == [((30,), 30), ((60,), 60)]
+
+
+def _slot_value_map_series(
+    series_id: str,
+    data_range: str,
+    *,
+    direction: str,
+    dtype: str,
+    domain: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    entry = series_entry(
+        series_id,
+        data_range,
+        layout="series",
+        direction=direction,
+        dtype=dtype,
+        domain=domain,
+    )
+    entry["structure"]["dimensions"] = [
+        {
+            "id": "SLOT",
+            "concept": "SLOT",
+            "role": "key",
+            "scope": "cell",
+            "bind": {
+                "kind": "value_map",
+                "values": {"first": "B", "second": "C"},
+                "read": "string",
+            },
+        }
+    ]
+    entry["key"] = ["SLOT"]
+    return entry
+
+
+def test_compute_with_dynamic_internal_series_does_not_require_unbound_label_driver(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #1105 MCVE: internal series dynamic axis does not break per-output compute_*."""
+    wb = write_workbook(
+        tmp_path / "issue_1105.xlsx",
+        {
+            "Sheet": {
+                "A1": 2024,
+                "B1": "=A1",
+                "C1": "=B1+1",
+                "B2": 10.0,
+                "C2": 20.0,
+                "B3": "=B2*2",
+                "C3": "=C2*2",
+                "B4": "=SUM(B3:C3)",
+            }
+        },
+        cached_values={"Sheet": {"B1": 2024, "C1": 2025}},
+    )
+    doc = bindings_document(
+        series_entry(
+            "driver_year",
+            "Sheet!A1",
+            layout="scalar",
+            direction="input",
+            dtype="int",
+            domain={"between": {"min": 2020, "max": 2030}},
+        ),
+        _slot_value_map_series(
+            "raw_values",
+            "Sheet!B2:C2",
+            direction="input",
+            dtype="float",
+            domain={"real_between": {"min": 0, "max": 1000}},
+        ),
+        _slot_value_map_series(
+            "year_headers",
+            "Sheet!B1:C1",
+            direction="internal",
+            dtype="int",
+        ),
+        series_entry(
+            "doubled",
+            "Sheet!B3:C3",
+            layout="series",
+            direction="internal",
+            dtype="float",
+            header_row=1,
+            key_read="int",
+        ),
+        series_entry(
+            "total_doubled",
+            "Sheet!B4",
+            layout="scalar",
+            direction="output",
+            dtype="float",
+        ),
+        schema_version="1.22.0",
+    )
+    doc["concept_scheme"]["concepts"].append({"id": "SLOT", "dtype": "string"})
+    modules = generate_inverted(wb, doc)
+    pkg = load_package(modules, tmp_path, name="issue_1105_pkg")
+
+    # Per-output Inputs excludes unrelated internal label driver `driver_year`.
+    assert set(pkg.TotalDoubledInputs.__dataclass_fields__) == {"raw_values"}
+    assert pkg.TotalDoubledInputs.STAGE1_INPUTS == ()
+
+    inputs = pkg.TotalDoubledInputs.from_defaults()
+    assert pkg.compute_total_doubled(inputs) == pytest.approx(60.0)
+
+    # Full Model still relabels the internal series and memoizes its raw evaluation.
+    calls = 0
+    real_doubled = pkg.internals.doubled
+
+    def counting_doubled(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return real_doubled(*args, **kwargs)
+
+    monkeypatch.setattr(pkg.internals, "doubled", counting_doubled)
+    model = pkg.Model.from_defaults(driver_year=2028)
+    assert model.total_doubled == pytest.approx(60.0)
+    assert calls == 1
+    assert model.doubled.domain.axis("TIME_PERIOD").keys == (2028, 2029)
+    assert list(model.doubled.items()) == [((2028,), 20.0), ((2029,), 40.0)]
+    assert calls == 1
+    assert dict(model.cells("doubled")) == {(2028,): "Sheet!B3", (2029,): "Sheet!C3"}
+
+    # Generated modules remain lint-clean.
+    pkg_dir = tmp_path / "issue_1105_pkg"
+    lint = subprocess.run(
+        [
+            "uv",
+            "run",
+            "--no-sync",
+            "ruff",
+            "check",
+            "--no-fix",
+            str(pkg_dir / "model.py"),
+            str(pkg_dir / "api.py"),
+            str(pkg_dir / "labels.py"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert lint.returncode == 0, lint.stdout + lint.stderr
+
+
+def test_compute_with_dynamic_recurrence_group_internal_does_not_require_unbound_driver(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Multi-series SCC intermediate with a dynamic axis does not break downstream compute_*."""
+    wb = write_workbook(
+        tmp_path / "issue_1105_scc.xlsx",
+        {
+            "Sheet": {
+                "A1": 2024,
+                "B1": "=A1",
+                "C1": "=B1+1",
+                "B2": 10.0,
+                "C2": 20.0,
+                # Mutual recurrence between row 3 (series_a) and row 4 (series_b):
+                "B3": "=B2",
+                "C3": "=B4+C2",
+                "B4": "=B3+1",
+                "C4": "=C3+1",
+                "B5": "=SUM(B3:C3)",
+            }
+        },
+        cached_values={"Sheet": {"B1": 2024, "C1": 2025}},
+    )
+    doc = bindings_document(
+        series_entry("driver_year", "Sheet!A1", layout="scalar", direction="input", dtype="int"),
+        _slot_value_map_series("raw_values", "Sheet!B2:C2", direction="input", dtype="float"),
+        series_entry(
+            "series_a",
+            "Sheet!B3:C3",
+            layout="series",
+            direction="internal",
+            dtype="float",
+            header_row=1,
+            key_read="int",
+        ),
+        series_entry(
+            "series_b",
+            "Sheet!B4:C4",
+            layout="series",
+            direction="internal",
+            dtype="float",
+            header_row=1,
+            key_read="int",
+        ),
+        series_entry("total", "Sheet!B5", layout="scalar", direction="output", dtype="float"),
+        schema_version="1.22.0",
+    )
+    doc["concept_scheme"]["concepts"].append({"id": "SLOT", "dtype": "string"})
+    modules = generate_inverted(wb, doc)
+    pkg = load_package(modules, tmp_path, name="issue_1105_scc_pkg")
+
+    assert set(pkg.TotalInputs.__dataclass_fields__) == {"raw_values"}
+    # B3 = 10, B4 = 11, C3 = 11 + 20 = 31 -> B5 = 41.
+    assert pkg.compute_total(pkg.TotalInputs.from_defaults()) == pytest.approx(41.0)
+
+    calls = 0
+    real_scan = pkg.internals.scan_series_a
+
+    def counting_scan(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return real_scan(*args, **kwargs)
+
+    monkeypatch.setattr(pkg.internals, "scan_series_a", counting_scan)
+    model = pkg.Model.from_defaults(driver_year=2030)
+    assert model.total == pytest.approx(41.0)
+    assert calls == 1
+    assert model.series_a.domain.axis("TIME_PERIOD").keys == (2030, 2031)
+    assert list(model.series_a.items()) == [((2030,), 10.0), ((2031,), 31.0)]
+    assert calls == 1
+
+
+def test_compute_with_dynamic_output_dependency_and_staged_partial_model(tmp_path: Path) -> None:
+    """Staged package: downstream dynamic output ignores upstream dynamic output's label driver."""
+    wb = write_workbook(
+        tmp_path / "issue_1105_staged.xlsx",
+        {
+            "Sheet": {
+                "A1": 2024,
+                "B1": "=A1",
+                "C1": "=B1+1",
+                "B2": 5.0,
+                "C2": 6.0,
+                "B3": 10.0,
+                "C3": 20.0,
+                "B4": "=B3*2",
+                "C4": "=C3*2",
+                "A5": 2030,
+                "B5": "=A5",
+                "C5": "=B5+1",
+                "B6": "=B4+1",
+                "C6": "=C4+1",
+            }
+        },
+        cached_values={"Sheet": {"B1": 2024, "C1": 2025, "B5": 2030, "C5": 2031}},
+    )
+    doc = bindings_document(
+        series_entry("driver_a", "Sheet!A1", layout="scalar", direction="input", dtype="int"),
+        series_entry("driver_b", "Sheet!A5", layout="scalar", direction="input", dtype="int"),
+        # Gives the package a staged Model (Stage-1 = driver_a) via an unrelated dynamic input.
+        series_entry(
+            "unrelated_in",
+            "Sheet!B2:C2",
+            layout="series",
+            direction="input",
+            dtype="float",
+            header_row=1,
+            key_read="int",
+        ),
+        _slot_value_map_series("raw_values", "Sheet!B3:C3", direction="input", dtype="float"),
+        series_entry(
+            "out_a",
+            "Sheet!B4:C4",
+            layout="series",
+            direction="output",
+            dtype="float",
+            header_row=1,
+            key_read="int",
+        ),
+        series_entry(
+            "out_b",
+            "Sheet!B6:C6",
+            layout="series",
+            direction="output",
+            dtype="float",
+            header_row=5,
+            key_read="int",
+        ),
+        schema_version="1.22.0",
+    )
+    doc["concept_scheme"]["concepts"].append({"id": "SLOT", "dtype": "string"})
+    modules = generate_inverted(wb, doc)
+    pkg = load_package(modules, tmp_path, name="issue_1105_staged_pkg")
+
+    assert pkg.Model.STAGE1_INPUTS == ("driver_a",)
+    assert pkg.OutBInputs.STAGE1_INPUTS == ()
+    assert set(pkg.OutBInputs.__dataclass_fields__) == {"driver_b", "raw_values"}
+
+    res_b = pkg.compute_out_b(pkg.OutBInputs.from_defaults(driver_b=2040))
+    assert res_b.domain.axis("TIME_PERIOD").keys == (2040, 2041)
+    assert list(res_b.items()) == [((2040,), 21.0), ((2041,), 41.0)]
+
+    # Partial staged Model omitting driver_a can still evaluate out_b cleanly.
+    partial_model = pkg.Model.stage().bind(
+        driver_b=2045,
+        raw_values=pkg.data.RAW_VALUES_DEFAULT,
+    )
+    assert partial_model.out_b.domain.axis("TIME_PERIOD").keys == (2045, 2046)
+    assert list(partial_model.out_b.items()) == [((2045,), 21.0), ((2046,), 41.0)]
+
+    # Full Model still relabels out_a with driver_a.
+    full = pkg.Model.stage(driver_a=2028).from_defaults(driver_b=2040)
+    assert full.out_a.domain.axis("TIME_PERIOD").keys == (2028, 2029)
+    assert full.out_b.domain.axis("TIME_PERIOD").keys == (2040, 2041)
+
+
+def test_dynamic_override_input_consumed_by_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Override input with a dynamic axis works via raw evaluation and public relabeling."""
+    wb = write_workbook(
+        tmp_path / "issue_1105_override.xlsx",
+        {
+            "Sheet": {
+                "A1": 2024,
+                "B1": "=A1",
+                "C1": "=B1+1",
+                "B2": 10.0,
+                "C2": 20.0,
+                "B3": "=B2*2",
+                "C3": "=C2*2",
+                "B4": "=SUM(B3:C3)",
+            }
+        },
+        cached_values={"Sheet": {"B1": 2024, "C1": 2025}},
+    )
+    ovr = series_entry(
+        "ovr",
+        "Sheet!B3:C3",
+        layout="series",
+        direction="input",
+        dtype="float",
+        header_row=1,
+        key_read="int",
+    )
+    ovr["input"] = {"mode": "override"}
+    doc = bindings_document(
+        series_entry("driver_year", "Sheet!A1", layout="scalar", direction="input", dtype="int"),
+        _slot_value_map_series("raw_values", "Sheet!B2:C2", direction="input", dtype="float"),
+        ovr,
+        series_entry("total", "Sheet!B4", layout="scalar", direction="output", dtype="float"),
+        schema_version="1.22.0",
+    )
+    doc["concept_scheme"]["concepts"].append({"id": "SLOT", "dtype": "string"})
+    modules = generate_inverted(wb, doc)
+    pkg = load_package(modules, tmp_path, name="issue_1105_override_pkg")
+
+    # Default override (UNSET): template formula computes 20 + 40 = 60.
+    default_inputs = pkg.TotalInputs.stage_from_defaults().from_defaults()
+    assert pkg.compute_total(default_inputs) == pytest.approx(60.0)
+
+    # Shifted runtime-labelled override replaces cell values cleanly.
+    stage = pkg.TotalInputs.stage(driver_year=2028)
+    custom_ovr = stage.specs.ovr.with_records([((2028,), 100.0), ((2029,), 250.0)])
+    assert pkg.compute_total(
+        stage.bind(raw_values=pkg.data.RAW_VALUES_DEFAULT, ovr=custom_ovr)
+    ) == pytest.approx(350.0)
+
+    calls = 0
+    real_ovr = pkg.internals.ovr
+
+    def counting_ovr(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return real_ovr(*args, **kwargs)
+
+    monkeypatch.setattr(pkg.internals, "ovr", counting_ovr)
+    model = pkg.Model.stage(driver_year=2028).from_defaults(ovr=custom_ovr)
+    assert model.total == pytest.approx(350.0)
+    assert calls == 1
+    assert model.ovr.domain.axis("TIME_PERIOD").keys == (2028, 2029)
+    assert list(model.ovr.items()) == [((2028,), 100.0), ((2029,), 250.0)]
+    assert calls == 1
+
+
+def test_erroring_intermediate_dynamic_header_does_not_block_downstream_output(
+    tmp_path: Path,
+) -> None:
+    """An intermediate series with an erroring dynamic header stays lazy on downstream reads."""
+    wb = write_workbook(
+        tmp_path / "issue_1105_err_hdr.xlsx",
+        {
+            "Sheet": {
+                "A1": 1,
+                "B1": "=IF(A1=0, 1/0, A1)",
+                "C1": "=B1+1",
+                "B2": 10.0,
+                "C2": 20.0,
+                "B3": "=B2*2",
+                "C3": "=C2*2",
+                "B4": "=SUM(B3:C3)",
+            }
+        },
+        cached_values={"Sheet": {"B1": 1, "C1": 2}},
+    )
+    doc = bindings_document(
+        series_entry("flag", "Sheet!A1", layout="scalar", direction="input", dtype="int"),
+        _slot_value_map_series("raw_values", "Sheet!B2:C2", direction="input", dtype="float"),
+        series_entry(
+            "doubled",
+            "Sheet!B3:C3",
+            layout="series",
+            direction="internal",
+            dtype="float",
+            header_row=1,
+            key_read="int",
+        ),
+        series_entry(
+            "total_doubled", "Sheet!B4", layout="scalar", direction="output", dtype="float"
+        ),
+        schema_version="1.22.0",
+    )
+    doc["concept_scheme"]["concepts"].append({"id": "SLOT", "dtype": "string"})
+    pkg = load_package(generate_inverted(wb, doc), tmp_path, name="issue_1105_err_hdr_pkg")
+
+    model = pkg.Model.from_defaults(flag=0)
+    assert model.total_doubled == pytest.approx(60.0)
+    with pytest.raises(pkg.tensor.SchemaError, match="DIV/0"):
+        _ = model.doubled
