@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.0.4 (2026-12-16)
+
+### Bug Fixes
+
+- **export**: Keep internal dynamic-axis evaluation on snapshot coordinates
+  ([`27aa61c`](https://github.com/Teal-Insights/excel-grapher/commit/27aa61cd57802b24e7e211744319b40a267618d9))
+
+
 ## v25.0.3 (2026-12-15)
 
 ### Bug Fixes
