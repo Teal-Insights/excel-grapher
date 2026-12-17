@@ -273,7 +273,8 @@ def _value_matches_criteria(cell_value: CellValue, criteria: CellValue) -> bool:
     if rhs_num is not None:
         vn = to_number(cell_value)
         if isinstance(vn, XlError):
-            return False
+            # Text that is not a number never equals a numeric criteria value.
+            return op == "<>"
         return _criteria_compare(op, vn, rhs_num)
 
     return _criteria_compare(op, excel_casefold(to_string(cell_value)), excel_casefold(rhs))
