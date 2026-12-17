@@ -28,6 +28,7 @@ __all__ = [
     "countif_cells",
     "exp_number",
     "large_kth",
+    "sumif_cells",
     "max_cells",
     "min_cells",
     "normdist_value",
@@ -359,6 +360,60 @@ def averageif_cells(
     if not matched:
         return XlError.DIV
     return sum(matched) / len(matched)
+
+
+def sumif_cells(
+    range_values: CellValue,
+    criteria: CellValue,
+    sum_range: CellValue | None = None,
+) -> float | XlError:
+    """Return the sum of `sum_range` cells whose `range_values` cell matches `criteria`.
+
+    Follows Excel SUMIF: `sum_range` defaults to `range_values`; only numbers are
+    added (text, booleans and blanks in matched cells are skipped, not
+    coerced); errors in rows that do not match are ignored, while an error in a
+    matched sum cell propagates. An `XlError` criteria propagates.
+
+    Args:
+        range_values: Cells tested against `criteria`.
+        criteria: Value or criteria string, as for `COUNTIF`.
+        sum_range: Cells to add. Must have the same shape as `range_values`.
+
+    Returns:
+        The sum, or the first error found in a matched sum cell.
+
+    Raises:
+        NotImplementedError: If `sum_range` has a different shape from
+            `range_values`. Excel resizes it from its top-left cell, which
+            changes the formula's precedents; that is not supported.
+    """
+    if isinstance(criteria, XlError):
+        return criteria
+    crit_grid = _as_grid(range_values)
+    sum_grid = crit_grid if sum_range is None else _as_grid(sum_range)
+    crit_shape = (crit_grid.nrows, crit_grid.ncols)
+    sum_shape = (sum_grid.nrows, sum_grid.ncols)
+    if crit_shape != sum_shape:
+        raise NotImplementedError(
+            f"SUMIF sum_range shape {sum_shape} differs from range shape {crit_shape}; "
+            "Excel's sum_range resizing is not supported"
+        )
+    total = 0.0
+    for index0 in range(crit_grid.size):
+        if not _value_matches_criteria(cast(CellValue, crit_grid.at_flat(index0)), criteria):
+            continue
+        value = sum_grid.at_flat(index0)
+        if isinstance(value, XlError):
+            return value
+        if isinstance(value, numbers.Real) and not isinstance(value, bool):
+            total += float(value)
+    return total
+
+
+def _as_grid(value: CellValue) -> Grid:
+    """Wrap a range/array argument, treating a scalar as a 1x1 grid."""
+    grid = Grid.wrap(value)
+    return grid if grid is not None else Grid(1, 1, None, [[value]])
 
 
 def large_kth(array: CellValue, k: CellValue) -> float | XlError:
