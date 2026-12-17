@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.1.0 (2026-12-17)
+
+### Bug Fixes
+
+- **core**: Align SUMIF error/wildcard criteria with Excel and avoid double reads
+  ([`65335d3`](https://github.com/Teal-Insights/excel-grapher/commit/65335d3dcac05054c61765bf5133c5aa75c486ca))
+
+- **core**: Match non-numeric cells against "<>" numeric criteria
+  ([`b7534b6`](https://github.com/Teal-Insights/excel-grapher/commit/b7534b6baeddde0e5c3fd3ea73080abe5ead0d3a))
+
+- **evaluator**: Raise for unimplemented functions before resolving arguments
+  ([`56f5acd`](https://github.com/Teal-Insights/excel-grapher/commit/56f5acd4921a5f21c1f2680d8798efa52e6d0cca))
+
+- **export**: Preserve Range geometry and stored errors in SUMIF lowering
+  ([`65e8749`](https://github.com/Teal-Insights/excel-grapher/commit/65e8749b4d57f7ddd8c03d557439f4faa310d14c))
+
+### Features
+
+- **core**: Add sumif_cells criteria reduction
+  ([`20d7c29`](https://github.com/Teal-Insights/excel-grapher/commit/20d7c29d60f39f36032c0c180ace0795da1a9be6))
+
+- **evaluator**: Support SUMIF
+  ([`5cd4104`](https://github.com/Teal-Insights/excel-grapher/commit/5cd4104b32fe5490418745aacc4096900a4fbb76))
+
+- **export**: Lower SUMIF in inverted-tree exports
+  ([`8b2d752`](https://github.com/Teal-Insights/excel-grapher/commit/8b2d75227ce583e19d2468f6541f45ed1173db06))
+
+
 ## v25.0.4 (2026-12-16)
 
 ### Bug Fixes
