@@ -117,6 +117,7 @@ _SKIP_ERROR_PRECHECK = {
     # Criteria consumers: Excel skips error cells in the criteria range.
     "COUNTIF",
     "AVERAGEIF",
+    "SUMIF",
     # Logical reductions: short-circuit and fail-fast over lazy ranges.
     "AND",
     "OR",

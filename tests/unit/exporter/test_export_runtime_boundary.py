@@ -55,3 +55,17 @@ def test_export_averageif_wrapper_raises_for_same_input() -> None:
     with pytest.raises(xl_error_exception) as exc_info:
         wrapper([1, 2], ">5", [10, 20, 30])
     assert cast(Any, exc_info.value).code == ns["XlError"].VALUE
+
+
+def test_export_sumif_runtime_sums_and_raises_on_matched_error() -> None:
+    """Embedded `xl_sumif` carries its core helpers and raises Excel errors."""
+    code = emit_export_runtime({"xl_sumif"})
+    ns: dict[str, Any] = {}
+    exec(code, ns)
+    wrapper = ns["xl_sumif"]
+    assert wrapper((1, 2, 2), 2, (10, 20, 5)) == 25.0
+    assert wrapper((1, ns["XlError"].DIV, 2), 2, (10, ns["XlError"].NA, 5)) == 5.0
+    xl_error_exception = cast("type[BaseException]", ns["XlErrorException"])
+    with pytest.raises(xl_error_exception) as exc_info:
+        wrapper((1, 2), 2, (10, ns["XlError"].REF))
+    assert cast(Any, exc_info.value).code == ns["XlError"].REF

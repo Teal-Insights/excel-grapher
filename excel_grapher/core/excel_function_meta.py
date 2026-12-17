@@ -58,6 +58,7 @@ GRID_RANGE_ARG_INDICES: dict[str, frozenset[int]] = {
     "COUNTA": _ALL_ARGS,
     "COUNTIF": frozenset({0}),
     "AVERAGEIF": frozenset({0, 2}),
+    "SUMIF": frozenset({0, 2}),
     "STDEV": _ALL_ARGS,
     "LARGE": frozenset({0}),
     "NPV": frozenset(range(1, 32)),
