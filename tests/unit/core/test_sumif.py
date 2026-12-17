@@ -26,6 +26,20 @@ def test_omitted_sum_range_sums_criteria_range() -> None:
     assert sumif_cells(_col([1, 5, 10]), ">2") == 15.0
 
 
+def test_omitted_sum_range_resolves_each_cell_once() -> None:
+    """Omitted `sum_range` must not evaluate matching lazy cells twice."""
+    calls: list[str] = []
+    values = {"S!A1": 1, "S!A2": 5, "S!A3": 10}
+
+    def resolve(address: str) -> CellValue:
+        calls.append(address)
+        return values[address]
+
+    rng = cast(CellValue, Range("S", 1, 1, 3, 1, resolve))
+    assert sumif_cells(rng, ">2") == 15.0
+    assert calls == ["S!A1", "S!A2", "S!A3"]
+
+
 def test_no_match_is_zero() -> None:
     assert sumif_cells(_col([1, 2, 3]), ">10", _col([1, 2, 3], col=2)) == 0.0
 
@@ -51,6 +65,19 @@ def test_errors_in_unmatched_rows_are_ignored() -> None:
     values = _col([10, XlError.NA, 5], col=2)
     assert sumif_cells(crit, 1, values) == 10.0
     assert sumif_cells(crit, 2, values) == 5.0
+
+
+def test_error_criteria_matching_follows_excel() -> None:
+    """Error cells match `"<>..."` and their own error text, not wildcards or `>`."""
+    crit = _col([1, XlError.DIV, 2, "b"])
+    values = _col([10, 20, 30, 40], col=2)
+    assert sumif_cells(crit, "<>1", values) == 90.0
+    assert sumif_cells(crit, "<>b", values) == 60.0
+    assert sumif_cells(crit, "#*", values) == 0.0
+    assert sumif_cells(crit, "*", values) == 40.0
+    assert sumif_cells(crit, "#DIV/0!", values) == 20.0
+    assert sumif_cells(crit, "<>#DIV/0!", values) == 80.0
+    assert sumif_cells(crit, ">0", values) == 40.0
 
 
 def test_error_in_matched_sum_cell_propagates() -> None:

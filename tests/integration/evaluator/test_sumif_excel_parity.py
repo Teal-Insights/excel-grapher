@@ -55,7 +55,11 @@ def test_sumif_excel_parity_errors_and_non_numbers(tmp_path: Path) -> None:
             LiveExcelCell("B5", formula="=NA()"),
             LiveExcelCell("C1", formula="=SUMIF(A1:A5,1,B1:B5)"),
             LiveExcelCell("C2", formula="=SUMIF(A1:A5,2,B1:B5)"),
+            LiveExcelCell("C3", formula='=SUMIF(A1:A4,"<>1",B1:B4)'),
+            LiveExcelCell("C4", formula='=SUMIF(A1:A4,"#*",B1:B4)'),
+            LiveExcelCell("C5", formula='=SUMIF(A1:A4,"#DIV/0!",B1:B4)'),
+            LiveExcelCell("C6", formula='=SUMIF(A1:A4,"<>#DIV/0!",B1:B4)'),
         ),
-        targets=("S!C1", "S!C2"),
+        targets=("S!C1", "S!C2", "S!C3", "S!C4", "S!C5", "S!C6"),
         workbook_stem="sumif_errors",
     )

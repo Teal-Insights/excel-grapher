@@ -28,7 +28,6 @@ __all__ = [
     "countif_cells",
     "exp_number",
     "large_kth",
-    "sumif_cells",
     "max_cells",
     "min_cells",
     "normdist_value",
@@ -38,6 +37,7 @@ __all__ = [
     "rounddown_number",
     "stdev_cells",
     "sum_cells",
+    "sumif_cells",
 ]
 
 
@@ -257,12 +257,19 @@ def _value_matches_criteria(cell_value: CellValue, criteria: CellValue) -> bool:
 
     op, rhs = _parse_countif_criteria(criteria)
     if isinstance(cell_value, XlError):
+        rhs_err = XlError.from_text(rhs)
+        if op in (None, "="):
+            return rhs_err is cell_value
+        if op == "<>":
+            return rhs_err is not cell_value
         return False
 
     if op is None:
         if any(ch in rhs for ch in ("*", "?", "~")):
+            if not isinstance(cell_value, str):
+                return False
             rx = _wildcard_to_regex(rhs)
-            return rx.match(to_string(cell_value)) is not None
+            return rx.match(cell_value) is not None
         return excel_casefold(to_string(cell_value)) == excel_casefold(rhs)
 
     try:
@@ -401,9 +408,10 @@ def sumif_cells(
         )
     total = 0.0
     for index0 in range(crit_grid.size):
-        if not _value_matches_criteria(cast(CellValue, crit_grid.at_flat(index0)), criteria):
+        crit_val = cast(CellValue, crit_grid.at_flat(index0))
+        if not _value_matches_criteria(crit_val, criteria):
             continue
-        value = sum_grid.at_flat(index0)
+        value = crit_val if sum_range is None else sum_grid.at_flat(index0)
         if isinstance(value, XlError):
             return value
         if isinstance(value, numbers.Real) and not isinstance(value, bool):
