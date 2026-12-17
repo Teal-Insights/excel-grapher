@@ -120,3 +120,217 @@ def test_sumif_copied_down_an_output_series(tmp_path: Path) -> None:
     package = load_package(generate_inverted(workbook, document), tmp_path)
     result = invoke_public_compute(package, package.compute_result, {})
     assert (result[2020], result[2021]) == (pytest.approx(10.0), pytest.approx(25.0))
+
+
+def test_bound_series_view_propagates_matched_error_and_skips_unmatched_errors(
+    tmp_path: Path,
+) -> None:
+    """Errors stored inside a `view(...)` series must propagate when matched and skip otherwise."""
+    workbook = write_workbook(
+        tmp_path / "sumif_view_errors.xlsx",
+        {
+            "Engine": {
+                "A2": 2020,
+                "A3": 2021,
+                "A4": 2022,
+                "A5": 2023,
+                "B2": "=1+0",
+                "B3": "=1/0",
+                "B4": "=2+0",
+                "B5": '="b"',
+                "C2": "=10+0",
+                "C3": "=20+0",
+                "C4": "=NA()",
+                "C5": "=7+0",
+                "D2": "=SUMIF(B2:B5,1,C2:C5)",
+                "D3": '=SUMIF(B2:B5,"<>2",C2:C5)',
+                "D4": '=SUMIF(B2:B5,"#*",C2:C5)',
+                "D5": "=SUMIF(B2:B5,2,C2:C5)",
+            }
+        },
+    )
+    document = bindings_document(
+        series_entry(
+            "keys",
+            "Engine!B2:B5",
+            layout="series",
+            direction="internal",
+            dtype="string",
+            label_column="A",
+        ),
+        series_entry(
+            "vals",
+            "Engine!C2:C5",
+            layout="series",
+            direction="internal",
+            label_column="A",
+        ),
+        series_entry("sum_eq_1", "Engine!D2", direction="output"),
+        series_entry("sum_ne_2", "Engine!D3", direction="output"),
+        series_entry("sum_wild", "Engine!D4", direction="output"),
+        series_entry("sum_matched_err", "Engine!D5", direction="output"),
+    )
+    modules = generate_inverted(workbook, document)
+    assert "view(" in modules["internals.py"]
+    package = load_package(modules, tmp_path)
+    assert invoke_public_compute(package, package.compute_sum_eq_1, {}) == pytest.approx(10.0)
+    assert invoke_public_compute(package, package.compute_sum_ne_2, {}) == pytest.approx(37.0)
+    assert invoke_public_compute(package, package.compute_sum_wild, {}) == pytest.approx(0.0)
+    assert invoke_public_compute(package, package.compute_sum_matched_err, {}) == "#N/A"
+
+
+def test_horizontal_series_view_paired_with_blank_range(tmp_path: Path) -> None:
+    """A 1xN bound series `view(...)` keeps its 1xN shape when paired with a blank-bearing range."""
+    workbook = write_workbook(
+        tmp_path / "sumif_horizontal.xlsx",
+        {
+            "Engine": {
+                "B1": 2020,
+                "C1": 2021,
+                "D1": 2022,
+                "B2": 1,
+                "C2": 2,
+                "D2": 2,
+                "B3": 10,
+                "C3": None,
+                "D3": 30,
+                "B5": "=SUMIF(B2:D2,2,B3:D3)",
+                "B6": '=SUMIF(B3:D3,"",B2:D2)',
+            }
+        },
+    )
+    document = bindings_document(
+        series_entry(
+            "keys",
+            "Engine!B2:D2",
+            layout="series",
+            direction="constant",
+            header_row=1,
+        ),
+        series_entry("v0", "Engine!B3", direction="constant"),
+        series_entry("v2", "Engine!D3", direction="constant"),
+        series_entry("forward", "Engine!B5", direction="output"),
+        series_entry("reverse", "Engine!B6", direction="output"),
+    )
+    modules = generate_inverted(workbook, document, blank_ranges=("Engine!C3",))
+    assert "view(" in modules["internals.py"]
+    package = load_package(modules, tmp_path)
+    assert invoke_public_compute(package, package.compute_forward, {}) == pytest.approx(30.0)
+    assert invoke_public_compute(package, package.compute_reverse, {}) == pytest.approx(2.0)
+
+
+def test_two_dimensional_matrix_view_paired_with_multi_series_range(tmp_path: Path) -> None:
+    """A 2D matrix `view(...)` keeps its (rows, cols) shape when paired with a multi-series block."""
+    workbook = write_workbook(
+        tmp_path / "sumif_2d.xlsx",
+        {
+            "Engine": {
+                "A2": "US",
+                "A3": "KE",
+                "B1": 2020,
+                "C1": 2021,
+                "B2": 1,
+                "C2": 2,
+                "B3": 2,
+                "C3": 1,
+                "E2": 10,
+                "F2": 20,
+                "E3": 30,
+                "F3": 40,
+                "B5": "=SUMIF(B2:C3,2,E2:F3)",
+            }
+        },
+    )
+    keys_matrix = {
+        "id": "keys",
+        "sheet": "Engine",
+        "data_range": "Engine!B2:C3",
+        "layout": "matrix",
+        "constant": {},
+        "structure": {
+            "measure": {
+                "concept": "OBS_VALUE",
+                "dtype": "float",
+                "bind": {"kind": "data_cell", "read": "float"},
+            },
+            "dimensions": [
+                {
+                    "concept": "COUNTRY",
+                    "role": "key",
+                    "scope": "cell",
+                    "bind": {"kind": "row_label", "label_column": "A", "read": "string"},
+                },
+                {
+                    "concept": "TIME_PERIOD",
+                    "role": "key",
+                    "scope": "cell",
+                    "bind": {"kind": "column_header", "header_row": 1, "read": "int"},
+                },
+            ],
+        },
+        "key": ["COUNTRY", "TIME_PERIOD"],
+    }
+    document = bindings_document(
+        keys_matrix,
+        *(
+            series_entry(f"val_{i}", f"Engine!{cell}", direction="constant")
+            for i, cell in enumerate(("E2", "F2", "E3", "F3"))
+        ),
+        series_entry("result", "Engine!B5", direction="output"),
+    )
+    modules = generate_inverted(workbook, document)
+    assert "view(" in modules["internals.py"]
+    package = load_package(modules, tmp_path)
+    assert invoke_public_compute(package, package.compute_result, {}) == pytest.approx(50.0)
+
+
+def test_unbound_empty_excel_cell_in_sumif_range_exports_as_blank(tmp_path: Path) -> None:
+    """An empty off-catalog Excel cell accepted by `deps.py` lowers as `None` without `blank_ranges`."""
+    cells: dict[str, object] = {"A1": 1, "A2": None, "A3": 1, "C1": 10, "C2": 20, "C3": 30}
+    assert _compute(tmp_path, cells, '=SUMIF(A1:A3,"",C1:C3)') == pytest.approx(20.0)
+    assert _compute(tmp_path, cells, "=SUMIF(A1:A3,1,C1:C3)") == pytest.approx(40.0)
+
+
+def test_bound_series_sumif_folds_and_uses_views(tmp_path: Path) -> None:
+    """Bound-series `SUMIF` copied down an output series uses hoisted `view(...)` tables."""
+    workbook = write_workbook(
+        tmp_path / "sumif_bound_series.xlsx",
+        {
+            "Engine": {
+                "A2": 2020,
+                "A3": 2021,
+                "A4": 2022,
+                "B2": 1,
+                "B3": 2,
+                "B4": 2,
+                "C2": 10,
+                "C3": 20,
+                "C4": 5,
+                "E2": 2020,
+                "E3": 2021,
+                "F2": 1,
+                "F3": 2,
+                "G2": "=SUMIF($B$2:$B$4,F2,$C$2:$C$4)",
+                "G3": "=SUMIF($B$2:$B$4,F3,$C$2:$C$4)",
+            }
+        },
+    )
+    document = bindings_document(
+        series_entry(
+            "keys", "Engine!B2:B4", layout="series", direction="constant", label_column="A"
+        ),
+        series_entry(
+            "vals", "Engine!C2:C4", layout="series", direction="constant", label_column="A"
+        ),
+        series_entry(
+            "crit", "Engine!F2:F3", layout="series", direction="constant", label_column="E"
+        ),
+        series_entry(
+            "result", "Engine!G2:G3", layout="series", direction="output", label_column="E"
+        ),
+    )
+    modules = generate_inverted(workbook, document)
+    assert "view(" in modules["internals.py"]
+    package = load_package(modules, tmp_path)
+    result = invoke_public_compute(package, package.compute_result, {})
+    assert (result[2020], result[2021]) == (pytest.approx(10.0), pytest.approx(25.0))

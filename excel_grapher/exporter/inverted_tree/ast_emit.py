@@ -1079,11 +1079,11 @@ def _emit_aggregate_arg(node: AstNode, ctx: EmitContext, function_name: str) -> 
 def _emit_sumif(node: FunctionCallNode, ctx: EmitContext) -> str:
     """Emit `SUMIF(range, criteria, [sum_range])` with rows kept paired.
 
-    Both ranges lower cell by cell in row-major order, keeping declared blank
-    cells as `None` instead of dropping them, so position `i` of `range` and
-    `sum_range` is the same worksheet row and column. A `sum_range` whose shape
-    differs from `range` fails closed: Excel would resize it from its
-    top-left cell, which changes the formula's precedents.
+    Both ranges lower as shape-preserving lazy ranges (`view(...)` or
+    `lazy_table(...)`), keeping declared and empty blank cells as `None` so
+    `(row, col)` positions stay paired. A `sum_range` whose shape differs from
+    `range` fails closed: Excel would resize it from its top-left cell, which
+    changes the formula's precedents.
     """
     if len(node.args) not in (2, 3):
         raise _host_export_error(ctx, f"SUMIF takes 2 or 3 arguments, got {len(node.args)}")
@@ -1107,25 +1107,30 @@ def _criteria_range_shape(node: AstNode, ctx: EmitContext) -> tuple[int, int]:
     """Return `(rows, columns)` of a criteria-function range argument."""
     if isinstance(node, CellRefNode):
         return (1, 1)
-    if not isinstance(node, (RangeNode, WholeColumnNode, WholeRowNode)):
+    if isinstance(node, RangeNode):
+        start = resolve_cell_ref(node.start_ref, ctx.host_cell)
+        end = resolve_cell_ref(node.end_ref, ctx.host_cell)
+        sheet1, row1, col1 = parse_cell_coords(start)
+        sheet2, row2, col2 = parse_cell_coords(end)
+        if sheet1 != sheet2:
+            raise _host_export_error(ctx, "SUMIF does not support multi-sheet ranges")
+        return (abs(row2 - row1) + 1, abs(col2 - col1) + 1)
+    if not isinstance(node, (WholeColumnNode, WholeRowNode)):
         raise _host_export_error(ctx, "SUMIF range arguments must be worksheet references")
     coords = [parse_cell_coords(a) for a in iter_ref_addresses(node, ctx.host_cell, ctx.graph)]
+    if not coords:
+        raise _host_export_error(ctx, "SUMIF range is empty")
     if len({sheet for sheet, _row, _col in coords}) != 1:
         raise _host_export_error(ctx, "SUMIF does not support multi-sheet ranges")
     return (len({row for _s, row, _c in coords}), len({col for _s, _r, col in coords}))
 
 
 def _emit_criteria_range(node: AstNode, ctx: EmitContext) -> str:
-    """Lower a criteria-function range with every position kept, blanks as `None`."""
+    """Lower a criteria-function range preserving 2D geometry and blank positions."""
     if isinstance(node, CellRefNode):
         return emit_expr(node, ctx)
-    array_ctx = replace(ctx, array_context=True)
-    addresses = iter_ref_addresses(node, ctx.host_cell, ctx.graph)
-    if len(addresses_outside_blank_ranges(addresses, ctx.blank_rects)) == len(addresses):
-        named_view = _named_range_view(node, array_ctx, addresses)
-        if named_view is not None:
-            return named_view
-    return _python_tuple([_emit_address(address, array_ctx) for address in addresses])
+    array_ctx = _with_lookup_types(replace(ctx, array_context=True))
+    return _emit_range_table(node, array_ctx)
 
 
 def _emit_range_values(node: AstNode, ctx: EmitContext) -> str:

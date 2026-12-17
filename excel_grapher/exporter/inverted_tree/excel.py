@@ -557,6 +557,17 @@ def _shared_operand(value: object) -> object:
     """Preserve error cells for each shared function to consume or propagate."""
     if isinstance(value, str):
         return CoreXlError(value) if is_error(value) else value
+    if isinstance(value, Range):
+        nrows, ncols = value.shape
+
+        def resolve(row: int, col: int) -> FormulaValue:
+            try:
+                cell = value.value_at(row, col)
+            except XlError as exc:
+                return CoreXlError(exc.code)
+            return cast(FormulaValue, _shared_operand(cell))
+
+        return Range("", 1, 1, nrows, ncols, lambda _address: None, _coord_resolver=resolve)
     if isinstance(value, Sequence):
         return tuple(_shared_operand(item) for item in value)
     return value
