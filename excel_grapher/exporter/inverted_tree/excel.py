@@ -61,6 +61,7 @@ from excel_grapher.exporter.export_runtime.math import xl_rank as _shared_rank
 from excel_grapher.exporter.export_runtime.math import xl_round as _shared_round
 from excel_grapher.exporter.export_runtime.math import xl_rounddown as _shared_rounddown
 from excel_grapher.exporter.export_runtime.math import xl_stdev as _shared_stdev
+from excel_grapher.exporter.export_runtime.math import xl_sumif as _shared_sumif
 from excel_grapher.exporter.export_runtime.text import xl_concatenate as _shared_concatenate
 from excel_grapher.exporter.export_runtime.text import xl_left as _shared_left
 from excel_grapher.exporter.export_runtime.text import xl_len as _shared_len
@@ -638,6 +639,11 @@ def xl_count(*args: object) -> object:
 def xl_countif(*args: object) -> object:
     """Compute COUNTIF with the shared criteria implementation."""
     return _shared_value(_shared_countif, *args)
+
+
+def xl_sumif(*args: object) -> object:
+    """Compute SUMIF with the shared criteria implementation."""
+    return _shared_value(_shared_sumif, *args)
 
 
 def xl_round(*args: object) -> object:
