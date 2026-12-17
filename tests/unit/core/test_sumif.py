@@ -93,3 +93,13 @@ def test_sum_range_shape_mismatch_fails_closed(sum_range: CellValue) -> None:
     """Excel resizes a mismatched `sum_range`; we raise instead of guessing."""
     with pytest.raises(NotImplementedError, match="SUMIF sum_range shape"):
         sumif_cells(_col([1, 2, 3]), 1, sum_range)
+
+
+def test_not_equal_numeric_criteria_matches_text_cells() -> None:
+    """Excel `"<>2"` matches every cell not equal to 2, text included."""
+    from excel_grapher.core.math_funcs import countif_cells
+
+    keys = cast(CellValue, (1, 2, 2, "b"))
+    assert countif_cells(keys, "<>2") == 2
+    assert sumif_cells(keys, "<>2", cast(CellValue, (10, 20, 5, 7))) == 17.0
+    assert countif_cells(keys, ">1") == 2
