@@ -151,6 +151,11 @@ def _compile_function(
     fn = FUNCTIONS.get(name)
 
     def eval_generic(params: tuple[AddressLeaf, ...]) -> FormulaValue:
+        # Raise at evaluation time (not compile time) to match the AST path,
+        # and before resolving args so a range or error argument cannot hide
+        # the missing function behind `#VALUE!`.
+        if fn is None:
+            raise NotImplementedError(f"Excel function not implemented: {name}")
         values = [arg_fn(params) for arg_fn in arg_fns]
         values = [
             evaluator._resolve_function_arg(value, name, index)
@@ -160,8 +165,6 @@ def _compile_function(
             err = get_error(*values)
             if err is not None:
                 return err
-        if fn is None:
-            raise NotImplementedError(f"Excel function not implemented: {name}")
         return fn(*values)
 
     return eval_generic

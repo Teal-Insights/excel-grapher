@@ -568,15 +568,17 @@ class FormulaEvaluator:
             if name == "FALSE":
                 return False
 
+            # Look up before resolving args: a range or error argument would
+            # otherwise surface as `#VALUE!` and hide the missing function.
+            fn = FUNCTIONS.get(name)
+            if fn is None:
+                raise NotImplementedError(f"Excel function not implemented: {name}")
             args = [self._evaluate_ast(a) for a in node.args]
             args = [self._resolve_function_arg(arg, name, index) for index, arg in enumerate(args)]
             if name not in _SKIP_ERROR_PRECHECK:
                 err = get_error(*args)
                 if err is not None:
                     return err
-            fn = FUNCTIONS.get(name)
-            if fn is None:
-                raise NotImplementedError(f"Excel function not implemented: {name}")
             return fn(*args)
 
         if isinstance(node, BinaryOpNode):
