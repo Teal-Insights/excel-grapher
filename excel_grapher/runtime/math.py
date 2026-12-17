@@ -20,6 +20,7 @@ from excel_grapher.core.math_funcs import (
     rounddown_number,
     stdev_cells,
     sum_cells,
+    sumif_cells,
 )
 from excel_grapher.core.numpy_support import np
 from excel_grapher.core.operator_thresholds import MIN_OPERATOR_FASTPATH_CELLS
@@ -49,6 +50,7 @@ __all__ = [
     "xl_rounddown",
     "xl_stdev",
     "xl_sum",
+    "xl_sumif",
     "xl_sumproduct",
 ]
 
@@ -111,6 +113,14 @@ def xl_averageif(
     average_range: CellValue | None = None,
 ) -> float | XlError:
     return averageif_cells(range_values, criteria, average_range)
+
+
+def xl_sumif(
+    range_values: CellValue,
+    criteria: CellValue,
+    sum_range: CellValue | None = None,
+) -> float | XlError:
+    return sumif_cells(range_values, criteria, sum_range)
 
 
 def xl_large(array: CellValue, k: CellValue) -> float | XlError:
