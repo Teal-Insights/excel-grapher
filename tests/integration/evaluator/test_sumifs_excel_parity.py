@@ -83,19 +83,40 @@ def test_sumifs_excel_parity_errors_and_non_numbers(tmp_path: Path) -> None:
 
 @pytest.mark.slow
 def test_sumifs_excel_parity_shape_mismatch_and_error_criteria(tmp_path: Path) -> None:
-    """Mismatched shapes give #VALUE! (no resizing); error criteria propagate."""
+    """Mismatched shapes give #VALUE! (no resizing); error criteria match same-error cells."""
     assert_evaluator_matches_live_excel(
         tmp_path=tmp_path,
         sheet="S",
         cells=(
             *_DATA,
             LiveExcelCell("E1", formula="=NA()"),
+            LiveExcelCell("E2", formula="=1/0"),
+            LiveExcelCell("F1", value=1),
+            LiveExcelCell("F2", formula="=NA()"),
+            LiveExcelCell("F3", value=2),
+            LiveExcelCell("F4", formula="=1/0"),
+            LiveExcelCell("J1", formula="=NA()"),
+            LiveExcelCell("K1", value="b"),
             LiveExcelCell("D1", formula='=SUMIFS(C1:C3,A1:A4,"a")'),
             LiveExcelCell("D2", formula='=SUMIFS(C1:C4,A1:A4,"a",B1:E1,1)'),
             LiveExcelCell("D3", formula='=SUMIFS(C1,A1:A4,"a")'),
             LiveExcelCell("D4", formula="=SUMIFS(C1:C4,A1:A4,E1)"),
             LiveExcelCell("D5", formula="=SUMIFS(C1:C3,A1:A4,E1)"),
+            LiveExcelCell("D6", formula="=SUMIFS(C1:C4,F1:F4,E1)"),
+            LiveExcelCell("D7", formula="=SUMIFS(C1:C4,F1:F4,NA())"),
+            LiveExcelCell("D8", formula="=SUMIFS(C1:C4,F1:F4,E2)"),
+            LiveExcelCell("D9", formula='=SUMIFS(J1,K1,"a")'),
         ),
-        targets=("S!D1", "S!D2", "S!D3", "S!D4", "S!D5"),
+        targets=(
+            "S!D1",
+            "S!D2",
+            "S!D3",
+            "S!D4",
+            "S!D5",
+            "S!D6",
+            "S!D7",
+            "S!D8",
+            "S!D9",
+        ),
         workbook_stem="sumifs_shapes",
     )

@@ -241,7 +241,7 @@ def _criteria_compare(op: str, left: T, right: T) -> bool:
 
 def _value_matches_criteria(cell_value: CellValue, criteria: CellValue) -> bool:
     if isinstance(criteria, XlError):
-        return False
+        return cell_value is criteria
     if not isinstance(criteria, str):
         target = criteria
         if isinstance(cell_value, XlError):
@@ -413,21 +413,23 @@ def sumif_cells(
         if not _value_matches_criteria(crit_val, criteria):
             continue
         value = crit_val if sum_range is None else cast(CellValue, sum_grid.at_flat(index0))
-        total = _add_matched_sum_cell(total, value)
-        if isinstance(total, XlError):
-            return total
+        added = _add_matched_sum_cell(total, value)
+        if isinstance(added, XlError):
+            return added
+        total = added
     return total
 
 
 def sumifs_cells(sum_range: CellValue, *criteria_pairs: CellValue) -> float | XlError:
-    """Return the sum of `sum_range` cells whose row matches every criteria pair.
+    """Return the sum of `sum_range` cells whose position matches every criteria pair.
 
     Follows Excel SUMIFS: a cell is added only when each `criteria_range` cell
     at the same position matches its criteria. Only numbers are added (text,
     booleans and blanks are skipped); errors in unmatched positions are
-    ignored, while an error in a matched sum cell propagates. Unlike SUMIF,
-    ranges whose shape differs from `sum_range` give `#VALUE!`: Excel does not
-    resize them.
+    ignored, while an error in a matched sum cell propagates. An error-valued
+    criterion matches cells holding that same error rather than propagating.
+    Unlike SUMIF, ranges whose shape differs from `sum_range` give `#VALUE!`:
+    Excel does not resize them.
 
     Cells are read lazily: criteria ranges stop at the first pair that fails
     for a position, and the sum cell is read only for matching positions.
@@ -438,26 +440,24 @@ def sumifs_cells(sum_range: CellValue, *criteria_pairs: CellValue) -> float | Xl
             least one pair.
 
     Returns:
-        The sum, the first `XlError` criteria, the first error found in a
-        matched sum cell, or `#VALUE!` for bad arity or mismatched shapes.
+        The sum, the first error found in a matched sum cell, or `#VALUE!` for
+        bad arity or mismatched shapes.
     """
     if not criteria_pairs or len(criteria_pairs) % 2:
         return XlError.VALUE
     criteria = criteria_pairs[1::2]
-    for criterion in criteria:
-        if isinstance(criterion, XlError):
-            return criterion
     sum_grid = _as_grid(sum_range)
     shape = (sum_grid.nrows, sum_grid.ncols)
     crit_grids = [_as_grid(rng) for rng in criteria_pairs[0::2]]
     if any((grid.nrows, grid.ncols) != shape for grid in crit_grids):
         return XlError.VALUE
     pairs = list(zip(crit_grids, criteria, strict=True))
-    total: float | XlError = 0.0
+    total = 0.0
     for index0 in _positions_matching_all(sum_grid.size, pairs):
-        total = _add_matched_sum_cell(total, cast(CellValue, sum_grid.at_flat(index0)))
-        if isinstance(total, XlError):
-            return total
+        added = _add_matched_sum_cell(total, cast(CellValue, sum_grid.at_flat(index0)))
+        if isinstance(added, XlError):
+            return added
+        total = added
     return total
 
 

@@ -107,3 +107,21 @@ def test_error_in_matched_sum_cell_propagates(shaped: bool) -> None:
 def test_mismatched_shape_is_value_error(shaped: bool) -> None:
     graph = _graph(_DATA, '=SUMIFS(S!C1:C4,S!A1:A4,"a",S!B1:B3,1)', shaped=shaped)
     assert _eval(graph) == XlError.VALUE
+
+
+@shaped_ids
+def test_error_criteria_matches_error_cells_and_yields_value_on_mismatch(shaped: bool) -> None:
+    cols: dict[str, list[object]] = {
+        "A": [1, XlError.NA, 2, XlError.DIV],
+        "C": [10, 20, 5, 7],
+        "E": [XlError.NA],
+    }
+    assert _eval(_graph(cols, "=SUMIFS(S!C1:C4,S!A1:A4,S!E1)", shaped=shaped)) == 20.0
+    assert _eval(_graph(cols, "=SUMIFS(S!C1:C4,S!A1:A4,NA())", shaped=shaped)) == 20.0
+    assert _eval(_graph(cols, "=SUMIFS(S!C1:C3,S!A1:A4,S!E1)", shaped=shaped)) == XlError.VALUE
+
+
+@shaped_ids
+def test_single_cell_range_ignores_unmatched_error(shaped: bool) -> None:
+    cols: dict[str, list[object]] = {"A": ["b"], "C": [XlError.NA]}
+    assert _eval(_graph(cols, '=SUMIFS(S!C1,S!A1,"a")', shaped=shaped)) == 0.0

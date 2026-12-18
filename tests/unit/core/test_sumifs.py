@@ -55,9 +55,19 @@ def test_error_in_matched_sum_cell_propagates() -> None:
     assert sumifs_cells(sums, _col([1, 2]), 2, _col([1, 1], col=2), 1) == XlError.REF
 
 
-def test_error_criteria_propagates() -> None:
-    sums = _col([10, 20], col=3)
-    assert sumifs_cells(sums, _col([1, 2]), 1, _col([1, 1], col=2), XlError.NA) == XlError.NA
+def test_error_criteria_matches_same_error_cells() -> None:
+    sums = _col([10, 20, 5, 7], col=3)
+    keys = _col([1, XlError.NA, 2, XlError.DIV])
+    assert sumifs_cells(sums, keys, XlError.NA) == 20.0
+    assert sumifs_cells(sums, keys, XlError.DIV) == 7.0
+    assert sumifs_cells(sums, keys, XlError.REF) == 0.0
+    assert sumifs_cells(sums, _col(["a", "a", "b", "a"], col=2), "a", keys, XlError.NA) == 20.0
+
+
+def test_shape_mismatch_with_error_criteria_is_value_error() -> None:
+    assert (
+        sumifs_cells(_col([10, 20], col=3), _col([1, XlError.NA, 2]), XlError.NA) == XlError.VALUE
+    )
 
 
 def test_matched_text_bool_and_blank_sum_cells_are_skipped() -> None:
