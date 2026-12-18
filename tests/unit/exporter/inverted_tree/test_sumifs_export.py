@@ -371,3 +371,104 @@ def test_bound_series_sumifs_folds_and_uses_views(tmp_path: Path) -> None:
     package = load_package(modules, tmp_path)
     result = invoke_public_compute(package, package.compute_result, {})
     assert (result[2020], result[2021]) == (pytest.approx(10.0), pytest.approx(25.0))
+
+
+def test_error_valued_criteria_matches_error_cells_without_eager_raise(tmp_path: Path) -> None:
+    """Error-producing criteria match same-error cells and yield #VALUE! on shape mismatch."""
+    workbook = write_workbook(
+        tmp_path / "sumifs_err_crit.xlsx",
+        {
+            "Engine": {
+                "A2": 2020,
+                "A3": 2021,
+                "A4": 2022,
+                "A5": 2023,
+                "B2": "=1+0",
+                "B3": "=1/0",
+                "B4": "=2+0",
+                "B5": "=NA()",
+                "C2": 10,
+                "C3": 20,
+                "C4": 5,
+                "C5": 7,
+                "E2": "=1/0",
+                "F2": "=SUMIFS(C2:C5,B2:B5,NA())",
+                "F3": "=SUMIFS(C2:C5,B2:B5,1/0)",
+                "F4": "=SUMIFS(C2:C5,B2:B5,E2)",
+                "F5": "=SUMIFS(C2:C4,B2:B5,NA())",
+                "F6": '=SUMIFS(C2:C5,B2:B5,"#DIV/0!")',
+            }
+        },
+    )
+    document = bindings_document(
+        series_entry(
+            "keys", "Engine!B2:B5", layout="series", direction="internal", label_column="A"
+        ),
+        series_entry(
+            "vals", "Engine!C2:C5", layout="series", direction="constant", label_column="A"
+        ),
+        series_entry("err_crit", "Engine!E2", direction="internal"),
+        series_entry("direct_na", "Engine!F2", direction="output"),
+        series_entry("direct_div", "Engine!F3", direction="output"),
+        series_entry("cell_div", "Engine!F4", direction="output"),
+        series_entry("mismatch_na", "Engine!F5", direction="output"),
+        series_entry("text_div", "Engine!F6", direction="output"),
+    )
+    package = load_package(generate_inverted(workbook, document), tmp_path)
+    assert invoke_public_compute(package, package.compute_direct_na, {}) == pytest.approx(7.0)
+    assert invoke_public_compute(package, package.compute_direct_div, {}) == pytest.approx(20.0)
+    assert invoke_public_compute(package, package.compute_cell_div, {}) == pytest.approx(20.0)
+    assert invoke_public_compute(package, package.compute_mismatch_na, {}) == "#VALUE!"
+    assert invoke_public_compute(package, package.compute_text_div, {}) == pytest.approx(20.0)
+
+
+def test_single_cell_range_errors_do_not_raise_eagerly(tmp_path: Path) -> None:
+    """Single-cell range operands evaluate lazily so unmatched errors and mismatches match Excel."""
+    workbook = write_workbook(
+        tmp_path / "sumifs_single_cell_err.xlsx",
+        {
+            "Engine": {
+                "A1": "a",
+                "A2": "a",
+                "J1": "=NA()",
+                "K1": "b",
+                "J2": 10,
+                "K2": "=1/0",
+                "F1": '=SUMIFS(J1,K1,"a")',
+                "F2": '=SUMIFS(J2,K2,"a")',
+                "F3": "=SUMIFS(J2,K2,1/0)",
+                "F4": '=SUMIFS(J1,A1:A2,"a")',
+            }
+        },
+    )
+    document = bindings_document(
+        series_entry("a1", "Engine!A1", direction="constant"),
+        series_entry("a2", "Engine!A2", direction="constant"),
+        series_entry("j1", "Engine!J1", direction="internal"),
+        series_entry("k1", "Engine!K1", direction="constant"),
+        series_entry("j2", "Engine!J2", direction="constant"),
+        series_entry("k2", "Engine!K2", direction="internal"),
+        series_entry("unmatched_sum_err", "Engine!F1", direction="output"),
+        series_entry("unmatched_crit_err", "Engine!F2", direction="output"),
+        series_entry("matched_crit_err", "Engine!F3", direction="output"),
+        series_entry("mismatch_sum_err", "Engine!F4", direction="output"),
+    )
+    package = load_package(generate_inverted(workbook, document), tmp_path)
+    assert invoke_public_compute(package, package.compute_unmatched_sum_err, {}) == pytest.approx(
+        0.0
+    )
+    assert invoke_public_compute(package, package.compute_unmatched_crit_err, {}) == pytest.approx(
+        0.0
+    )
+    assert invoke_public_compute(package, package.compute_matched_crit_err, {}) == pytest.approx(
+        10.0
+    )
+    assert invoke_public_compute(package, package.compute_mismatch_sum_err, {}) == "#VALUE!"
+
+
+def test_non_reference_range_argument_fails_closed(tmp_path: Path) -> None:
+    """Non-reference range arguments fail closed with a SUMIFS-specific message."""
+    with pytest.raises(
+        InvertedTreeExportError, match="SUMIFS range arguments must be worksheet references"
+    ):
+        _compute(tmp_path, _CELLS, "=SUMIFS(C1:C4,1+1,2)")
