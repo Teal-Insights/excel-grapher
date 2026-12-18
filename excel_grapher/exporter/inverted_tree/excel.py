@@ -658,9 +658,24 @@ def xl_sumif(*args: object) -> object:
     return _shared_value(_shared_sumif, *args)
 
 
+def _eval_criteria_operand(value: object) -> object:
+    """Evaluate a criteria thunk or plain value, preserving raised errors as sentinels."""
+    if callable(value):
+        try:
+            result = cast("Callable[[], object]", value)()
+        except XlError as exc:
+            return CoreXlError(exc.code)
+        return _shared_operand(result)
+    return _shared_operand(value)
+
+
 def xl_sumifs(*args: object) -> object:
     """Compute SUMIFS with the shared criteria implementation."""
-    return _shared_value(_shared_sumifs, *args)
+    resolved = tuple(
+        _eval_criteria_operand(arg) if index > 0 and index % 2 == 0 else _shared_operand(arg)
+        for index, arg in enumerate(args)
+    )
+    return _call_shared(_shared_sumifs, *resolved)
 
 
 def xl_round(*args: object) -> object:
