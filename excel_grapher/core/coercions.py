@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Iterator
 from datetime import date, datetime
 from typing import TypeVar, cast
@@ -172,6 +173,40 @@ def to_bool(value: FormulaValue) -> bool | XlError:
 
 def excel_casefold(value: str) -> str:
     return value.casefold()
+
+
+def wildcard_regex(pattern: str, *, anchored: bool) -> re.Pattern[str]:
+    """Compile an Excel wildcard pattern into a case-insensitive regex.
+
+    `*` matches any run of characters, `?` any single character, and `~`
+    escapes the next character (a trailing `~` is literal). Criteria functions
+    (`COUNTIF`, `SUMIF`, …) match the whole cell (`anchored=True`); `SEARCH`
+    finds the pattern anywhere (`anchored=False`).
+
+    Args:
+        pattern: Excel wildcard text.
+        anchored: Whether the regex must match the whole string.
+
+    Returns:
+        The compiled pattern.
+    """
+    out: list[str] = ["^"] if anchored else []
+    i = 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "~" and i + 1 < len(pattern):
+            i += 1
+            out.append(re.escape(pattern[i]))
+        elif ch == "*":
+            out.append(".*")
+        elif ch == "?":
+            out.append(".")
+        else:
+            out.append(re.escape(ch))
+        i += 1
+    if anchored:
+        out.append("$")
+    return re.compile("".join(out), re.IGNORECASE)
 
 
 def flatten(*args: object) -> Iterator[FormulaValue]:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import cast
 
-from .coercions import as_scalar, to_number, to_string
+from .coercions import as_scalar, to_number, to_string, wildcard_regex
 from .types import CellValue, XlError
 
 __all__ = [
@@ -15,6 +15,7 @@ __all__ = [
     "mid_chars",
     "numbervalue_parse",
     "right_chars",
+    "search_text",
     "substitute_text",
     "text_format",
     "trim_text",
@@ -276,3 +277,41 @@ def value_from_text(text: CellValue) -> float | XlError:
     if parsed is XlError.VALUE and isinstance(text, str):
         return to_number(text)
     return parsed
+
+
+def search_text(
+    find_text: CellValue, within_text: CellValue, start_num: CellValue = 1
+) -> int | XlError:
+    """Return the 1-based position of `find_text` in `within_text` (Excel `SEARCH`).
+
+    Matching is case-insensitive and supports Excel wildcards (`?`, `*`, `~`).
+    Numbers and booleans are searched as their text. An empty `find_text`
+    matches at `start_num`.
+
+    Args:
+        find_text: Text or wildcard pattern to find.
+        within_text: Text to search.
+        start_num: 1-based position to start from; truncated to an integer.
+
+    Returns:
+        The position of the first match at or after `start_num`; the first
+        error argument; or `#VALUE!` when `start_num` is below 1 or past the
+        end of `within_text`, or there is no match.
+    """
+    find_scalar = as_scalar(find_text)
+    if isinstance(find_scalar, XlError):
+        return find_scalar
+    within_scalar = as_scalar(within_text)
+    if isinstance(within_scalar, XlError):
+        return within_scalar
+    start_value = to_number(start_num)
+    if isinstance(start_value, XlError):
+        return start_value
+    within = to_string(cast(CellValue, within_scalar))
+    start = int(start_value)
+    if start < 1 or start > len(within):
+        return XlError.VALUE
+    found = wildcard_regex(to_string(cast(CellValue, find_scalar)), anchored=False).search(
+        within, start - 1
+    )
+    return XlError.VALUE if found is None else found.start() + 1

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import numbers
-import re
 from collections.abc import Iterator
 from decimal import ROUND_HALF_UP, Decimal
 from typing import TypeVar, cast
@@ -15,6 +14,7 @@ from .coercions import (
     to_bool,
     to_number,
     to_string,
+    wildcard_regex,
 )
 from .grid import Grid
 from .types import CellValue, XlError
@@ -194,25 +194,6 @@ def stdev_cells(*args: CellValue) -> float | XlError:
     return float(variance**0.5)
 
 
-def _wildcard_to_regex(pattern: str) -> re.Pattern[str]:
-    out: list[str] = ["^"]
-    i = 0
-    while i < len(pattern):
-        ch = pattern[i]
-        if ch == "~" and i + 1 < len(pattern):
-            i += 1
-            out.append(re.escape(pattern[i]))
-        elif ch == "*":
-            out.append(".*")
-        elif ch == "?":
-            out.append(".")
-        else:
-            out.append(re.escape(ch))
-        i += 1
-    out.append("$")
-    return re.compile("".join(out), re.IGNORECASE)
-
-
 def _parse_countif_criteria(criteria: str) -> tuple[str | None, str]:
     s = criteria.strip()
     for op in (">=", "<=", "<>", ">", "<", "="):
@@ -268,7 +249,7 @@ def _value_matches_criteria(cell_value: CellValue, criteria: CellValue) -> bool:
         if any(ch in rhs for ch in ("*", "?", "~")):
             if not isinstance(cell_value, str):
                 return False
-            rx = _wildcard_to_regex(rhs)
+            rx = wildcard_regex(rhs, anchored=True)
             return rx.match(cell_value) is not None
         return excel_casefold(to_string(cell_value)) == excel_casefold(rhs)
 
