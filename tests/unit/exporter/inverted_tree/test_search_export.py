@@ -75,3 +75,23 @@ def test_search_copied_down_an_output_series(tmp_path: Path) -> None:
     package = load_package(generate_inverted(workbook, document), tmp_path)
     result = invoke_public_compute(package, package.compute_result, {})
     assert (result[2020], result[2021]) == (7, 5)
+
+
+def test_search_with_runtime_input_and_left(tmp_path: Path) -> None:
+    """SEARCH over a dynamic runtime input composes cleanly with LEFT/IFERROR."""
+    workbook = write_workbook(
+        tmp_path / "search_input.xlsx",
+        {
+            "Engine": {
+                "A1": "Gross debt",
+                "B1": '=IFERROR(LEFT(A1,SEARCH(" ",A1)-1),A1)',
+            }
+        },
+    )
+    document = bindings_document(
+        series_entry("label", "Engine!A1", direction="input", dtype="string"),
+        series_entry("prefix", "Engine!B1", direction="output", dtype="string"),
+    )
+    package = load_package(generate_inverted(workbook, document), tmp_path)
+    assert invoke_public_compute(package, package.compute_prefix, {"label": "Net revenue"}) == "Net"
+    assert invoke_public_compute(package, package.compute_prefix, {"label": "EBITDA"}) == "EBITDA"

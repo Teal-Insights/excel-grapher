@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import cast
 
 from .coercions import as_scalar, to_number, to_string, wildcard_regex
@@ -308,10 +309,15 @@ def search_text(
     if isinstance(start_value, XlError):
         return start_value
     within = to_string(cast(CellValue, within_scalar))
+    if not math.isfinite(start_value):
+        return XlError.VALUE
     start = int(start_value)
     if start < 1 or start > len(within):
         return XlError.VALUE
-    found = wildcard_regex(to_string(cast(CellValue, find_scalar)), anchored=False).search(
+    find = to_string(cast(CellValue, find_scalar))
+    if not find:
+        return start
+    found = wildcard_regex(find, anchored=False, trailing_tilde_literal=False).search(
         within, start - 1
     )
     return XlError.VALUE if found is None else found.start() + 1
