@@ -118,6 +118,7 @@ _SKIP_ERROR_PRECHECK = {
     "COUNTIF",
     "AVERAGEIF",
     "SUMIF",
+    "SUMIFS",
     # Logical reductions: short-circuit and fail-fast over lazy ranges.
     "AND",
     "OR",
