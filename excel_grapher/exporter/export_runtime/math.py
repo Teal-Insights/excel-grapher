@@ -20,6 +20,7 @@ from excel_grapher.core.math_funcs import (
     stdev_cells,
     sum_cells,
     sumif_cells,
+    sumifs_cells,
 )
 
 from .errors import raise_if_sentinel_float, raise_if_sentinel_int
@@ -41,6 +42,7 @@ __all__ = [
     "xl_stdev",
     "xl_sum",
     "xl_sumif",
+    "xl_sumifs",
 ]
 
 
@@ -105,6 +107,11 @@ def xl_sumif(
 ) -> float:
     """Return the sum of cells matching criteria, raising on Excel errors."""
     return raise_if_sentinel_float(sumif_cells(range_values, criteria, sum_range))
+
+
+def xl_sumifs(sum_range: CellValue, *criteria_pairs: CellValue) -> float:
+    """Return the sum of cells matching every criteria pair, raising on Excel errors."""
+    return raise_if_sentinel_float(sumifs_cells(sum_range, *criteria_pairs))
 
 
 def xl_large(array: CellValue, k: CellValue) -> float:
