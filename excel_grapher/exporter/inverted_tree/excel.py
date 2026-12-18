@@ -70,6 +70,7 @@ from excel_grapher.exporter.export_runtime.text import xl_lower as _shared_lower
 from excel_grapher.exporter.export_runtime.text import xl_mid as _shared_mid
 from excel_grapher.exporter.export_runtime.text import xl_numbervalue as _shared_numbervalue
 from excel_grapher.exporter.export_runtime.text import xl_right as _shared_right
+from excel_grapher.exporter.export_runtime.text import xl_search as _shared_search
 from excel_grapher.exporter.export_runtime.text import xl_substitute as _shared_substitute
 from excel_grapher.exporter.export_runtime.text import xl_text as _shared_text
 from excel_grapher.exporter.export_runtime.text import xl_trim as _shared_trim
@@ -736,6 +737,11 @@ def xl_trim(*args: object) -> object:
 def xl_len(*args: object) -> object:
     """Return text character length with the shared Excel implementation."""
     return _shared_value(_shared_len, *args)
+
+
+def xl_search(*args: object) -> object:
+    """Find text with the shared Excel SEARCH implementation."""
+    return _shared_value(_shared_search, *args)
 
 
 def xl_substitute(*args: object) -> object:

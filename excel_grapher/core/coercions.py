@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Iterator
 from datetime import date, datetime
+from functools import lru_cache
 from typing import TypeVar, cast
 
 # Imported for isinstance checks; stripped when coercions are embedded (Range is
@@ -172,6 +174,50 @@ def to_bool(value: FormulaValue) -> bool | XlError:
 
 def excel_casefold(value: str) -> str:
     return value.casefold()
+
+
+@lru_cache(maxsize=256)
+def wildcard_regex(
+    pattern: str, *, anchored: bool, trailing_tilde_literal: bool = True
+) -> re.Pattern[str]:
+    """Compile an Excel wildcard pattern into a case-insensitive regex.
+
+    `*` matches any run of characters (including line breaks), `?` any single
+    character (including line breaks), and `~` escapes the next character.
+    Criteria functions (`COUNTIF`, `SUMIF`, …) match the whole string
+    (`anchored=True`) and treat a trailing `~` as literal; `SEARCH` finds the
+    pattern anywhere (`anchored=False`) and ignores a trailing `~`.
+
+    Args:
+        pattern: Excel wildcard text.
+        anchored: Whether the regex must match the whole string.
+        trailing_tilde_literal: Whether a trailing unescaped `~` matches a
+            literal tilde (`True` for criteria functions, `False` for `SEARCH`).
+
+    Returns:
+        The compiled pattern.
+    """
+    out: list[str] = [r"\A"] if anchored else []
+    i = 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "~":
+            if i + 1 < len(pattern):
+                i += 1
+                out.append(re.escape(pattern[i]))
+            elif trailing_tilde_literal:
+                out.append(re.escape(ch))
+        elif ch == "*":
+            if not out or out[-1] != ".*":
+                out.append(".*")
+        elif ch == "?":
+            out.append(".")
+        else:
+            out.append(re.escape(ch))
+        i += 1
+    if anchored:
+        out.append(r"\Z")
+    return re.compile("".join(out), re.IGNORECASE | re.DOTALL)
 
 
 def flatten(*args: object) -> Iterator[FormulaValue]:

@@ -113,6 +113,7 @@ _DIRECT_FUNC_HELPERS: dict[str, str] = {
     "RIGHT": "xl_right",
     "ROUND": "xl_round",
     "ROUNDDOWN": "xl_rounddown",
+    "SEARCH": "xl_search",
     "STDEV": "xl_stdev",
     "SUBSTITUTE": "xl_substitute",
     "SUM": "xl_sum",
