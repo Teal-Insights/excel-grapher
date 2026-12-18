@@ -21,6 +21,7 @@ from excel_grapher.core.math_funcs import (
     stdev_cells,
     sum_cells,
     sumif_cells,
+    sumifs_cells,
 )
 from excel_grapher.core.numpy_support import np
 from excel_grapher.core.operator_thresholds import MIN_OPERATOR_FASTPATH_CELLS
@@ -51,6 +52,7 @@ __all__ = [
     "xl_stdev",
     "xl_sum",
     "xl_sumif",
+    "xl_sumifs",
     "xl_sumproduct",
 ]
 
@@ -121,6 +123,10 @@ def xl_sumif(
     sum_range: CellValue | None = None,
 ) -> float | XlError:
     return sumif_cells(range_values, criteria, sum_range)
+
+
+def xl_sumifs(sum_range: CellValue, *criteria_pairs: CellValue) -> float | XlError:
+    return sumifs_cells(sum_range, *criteria_pairs)
 
 
 def xl_large(array: CellValue, k: CellValue) -> float | XlError:

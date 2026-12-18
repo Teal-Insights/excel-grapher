@@ -49,6 +49,7 @@ from excel_grapher.runtime.math import (
     xl_stdev,
     xl_sum,
     xl_sumif,
+    xl_sumifs,
     xl_sumproduct,
 )
 from excel_grapher.runtime.reference import xl_address
@@ -105,6 +106,7 @@ FUNCTIONS: dict[str, Callable[..., CellValue]] = {
     "COUNTIF": xl_countif,
     "AVERAGEIF": xl_averageif,
     "SUMIF": xl_sumif,
+    "SUMIFS": xl_sumifs,
     "SUMPRODUCT": xl_sumproduct,
     "ROUND": xl_round,
     "ROUNDDOWN": xl_rounddown,

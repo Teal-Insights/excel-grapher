@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.2.0 (2026-12-18)
+
+### Bug Fixes
+
+- **core**: Match error-valued criteria in SUMIFS and tighten accumulator typing
+  ([`8b711c6`](https://github.com/Teal-Insights/excel-grapher/commit/8b711c63eb6cee6ce9918fa19f7a01f578b91518))
+
+- **export**: Catch error criteria and lazy-wrap single-cell SUMIFS ranges
+  ([`866ee1d`](https://github.com/Teal-Insights/excel-grapher/commit/866ee1dd2062f333e031f066fe6a90802f2e3c6a))
+
+### Documentation
+
+- **plans**: Add SUMIFS implementation plan
+  ([`8dc7aa2`](https://github.com/Teal-Insights/excel-grapher/commit/8dc7aa224fa66473f62665b09d9e0ccd319c8145))
+
+- **plans**: Remove SUMIFS implementation plan
+  ([`0d7348b`](https://github.com/Teal-Insights/excel-grapher/commit/0d7348b9a0c5b6a9a612a5593710f9b6cb92536c))
+
+### Features
+
+- **core**: Add sumifs_cells criteria reduction
+  ([`6e8c215`](https://github.com/Teal-Insights/excel-grapher/commit/6e8c215fe4b4e5acf63ba7944babee55ca380a4e))
+
+- **evaluator**: Support SUMIFS
+  ([`6059947`](https://github.com/Teal-Insights/excel-grapher/commit/60599478b55609dba2f8aa811c9ff60a8e6cb7af))
+
+- **export**: Lower SUMIFS in inverted-tree exports
+  ([`04e4ea4`](https://github.com/Teal-Insights/excel-grapher/commit/04e4ea4329b0b8ad12f2df3c787b792d8292fe88))
+
+### Testing
+
+- **evaluator**: Add SUMIFS live-Excel parity
+  ([`ba80da1`](https://github.com/Teal-Insights/excel-grapher/commit/ba80da101b2271ec0b9252eeb9192bb71c387fe8))
+
+
 ## v25.1.0 (2026-12-17)
 
 ### Bug Fixes
