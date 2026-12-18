@@ -57,6 +57,20 @@ def test_export_averageif_wrapper_raises_for_same_input() -> None:
     assert cast(Any, exc_info.value).code == ns["XlError"].VALUE
 
 
+def test_export_search_runtime_finds_and_raises_on_no_match() -> None:
+    """Embedded `xl_search` carries its core helpers and raises Excel errors."""
+    code = emit_export_runtime({"xl_search"})
+    ns: dict[str, Any] = {}
+    exec(code, ns)
+    wrapper = ns["xl_search"]
+    assert wrapper("B?", "xabc") == 3
+    assert wrapper("a", "banana", 3) == 4
+    xl_error_exception = cast("type[BaseException]", ns["XlErrorException"])
+    with pytest.raises(xl_error_exception) as exc_info:
+        wrapper("z", "abc")
+    assert cast(Any, exc_info.value).code == ns["XlError"].VALUE
+
+
 def test_export_sumif_runtime_sums_and_raises_on_matched_error() -> None:
     """Embedded `xl_sumif` carries its core helpers and raises Excel errors."""
     code = emit_export_runtime({"xl_sumif"})

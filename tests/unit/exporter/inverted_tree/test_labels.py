@@ -1208,3 +1208,59 @@ def test_data_cell_output_driven_by_stage2_input_includes_stage1_driver(tmp_path
     assert plan.stage1_inputs_for_output("buckets", catalog, deps) == ("base_year",)
     assert plan.all_inputs_for_output("buckets", catalog, deps) == ("base_year", "rates")
     assert "buckets" in plan.series
+
+
+def test_search_in_labels_matches_evaluator(tmp_path: Path) -> None:
+    """SEARCH in formula-driven labels: wildcards, start_num, and #VALUE! via IFERROR/ISNUMBER."""
+    from excel_grapher.evaluator import FormulaEvaluator
+
+    formulas = {
+        "B1": '="k"&SEARCH("debt",A1)',
+        "C1": '="s"&SEARCH("D?B",A1,3)',
+        "D1": '=IF(ISNUMBER(SEARCH("ratio",A1)),"ratio","level")',
+        "E1": '="k"&IFERROR(SEARCH("zzz",A1),0)',
+    }
+    wb = write_workbook(
+        tmp_path / "search_labels.xlsx",
+        {
+            "Inputs": {
+                "A1": "Gross debt",
+                **formulas,
+                "B2": 1.0,
+                "C2": 2.0,
+                "D2": 3.0,
+                "E2": 4.0,
+            },
+            "Outputs": {"A1": "=SUM(Inputs!B2:E2)"},
+        },
+        cached_values={"Inputs": {"B1": "k7", "C1": "s7", "D1": "level", "E1": "k0"}},
+    )
+    bindings = bindings_document(
+        series_entry("name", "Inputs!A1", layout="scalar", direction="input", dtype="string"),
+        series_entry(
+            "vals",
+            "Inputs!B2:E2",
+            layout="series",
+            direction="input",
+            header_row=1,
+            key_concept="LBL",
+            key_read="string",
+        ),
+        series_entry("out", "Outputs!A1", layout="scalar", direction="output"),
+    )
+    bindings["concept_scheme"]["concepts"].append({"id": "LBL", "dtype": "string"})
+    catalog, _deps, _graph, plan = _build_plan(wb, bindings, targets=["Outputs!A1"])
+    labels_mod = _load_labels_pkg(tmp_path, "lbl_search", emit_labels_module(plan, catalog))
+    axis_id = plan.series["vals"].dynamic_axes["LBL"]
+
+    addresses = [f"Inputs!{cell}" for cell in formulas]
+    eval_graph = create_dependency_graph(wb, addresses, load_values=True)
+    ev_res = FormulaEvaluator(eval_graph).evaluate(addresses)
+    expected_keys = ("k7", "s7", "level", "k0")
+    assert tuple(ev_res[address] for address in addresses) == expected_keys
+    assert labels_mod.evaluate_axes({"name": "Gross debt"}, (axis_id,))[axis_id] == labels_mod.Axis(
+        "LBL", expected_keys, str
+    )
+    assert labels_mod.evaluate_axes({"name": "My debt ratio"}, (axis_id,))[
+        axis_id
+    ] == labels_mod.Axis("LBL", ("k4", "s4", "ratio", "k0"), str)

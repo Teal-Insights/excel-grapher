@@ -9,6 +9,7 @@ from excel_grapher.core.text_funcs import (
     mid_chars,
     numbervalue_parse,
     right_chars,
+    search_text,
     substitute_text,
     text_format,
     trim_text,
@@ -24,6 +25,7 @@ __all__ = [
     "xl_mid",
     "xl_numbervalue",
     "xl_right",
+    "xl_search",
     "xl_substitute",
     "xl_text",
     "xl_trim",
@@ -42,6 +44,12 @@ def xl_right(text: CellValue, num_chars: CellValue = 1) -> str | XlError:
 
 def xl_mid(text: CellValue, start_num: CellValue, num_chars: CellValue) -> str | XlError:
     return mid_chars(text, start_num, num_chars)
+
+
+def xl_search(
+    find_text: CellValue, within_text: CellValue, start_num: CellValue = 1
+) -> int | XlError:
+    return search_text(find_text, within_text, start_num)
 
 
 def xl_concatenate(*args: CellValue) -> str | XlError:

@@ -11,6 +11,7 @@ from excel_grapher.core.text_funcs import (
     mid_chars,
     numbervalue_parse,
     right_chars,
+    search_text,
     substitute_text,
     text_format,
     trim_text,
@@ -28,6 +29,7 @@ __all__ = [
     "xl_mid",
     "xl_numbervalue",
     "xl_right",
+    "xl_search",
     "xl_substitute",
     "xl_text",
     "xl_trim",
@@ -49,6 +51,11 @@ def xl_right(text: CellValue, num_chars: CellValue = 1) -> str:
 def xl_mid(text: CellValue, start_num: CellValue, num_chars: CellValue) -> str:
     """Return characters from the middle of text, raising on Excel errors."""
     return raise_if_sentinel_str(mid_chars(text, start_num, num_chars))
+
+
+def xl_search(find_text: CellValue, within_text: CellValue, start_num: CellValue = 1) -> int:
+    """Return the position of `find_text` in `within_text`, raising on Excel errors."""
+    return raise_if_sentinel_int(search_text(find_text, within_text, start_num))
 
 
 def xl_concatenate(*args: CellValue) -> str:
