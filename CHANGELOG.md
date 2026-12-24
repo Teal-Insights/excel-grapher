@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.3.2 (2026-12-24)
+
+### Bug Fixes
+
+- **grapher**: Ignore cell and range references inside string literals
+  ([`9919d2d`](https://github.com/Teal-Insights/excel-grapher/commit/9919d2d0d330ac4fe3a85ab71042652045d4b3d3))
+
+
 ## v25.3.1 (2026-12-24)
 
 ### Bug Fixes
