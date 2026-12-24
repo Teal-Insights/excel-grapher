@@ -177,7 +177,7 @@ Example manifest: [formula_override.bindings.yaml](https://github.com/Teal-Insig
 
 **Migration (all schema versions):** Leaf-mode bindings that accidentally included formula cells previously emitted a `partial_graph_overlap` warning and dropped those cells. They now **error** at validation. Either narrow `data_range` to leaves only or declare `input.mode: override`.
 
-**Evaluator note:** Durable override inputs (this feature) differ from transient per-call overlays tracked in [issue #122](https://github.com/Teal-Insights/excel-grapher/issues/122). `FormulaEvaluator` does not yet expose equivalent durable override semantics.
+**Evaluator note:** `input.mode: override` lets exported callers supply a value in place of a formula. For [what-if calculations](03-evaluator.qmd#what-if-calculations) on a graph, `FormulaEvaluator.evaluate(..., overrides=...)` accepts only non-formula leaves and applies the values to one call.
 
 ### Internal direction (schema 1.7.0+)
 
