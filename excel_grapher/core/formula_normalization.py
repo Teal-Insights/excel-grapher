@@ -28,18 +28,31 @@ from excel_grapher.core.address_keys import (
 _QUOTED_SHEET_PREFIX = quoted_sheet_prefix_regex()
 
 _FUNC_LIKE = frozenset({"IF", "OR", "AND", "NOT", "SUM", "MAX", "MIN", "AVG"})
-_STRING_LITERAL_RE = re.compile(r'"(?:[^"]|"")*"')
+# A double quote in a single-quoted sheet name is part of the name. In
+# unparseable formulas an unterminated string consumes the rest of the text.
+_QUOTED_TOKEN_RE = re.compile(rf'{_QUOTED_SHEET_PREFIX}|"(?:[^"]|"")*(?:"|\Z)')
+
+
+def string_literal_spans(formula: str) -> list[tuple[int, int]]:
+    """Return Excel string spans for masking without shifting reference offsets."""
+    if '"' not in formula:
+        return []
+    return [m.span() for m in _QUOTED_TOKEN_RE.finditer(formula) if m["sheet"] is None]
 
 
 def _mask_string_literals(formula: str) -> tuple[str, list[str]]:
     """Replace Excel string literals with placeholders so normalization skips them."""
     literals: list[str] = []
+    if '"' not in formula:
+        return formula, literals
 
     def _stash(match: re.Match[str]) -> str:
+        if match["sheet"] is not None:
+            return match[0]
         literals.append(match.group(0))
         return f"__XL_STR_{len(literals) - 1}__"
 
-    return _STRING_LITERAL_RE.sub(_stash, formula), literals
+    return _QUOTED_TOKEN_RE.sub(_stash, formula), literals
 
 
 def _unmask_string_literals(formula: str, literals: list[str]) -> str:

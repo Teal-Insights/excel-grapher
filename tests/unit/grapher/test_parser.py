@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import pytest
+
 from excel_grapher.grapher.parser import (
     CellRef,
     parse_cell_refs,
     parse_cell_refs_with_spans,
     parse_range_refs_with_spans,
+    parse_standalone_cell_refs_with_spans,
     split_top_level_choose,
     split_top_level_function,
     split_top_level_if,
@@ -148,6 +151,32 @@ class TestSplitTopLevelSwitch:
         """SWITCH with _xlfn. prefix should parse correctly."""
         result = split_top_level_switch("=_xlfn.SWITCH(A1, 1, B1)")
         assert result == ["A1", "1", "B1"]
+
+
+@pytest.mark.parametrize(
+    "address", ["A1:A3", "Sheet1!A1:A3", "Sheet1!A1:Sheet1!A3", "'My Sheet'!A1:A3"]
+)
+def test_literal_ranges_do_not_shift_real_reference_spans(address: str) -> None:
+    formula = f'="{address} B:B 3:4 C1"&SUM({address})&D2'
+    ((start, end, (i, j)),) = parse_range_refs_with_spans(formula)
+    assert (start.row, end.row) == (1, 3)
+    assert (i, j) == (formula.rindex(address), formula.rindex(address) + len(address))
+    assert parse_standalone_cell_refs_with_spans(formula) == [
+        (CellRef(sheet=None, column="D", row=2), (len(formula) - 2, len(formula)))
+    ]
+
+
+def test_double_quote_in_sheet_name_does_not_start_a_string() -> None:
+    formula = """='Bob''s " Data'!B2&"C3"&D4"""
+    assert parse_cell_refs(formula) == [
+        CellRef(sheet="Bob's \" Data", column="B", row=2),
+        CellRef(sheet=None, column="D", row=4),
+    ]
+
+
+def test_unterminated_literal_hides_remaining_references() -> None:
+    formula = '=A1&"see ""B2"" and C1:C3'
+    assert parse_cell_refs(formula) == [CellRef(sheet=None, column="A", row=1)]
 
 
 class TestParseRangeRefsWithSpans:
