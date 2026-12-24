@@ -138,6 +138,25 @@ def test_align_clusters_can_be_turned_off() -> None:
     assert max(xs) - min(xs) > 1.0
 
 
+@pytest.mark.parametrize(
+    "count,align,stacked", [(8, None, True), (9, None, False), (9, True, True)]
+)
+def test_rank_pull_alignment_by_cluster_count(
+    count: int, align: bool | None, stacked: bool
+) -> None:
+    n = 2 * count
+    clusters = [i // 2 for i in range(n)]
+    edges = [(i, i - 1) for i in range(1, n)]
+    pos = vl.clustered_force_layout(
+        n, edges, clusters, depths=range(n), rank_pull="between", align_clusters=align
+    )
+    xs = [m[0] for m in _cluster_means(pos, clusters).values()]
+    if stacked:
+        assert all(abs(x) < 1e-9 for x in xs)
+    else:
+        assert max(xs) - min(xs) > 1.0
+
+
 def test_align_clusters_needs_rank_pull() -> None:
     n, edges, clusters = _two_cliques()
     with pytest.raises(ValueError, match="align_clusters"):

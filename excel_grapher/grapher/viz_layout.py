@@ -17,9 +17,9 @@ pair count fits `FORCE_EXACT_PAIR_BUDGET`, and grid-based (pairs in
 neighboring cells only) beyond that.
 
 An optional weak vertical pull towards input depth keeps the input -> output
-direction readable: inputs sit at the top (smallest `y`). With a pull, cluster
-centroids are also aligned on the cross (`x`) axis, so clusters read as one
-input -> output column instead of a triangle.
+direction readable: inputs sit at the top (smallest `y`). With a pull, a few
+clusters stack in one input -> output column. Larger sets of clusters keep
+their horizontal spread.
 """
 
 from __future__ import annotations
@@ -62,8 +62,9 @@ FORCE_CENTER_STRENGTH = 0.01
 FORCE_INTER_CLUSTER_LINK_SCALE = 0.1
 FORCE_RANK_PULL = 0.05
 FORCE_RANK_PULL_WITHIN = 0.02
-# With a rank pull, put every cluster centroid on `x = 0` by default.
+# Limit automatic stacking so graphs with many series keep their 2D layout.
 FORCE_ALIGN_CLUSTERS = True
+FORCE_ALIGN_CLUSTERS_MAX = 8
 FORCE_TICKS = 80
 FORCE_REFINE_TICKS = 20
 FORCE_MAX_STEP = FORCE_LINK_DISTANCE
@@ -84,6 +85,7 @@ _GOLDEN_ANGLE = math.pi * (3.0 - math.sqrt(5.0))
 __all__ = [
     "DEFAULT_RANK_PULL",
     "FORCE_ALIGN_CLUSTERS",
+    "FORCE_ALIGN_CLUSTERS_MAX",
     "FORCE_CHARGE",
     "FORCE_LINK_DISTANCE",
     "FORCE_LINK_STRENGTH",
@@ -133,6 +135,7 @@ def viz_layout_js_config() -> dict[str, Any]:
         "rank_pull": FORCE_RANK_PULL,
         "rank_pull_within": FORCE_RANK_PULL_WITHIN,
         "align_clusters": FORCE_ALIGN_CLUSTERS,
+        "align_clusters_max": FORCE_ALIGN_CLUSTERS_MAX,
         "ticks": FORCE_TICKS,
         "max_step": FORCE_MAX_STEP,
         "disc_spacing": FORCE_DISC_SPACING,
@@ -399,9 +402,9 @@ def clustered_force_layout(
             inside each cluster). Inputs are pulled to the top.
         align_clusters: Put every cluster's centroid on `x = 0`, stacking
             clusters along the depth axis, so they read as one column. Each
-            cluster keeps its shape and depth position. Defaults to
-            `FORCE_ALIGN_CLUSTERS` when `rank_pull` is set, else off; needs a
-            pull.
+            cluster keeps its shape and depth position. Requires a rank pull.
+            With a pull, defaults to `FORCE_ALIGN_CLUSTERS` for up to
+            `FORCE_ALIGN_CLUSTERS_MAX` distinct clusters and off above that.
         tier: Size tier; defaults to `viz_tier(n)`. Repulsion is exact over
             all pairs while they fit `FORCE_EXACT_PAIR_BUDGET`, else exact
             inside clusters when those fit (not for `large`), else grid-based.
@@ -427,15 +430,17 @@ def clustered_force_layout(
             raise ValueError("rank_pull needs depths")
         if len(depths) != n:
             raise ValueError("depths must have one entry per node")
-    if align_clusters is None:
-        align_clusters = rank_pull != "none" and FORCE_ALIGN_CLUSTERS
-    elif align_clusters and rank_pull == "none":
+    if align_clusters and rank_pull == "none":
         raise ValueError("align_clusters needs a rank_pull")
     if n == 0:
         return np.zeros((0, 2), dtype=np.float64)
     tier = tier or viz_tier(n)
 
     cid_list, k = _cluster_ids(clusters)
+    if align_clusters is None:
+        align_clusters = (
+            rank_pull != "none" and FORCE_ALIGN_CLUSTERS and k <= FORCE_ALIGN_CLUSTERS_MAX
+        )
     cid = np.asarray(cid_list, dtype=np.int64)
     sizes = np.bincount(cid, minlength=k).astype(np.float64)
     radii = FORCE_DISC_SPACING * np.sqrt(sizes)
