@@ -23,6 +23,7 @@ from excel_grapher.core.formula_normalization import (
     NamedRangeReplacementState,
     build_named_range_replacement_state,
     normalize_excel_formula_with_name_state,
+    string_literal_spans,
 )
 from excel_grapher.core.range_shorthand import (
     SheetBounds,
@@ -139,7 +140,7 @@ def _reject_unmasked_ranges(formula: str, *, allow_unmasked_ranges: bool) -> Non
 
 
 def parse_cell_refs(formula: str, *, allow_unmasked_ranges: bool = False) -> list[CellRef]:
-    """Extract single-cell references from a formula.
+    """Extract single-cell references outside Excel string literals.
 
     This function does not expand ranges. Use `parse_range_refs_with_spans`
     plus expand_range.
@@ -151,6 +152,7 @@ def parse_cell_refs(formula: str, *, allow_unmasked_ranges: bool = False) -> lis
     if not isinstance(formula, str) or not formula.startswith("="):
         return []
 
+    formula = mask_spans(formula, string_literal_spans(formula))
     _reject_unmasked_ranges(formula, allow_unmasked_ranges=allow_unmasked_ranges)
 
     out: list[CellRef] = []
@@ -186,6 +188,7 @@ def parse_cell_refs_with_spans(
     if not isinstance(formula, str) or not formula.startswith("="):
         return []
 
+    formula = mask_spans(formula, string_literal_spans(formula))
     _reject_unmasked_ranges(formula, allow_unmasked_ranges=allow_unmasked_ranges)
 
     out: list[tuple[CellRef, tuple[int, int]]] = []
@@ -226,6 +229,7 @@ def parse_range_refs_with_spans(formula: str) -> list[tuple[CellRef, CellRef, tu
     if not isinstance(formula, str) or not formula.startswith("="):
         return []
 
+    formula = mask_spans(formula, string_literal_spans(formula))
     out: list[tuple[CellRef, CellRef, tuple[int, int]]] = []
 
     for m in _RANGE_WHOLE_COL_QUOTED_RE.finditer(formula):

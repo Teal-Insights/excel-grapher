@@ -100,6 +100,40 @@ def test_linear_dependency_is_extracted_as_two_nodes_with_one_edge(
     assert graph.leaf_classification is None
 
 
+@pytest.mark.parametrize(
+    ("formula", "expected"),
+    [
+        ('=IF(B13>0,"C13 is large",D13)', {"Sheet1!B13", "Sheet1!D13"}),
+        ('="value at C14 is "&B14', {"Sheet1!B14"}),
+        ('=B15&" says ""C15"""', {"Sheet1!B15"}),
+        ('="see Sheet1!C16 then "&B16', {"Sheet1!B16"}),
+        ('="C17 has data "&B17', {"Sheet1!B17"}),
+        ('="see Sheet2!A1 then "&B29', {"Sheet1!B29"}),
+        ('="A1:A5"&SUM(D1:D3)', {"Sheet1!D1", "Sheet1!D2", "Sheet1!D3"}),
+        ('=INDIRECT("B1")&"C1"', {"Sheet1!B1"}),
+    ],
+)
+def test_string_literals_are_not_static_dependencies(
+    workbook_factory: WorkbookFactory, formula: str, expected: set[str]
+) -> None:
+    def populate(ws, wb) -> None:
+        wb.add_worksheet("Sheet2")
+        ws.write_formula("E1", formula)
+
+    graph = create_dependency_graph(workbook_factory(populate), ["Sheet1!E1"], load_values=False)
+    assert graph.get_dependencies("Sheet1!E1") == expected
+
+
+def test_string_literals_are_ignored_in_fallback_extraction(
+    workbook_factory: WorkbookFactory,
+) -> None:
+    path = workbook_factory(lambda ws, _wb: write_single_row(ws, ('=@B1&"C1 D1:D3"', 1)))
+    graph = create_dependency_graph(path, ["Sheet1!A1"], capture_dependency_provenance=True)
+    node = graph.get_node("Sheet1!A1")
+    assert node is not None and node.formula_ast is None
+    assert graph.get_dependencies("Sheet1!A1") == {"Sheet1!B1"}
+
+
 def test_conditions_are_extracted_as_unguarded_but_conditional_branches_as_guarded(
     workbook_factory: WorkbookFactory,
 ) -> None:
