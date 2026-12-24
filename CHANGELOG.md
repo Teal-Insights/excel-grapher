@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.4.0 (2026-12-24)
+
+### Features
+
+- **evaluator**: Support per-call leaf overrides without changing graph values
+  ([`c746ad0`](https://github.com/Teal-Insights/excel-grapher/commit/c746ad082f90fbd3ce3cd5c1f2288a0080f454f9))
+
+
 ## v25.3.2 (2026-12-24)
 
 ### Bug Fixes
