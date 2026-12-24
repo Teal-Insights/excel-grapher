@@ -116,7 +116,7 @@ def _role_dag() -> dict:
 def _cluster_x(out: dict, clusters: list[int]) -> list[float]:
     return [
         sum(x for x, c in zip(out["x"], clusters, strict=True) if c == k) / clusters.count(k)
-        for k in range(3)
+        for k in dict.fromkeys(clusters)
     ]
 
 
@@ -135,6 +135,29 @@ def test_align_clusters_can_be_turned_off() -> None:
     payload = {**_role_dag(), "rankPull": "everywhere", "alignClusters": False}
     xs = _cluster_x(_run(_LAYOUT, payload), payload["clusters"])
     assert max(xs) - min(xs) > 1.0
+
+
+@pytest.mark.parametrize(
+    "count,align,stacked", [(8, None, True), (9, None, False), (9, True, True)]
+)
+def test_rank_pull_alignment_by_cluster_count(
+    count: int, align: bool | None, stacked: bool
+) -> None:
+    n = 2 * count
+    clusters = [i // 2 for i in range(n)]
+    payload = {
+        "n": n,
+        "clusters": clusters,
+        "edges": [[i, i - 1] for i in range(1, n)],
+        "depths": list(range(n)),
+        "rankPull": "between",
+        "alignClusters": align,
+    }
+    xs = _cluster_x(_run(_LAYOUT, payload), clusters)
+    if stacked:
+        assert all(abs(x) < 1e-9 for x in xs)
+    else:
+        assert max(xs) - min(xs) > 1.0
 
 
 def test_relayout_group_moves_only_members_and_keeps_centroid() -> None:

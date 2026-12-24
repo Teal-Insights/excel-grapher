@@ -154,8 +154,8 @@
 
   // Multilevel clustered force. `o`: n, edges ([u, v] pairs), clusters (one
   // label per node), depths (input depth per node), rankPull
-  // ("none" | "between" | "everywhere"), alignClusters (defaults to
-  // cfg.align_clusters with a pull; puts every cluster centroid on x = 0).
+  // ("none" | "between" | "everywhere"), alignClusters (stack on x = 0
+  // with a pull; automatic stacking is limited to cfg.align_clusters_max).
   // Returns {x, y} centered on 0.
   function clusteredLayout(o, cfg) {
     var n = o.n;
@@ -164,8 +164,6 @@
     if (!n) return { x: x, y: y };
     var pull = o.rankPull || "none";
     var depths = pull === "none" ? null : o.depths;
-    var align =
-      pull !== "none" && (o.alignClusters == null ? !!cfg.align_clusters : !!o.alignClusters);
     var ids = {};
     var cid = new Int32Array(n);
     var k = 0;
@@ -174,6 +172,9 @@
       if (!(key in ids)) ids[key] = k++;
       cid[i] = ids[key];
     }
+    var align =
+      pull !== "none" &&
+      (o.alignClusters == null ? cfg.align_clusters && k <= cfg.align_clusters_max : o.alignClusters);
     var sizes = new Float64Array(k);
     for (i = 0; i < n; i++) sizes[cid[i]] += 1;
     var radii = new Float64Array(k);
