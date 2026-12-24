@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from copy import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast, overload
 
@@ -27,7 +28,7 @@ from excel_grapher.core.formula_ast import (
     resolve_whole_column_ref,
     resolve_whole_row_ref,
 )
-from excel_grapher.core.grid import Grid, Range
+from excel_grapher.core.grid import Grid, Range, Scalar
 from excel_grapher.core.logic_funcs import logical_if
 from excel_grapher.core.range_shorthand import (
     SheetBounds,
@@ -175,7 +176,8 @@ class FormulaEvaluator:
     ast_cache_maxsize: int = DEFAULT_AST_CACHE_MAXSIZE
 
     def __post_init__(self) -> None:
-        self._cache: dict[str, FormulaValue] = {}
+        self._blank_range_rects = normalize_blank_range_specs(self.blank_ranges)
+        self._reset_evaluation_state()
         self._ast_cache = AstCache(maxsize=self.ast_cache_maxsize)
         self._seed_ast_cache_from_graph()
         self._shape_fns: dict[str, ShapeEvalFn] = {}
@@ -183,10 +185,14 @@ class FormulaEvaluator:
         if table is not None:
             for shape_key, skeleton in table.shapes.items():
                 self._shape_fns[shape_key] = compile_formula_shape(self, skeleton)
+
+    def _reset_evaluation_state(self) -> None:
+        """Allocate independent value caches and dependency tracking for one scenario."""
+        self._overrides: dict[str, Scalar] = {}
+        self._cache: dict[str, FormulaValue] = {}
         self._call_stack: list[str] = []
         self._leaf_values: dict[str, FormulaValue] = {}  # For auto-detection
         self._iteration_values: dict[str, FormulaValue] = {}
-        self._blank_range_rects = normalize_blank_range_specs(self.blank_ranges)
         # Runtime dependency edges recorded as cells are evaluated. Unlike the
         # static graph edges (which freeze the build-time resolution of dynamic
         # refs such as OFFSET/INDIRECT under `use_cached_dynamic_refs`), these
@@ -289,13 +295,56 @@ class FormulaEvaluator:
 
         return handler
 
-    @overload
-    def evaluate(self, targets: str) -> FormulaValue: ...
+    def _with_overrides(self, overrides: Mapping[str, Scalar]) -> FormulaEvaluator:
+        """Share the graph and parsed ASTs without reseeding from every formula."""
+        scenario = copy(self)
+        scenario._reset_evaluation_state()
+        # Compiled shapes close over the original evaluator. Use the underlying
+        # ASTs so every reference, including lazy range reads, sees this scenario.
+        scenario._shape_fns = {}
+        for address, value in overrides.items():
+            key = normalize_address(address)
+            if key in scenario._overrides:
+                raise ValueError(f"Duplicate override for {key}")
+            node = self.graph.get_node(key)
+            if node is None:
+                raise KeyError(f"Cell {address} not found in graph")
+            if not node.is_leaf or node.has_formula or node.formula is not None:
+                raise ValueError(f"Override requires a leaf cell without a formula: {key}")
+            if self._blank_range_rects and address_in_blank_ranges(key, self._blank_range_rects):
+                raise ValueError(f"Cannot override {key} inside blank_ranges")
+            if not isinstance(value, Scalar):
+                raise TypeError(f"Override for {key} must be a scalar value")
+            scenario._overrides[key] = value
+        return scenario
 
     @overload
-    def evaluate(self, targets: Sequence[str]) -> dict[str, FormulaValue]: ...
+    def evaluate(
+        self, targets: str, *, overrides: Mapping[str, Scalar] | None = None
+    ) -> FormulaValue: ...
 
-    def evaluate(self, targets: str | Sequence[str]) -> FormulaValue | dict[str, FormulaValue]:
+    @overload
+    def evaluate(
+        self, targets: Sequence[str], *, overrides: Mapping[str, Scalar] | None = None
+    ) -> dict[str, FormulaValue]: ...
+
+    def evaluate(
+        self, targets: str | Sequence[str], *, overrides: Mapping[str, Scalar] | None = None
+    ) -> FormulaValue | dict[str, FormulaValue]:
+        """Evaluate one or more cells, optionally with temporary inputs.
+
+        `overrides` maps sheet-qualified leaf addresses to scalar values for this call
+        only. Unlike `DependencyGraph.set_node_value` or an exported context's
+        `set_inputs`, it changes neither the graph nor subsequent evaluations.
+
+        Raises:
+            KeyError: An override names a cell missing from the graph.
+            TypeError: An override value is not a scalar.
+            ValueError: An override is not a value-only leaf, lies in `blank_ranges`,
+                or duplicates another override after address normalization.
+        """
+        if overrides:
+            return self._with_overrides(overrides).evaluate(targets)
         if isinstance(targets, str):
             single = True
             target_list: list[str] = [targets]
@@ -455,11 +504,12 @@ class FormulaEvaluator:
             # A raw formula without AST or normalized text is malformed, not a leaf.
             if node.formula is not None:
                 raise MissingNormalizedFormulaError(norm)
-            self._cache[norm] = node.value
+            value = self._overrides.get(norm, node.value)
+            self._cache[norm] = value
             self._leaf_values[norm] = node.value  # Track for change detection
             if self.on_cell_evaluated is not None:
-                self.on_cell_evaluated(norm, node.value)
-            return node.value
+                self.on_cell_evaluated(norm, value)
+            return value
 
         formula: str | None = None
         if formula_ast is None:

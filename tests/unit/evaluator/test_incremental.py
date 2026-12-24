@@ -6,7 +6,9 @@ import pytest
 
 from excel_grapher import DependencyGraph, Node
 from excel_grapher.core.address_keys import parse_address
+from excel_grapher.core.types import ExcelRange
 from excel_grapher.evaluator.evaluator import FormulaEvaluator
+from excel_grapher.grapher.formula_shapes import warm_formula_shapes
 from excel_grapher.grapher.node import NodeKey
 
 
@@ -99,6 +101,98 @@ def test_graph_set_node_value_does_not_affect_unrelated_cells() -> None:
         graph.set_node_value("S!A1", 20)
         second = ev.evaluate(["S!B1", "S!B2"])
         assert second == {"S!B1": 40.0, "S!B2": 15.0}
+
+
+@pytest.mark.parametrize("eager", [True, False])
+def test_overrides_shadow_durable_values_without_replacing_cached_results(eager: bool) -> None:
+    graph = _make_graph(
+        _make_node("S!A1", None, 10),
+        _make_node("S!A2", None, 3),
+        _make_node("S!B1", "=SUM(S!A1:A2)", None),
+        _make_node("S!C1", "=S!B1*2", None),
+    )
+    graph.set_node_value("S!A1", 5)
+    seen: list[tuple[str, object]] = []
+
+    def record(key: str, value: object) -> None:
+        node = graph.get_node("S!A1")
+        assert node is not None and node.value == 5
+        seen.append((key, value))
+
+    ev = FormulaEvaluator(graph, eager_invalidation=eager, on_cell_evaluated=record)
+    assert ev.evaluate("S!C1") == 16
+    seen.clear()
+    assert ev.evaluate(["S!C1", "S!A1"], overrides={"'S'!$a$1": 7, "S!A2": None}) == {
+        "S!C1": 14,
+        "S!A1": 7,
+    }
+    assert seen == [("S!A1", 7), ("S!A2", None), ("S!B1", 7), ("S!C1", 14)]
+    node = graph.get_node("S!A1")
+    assert node is not None and node.value == 5
+    seen.clear()
+    assert ev.evaluate("S!C1") == 16
+    assert not seen
+    ev.on_cell_evaluated = None
+    graph.set_node_value("S!A1", 9)
+    assert ev.evaluate("S!C1") == 24
+
+
+def test_overrides_isolate_branch_dependencies_with_warm_shapes() -> None:
+    graph = _make_graph(
+        _make_node("S!A1", None, True),
+        _make_node("S!A2", None, 10),
+        _make_node("S!A3", None, 20),
+        _make_node("S!B1", "=IF(S!A1,S!A2,S!A3)", None),
+    )
+    graph.formula_shapes = warm_formula_shapes(graph)
+    ev = FormulaEvaluator(graph)
+    assert ev.evaluate("S!B1") == 10
+    assert ev.evaluate("S!B1", overrides={"S!A1": False}) == 20
+    graph.set_node_value("S!A2", 11)
+    assert ev.evaluate("S!B1") == 11
+
+
+def test_overrides_do_not_leak_after_failed_evaluation() -> None:
+    graph = _make_graph(_make_node("S!A1", None, 10), _make_node("S!B1", "=S!A1*2", None))
+    ev = FormulaEvaluator(graph, auto_detect_changes=False)
+    with pytest.raises(KeyError, match="S!Z1"):
+        ev.evaluate(["S!B1", "S!Z1"], overrides={"S!A1": 4})
+    assert ev.evaluate("S!B1") == 20
+    assert ev.evaluate("S!B1", overrides={"S!A1": 0}) == 0
+    assert ev.evaluate("S!B1") == 20
+
+
+def test_iterative_evaluation_keeps_overrides_across_cache_clears() -> None:
+    graph = _make_graph(_make_node("S!A1", None, 2), _make_node("S!B1", "=S!B1+S!A1", None))
+    ev = FormulaEvaluator(graph, iterate_enabled=True, iterate_count=2)
+    assert ev.evaluate("S!B1", overrides={"S!A1": 5}) == 10
+    assert ev.evaluate("S!B1") == 4
+
+
+def test_overrides_validate_all_inputs_before_evaluation() -> None:
+    literal = _make_node("S!B1", "=1+1", None)
+    literal.is_leaf = True
+    graph = _make_graph(
+        _make_node("S!A1", None, 10),
+        _make_node("S!A2", None, None),
+        literal,
+        _make_node("S!C1", "=S!A1*2", None),
+    )
+    seen: list[str] = []
+    ev = FormulaEvaluator(
+        graph, blank_ranges=("S!A2",), on_cell_evaluated=lambda key, _: seen.append(key)
+    )
+    with pytest.raises(KeyError, match="S!Z1"):
+        ev.evaluate("S!A1", overrides={"S!A1": 3, "S!Z1": 4})
+    for key in ("S!B1", "S!C1", "S!A2"):
+        with pytest.raises(ValueError, match=key):
+            ev.evaluate("S!A1", overrides={key: 4})
+    with pytest.raises(ValueError, match="S!A1"):
+        ev.evaluate("S!A1", overrides={"S!A1": 3, "S!$A$1": 4})
+    with pytest.raises(TypeError, match="S!A1"):
+        invalid = {"S!A1": ExcelRange("S", 1, 2, 1, 2)}
+        ev.evaluate("S!A1", overrides=invalid)  # ty: ignore[no-matching-overload]
+    assert not seen
 
 
 # --- auto_detect_changes tests ---

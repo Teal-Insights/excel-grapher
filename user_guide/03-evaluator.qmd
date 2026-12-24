@@ -72,6 +72,36 @@ print(evaluator_results)
 ## {'Sheet1!B10': ...}
 ```
 
+### What-if calculations
+
+Pass `overrides` to try different inputs for one call. In the repository's
+`extraction_basics.xlsx`, `E3` contains `=IF(B3=1,C3,D3)`. Setting `B3` to
+zero for one calculation selects `D3` without changing the graph:
+
+```python
+from excel_grapher import FormulaEvaluator, create_dependency_graph
+
+graph = create_dependency_graph(
+    "examples/micro_workbooks/extraction_basics.xlsx", ["Sheet1!E3"], load_values=True
+)
+ev = FormulaEvaluator(graph)
+assert ev.evaluate("Sheet1!E3") == 10
+assert ev.evaluate("Sheet1!E3", overrides={"Sheet1!B3": 0}) == 20
+assert ev.evaluate("Sheet1!E3") == 10
+```
+
+Use sheet-qualified addresses of existing, non-formula leaves. Values must be
+scalars; `None` means a blank cell. The evaluator checks every override before
+evaluating any target, even if the target won't read that input. Missing cells
+raise `KeyError`. Formula cells, cells masked by `blank_ranges`, and duplicate
+addresses such as `Sheet1!B3` and `Sheet1!$B$3` raise `ValueError`.
+
+All targets in the call share one temporary result cache. The next call uses
+the original cache and inputs, even if the scenario raised an exception.
+Use `graph.set_node_value(...)` to change the baseline for all evaluators
+sharing the graph. An exported runtime's `ctx.set_inputs(...)` updates that
+context's inputs across calls; it does not edit the graph.
+
 ### Formula-shape overlay
 
 `FormulaEvaluator` compiles shape helpers from `graph.formula_shapes` at
