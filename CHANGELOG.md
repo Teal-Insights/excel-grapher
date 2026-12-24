@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.3.1 (2026-12-24)
+
+### Bug Fixes
+
+- **viz**: Limit automatic column alignment to eight clusters
+  ([`c24e3f9`](https://github.com/Teal-Insights/excel-grapher/commit/c24e3f9aa9c42e4c7319e5320ddc93b31fef7e68))
+
+
 ## v25.3.0 (2026-12-18)
 
 
