@@ -11,6 +11,8 @@ They replace the retired label-detection heuristics (`row_labels` / `column_labe
 The machine source of truth is a **sidecar manifest** next to the workbook, not inferred geometry.
 Validation uses the JSON Schema shipped with the package at
 `excel_grapher/series_bindings/series_binding.schema.json`.
+The [engineering glossary](10-engineering-glossary.qmd#catalog) shows how a
+sidecar declaration becomes a bound series with one key point per member.
 
 Package exports (`generate_modules(...)`) use **inverted-tree**: `compute_*` functions take
 explicit named-coordinate tensors or scalars and return tensors or scalars.

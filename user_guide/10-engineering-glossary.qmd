@@ -1,0 +1,123 @@
+---
+title: "Engineering glossary"
+guide-section: "Development"
+---
+
+Suppose `Model!D5` holds GDP for the baseline scenario in 2026. A graph query
+identifies it by address. A bindings lookup might identify the same cell as
+`gdp[Baseline, 2026]`. A chart might color it by community. Each answers a
+different question about the same workbook.
+
+## Cells, projections, and indexes {#cell-graph}
+
+**Canonical dependency graph (`DependencyGraph`).** The cell-level record of
+the extracted workbook dependencies. A cell is a node identified by its
+worksheet and address. An edge points from a formula cell to a precedent it
+reads. Adding a series binding does not change that identity.
+
+**Graph projection.** A `ProjectionStep` builds a derived graph. For example,
+it can bypass a cell that only forwards another cell's value. The resulting
+`ProjectionResult` exposes the projected graph for reads and keeps the
+original graph and a manifest that traces the changes.
+
+**Range-pattern index (`TacoIndex`, or TACO).** A separate lookup structure
+that represents repeated references compactly. For example, a column of
+running totals can share one pattern for its expanding ranges. Building the
+index does not rewrite the graph. Use *projection* for a graph rewrite and
+*range-pattern index* for this query aid.
+
+## From a binding to a member {#catalog}
+
+**Series binding.** A declaration in a sidecar that names a series, selects
+its cells, and describes how to read its measure and dimensions. For example,
+`gdp` might use row labels for `SCENARIO` and column headers for `TIME_PERIOD`.
+
+**Bound series (`BoundSeries`).** The catalog entry after resolving that
+declaration. It pairs an ordered sequence of cells with their keys. A
+**series member** is one entry in that sequence, such as `Model!D5` in `gdp`.
+
+**Key point (`KeyPoint`) and domain.** A key point gives one member's
+dimension values, here `{SCENARIO: Baseline, TIME_PERIOD: 2026}`. The series'
+*index domain* is the sequence of key points in member order. An *input
+domain* instead constrains the values callers may supply, such as GDP ≥ 0.
+
+**Catalog (`SeriesCatalog`).** The collection of bound series and the reverse
+lookup from a cell to its owning series. Starting at `Model!D5`, look up the
+owner `gdp`, then the member and its key point. Export and statement
+visualization use this same mapping.
+
+**Binding group.** Presentation-only metadata for organizing and ordering
+series in a catalog, for example under “National accounts”. Membership
+does not change keys, dependencies, or evaluation order.
+
+## Statements and schedules {#schedule}
+
+**Statement (formula-shape run).** A consecutive run of members in one
+series that share a formula shape. If a row starts with a seed formula and
+then repeats a growth calculation, the seed and the repeated calculation
+form separate statements. A statement need not correspond to a Python
+function.
+
+**Instance partition.** The outer-key tuple held fixed while walking the
+inner dimension. For `gdp[SCENARIO, TIME_PERIOD]`, `(Baseline,)` selects
+all baseline periods. A statement groups members by formula shape; an
+instance partition selects them by key.
+
+**Schedule axis and coordinate.** `TIME_PERIOD`, when present, is the inner
+ordered dimension. Its *axis coordinate* is a position, not the year label.
+Baseline and stress observations for 2026 share that position but have
+different *schedule coordinates* for their full keys. `ScheduleIndex`
+records both positions and the instance partition.
+
+**Fused region and plan.** A fused region is a set of computations evaluated
+together in one loop, for example two series that each need the other's
+previous period. The plan specifies which coordinates to visit and in what
+order to compute the values at each step so that every required result is
+available before it is read.
+
+## How a formula reads another series {#formula-reads}
+
+**Host and producer.** The host is the consumer: the cell, statement, or
+series whose formula is being compiled. The producer supplies a value it
+reads. In `growth[t] = gdp[t] / gdp[t-1] - 1`, `growth` is the host and
+`gdp` is the producer. Here `t` denotes a period within one scenario.
+
+**Lowering.** Translating a parsed Excel formula into simpler operations
+for generated Python. For example, a reference to `Model!D5` becomes a
+read of `gdp` at the corresponding scenario and period.
+
+**Access function.** The rule that maps a host member to the producer
+positions it reads, derived from resolved dependencies. A producer axis
+can be *static* (a fixed or affine position such as `t-1`), *dynamic*
+(a runtime selector chooses among candidates), or *whole* (read the
+entire axis).
+
+**Access class.** A label on an individual dependency (`DependenceEdge`),
+not the rule that generates a read. For example, a same-period read can be
+`identity` and a previous-period read `shift`. Other classes are `affine`,
+`gather`, `whole`, `dynamic`, and `cross_partition`.
+
+**Host walk and binding replay.** A host walk visits the host members in
+order. To *replay a binding* is to reuse the same rule for each producer key
+field across that walk. For example, keep `SCENARIO` fixed at `Baseline`
+and take `TIME_PERIOD` from the host. The rule must fit every member.
+
+**Dual read.** One host cell reads two or more positions of the same producer.
+The difference between these two cases matters when generating a loop:
+
+- **Keyed dual-read:** `gdp[Stress, t] - gdp[Baseline, t]` replays two
+  bindings. Each scenario is fixed and both periods follow the host.
+- **Lag:** `gdp[t] / gdp[t-1]` reads two periods that move together.
+  The previous period is neither the host period nor a fixed literal.
+  Adjacent cells alone do not establish a lag.
+
+## Visualization {#visualization}
+
+**Visualization module (community).** A set of graph nodes clustered for
+display, for example by Louvain using graph connectivity. A community can
+span several series or split one series. It is neither an authored binding
+group nor an instance partition.
+
+**Statement graph.** A view with one node per statement. It bundles member
+dependencies by properties such as access class and schedule distance.
+Drilling into a bundle recovers the underlying cell reads.

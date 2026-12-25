@@ -42,6 +42,9 @@ dropped and callers must rewarm. See
 
 ## Inverted-tree packages
 
+For a worked example of how a host formula reads a producer at the current
+and previous periods, see the [engineering glossary](10-engineering-glossary.qmd#formula-reads).
+
 CLI equivalent of `generate_modules()`:
 
 ```bash

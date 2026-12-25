@@ -208,9 +208,9 @@ Turn it on when you want:
   relative/absolute (`$`) markers that normalization strips.
   `build_taco_index` raises `RawFormulasRequiredError` on a graph without them.
 
-Raw formulas are a record of what extraction read. Compression and projection
-rewrite `formula_ast` only, so on a compressed graph `Node.formula` still
-shows the pre-compression workbook text — display it, but never re-parse it as
+Raw formulas are a record of what extraction read. Graph compression and projection
+rewrite `formula_ast` only, so after a rewrite `Node.formula` still
+shows the original workbook text — display it, but never re-parse it as
 the node's current definition. For the same reason the compression audit trail
 (`record.formula_rewrites`) reports derived absolute A1 formulas only.
 
@@ -254,11 +254,13 @@ the shape path (GitHub #560).
 
 ### Optional TACO range-pattern index
 
-After building a cell-level graph, you can optionally attach a **TACO-style**
+After building a cell-level graph, you can optionally build a **TACO-style**
 ([arXiv:2302.05482](https://arxiv.org/pdf/2302.05482)) compressed dependency
 index. The graph remains canonical for evaluation and export; the index is a
 parallel structure for range-pattern dependency queries (autofill columns,
 running totals, fixed lookup tables, and similar).
+See the [engineering glossary](10-engineering-glossary.qmd#cell-graph) for
+how a range-pattern index differs from a graph projection.
 
 ```python
 from pathlib import Path
