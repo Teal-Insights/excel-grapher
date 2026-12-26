@@ -12,8 +12,8 @@ from excel_grapher.core.lookup_funcs import (
     vlookup_cells,
     xlookup_cells,
 )
-from excel_grapher.core.types import XlError, XlErrorException
 
+from .errors import _raise_if_error
 from .values import CellValue
 
 __all__ = [
@@ -24,12 +24,6 @@ __all__ = [
     "xl_vlookup",
     "xl_xlookup",
 ]
-
-
-def _raise_if_error(value: object) -> CellValue:
-    if isinstance(value, XlError):
-        raise XlErrorException(value)
-    return cast(CellValue, value)
 
 
 def xl_lookup(
