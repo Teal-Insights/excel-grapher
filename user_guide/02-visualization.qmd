@@ -121,7 +121,7 @@ For graphs that are too large for Graphviz or Mermaid, the current recommended w
 - `DependencyGraph` (or any `GraphReadView`) -> `to_web_viz_payload(...)`
 - `write_web_viz_html(...)` for rendering
 
-Pass the graph (or a projection) directly. NetworkX is built only when the chosen layout or partition needs it (Louvain, `spring`, `forceatlas2`, Graphviz layouts). Custom layout plugins that ignore `ctx.nx_graph` do not force a conversion. `to_networkx` remains available when you want a NetworkX object.
+Pass the graph (or a projection) directly. NetworkX is built only when the chosen layout or community detection algorithm needs it (Louvain, `spring`, `forceatlas2`, Graphviz layouts). Custom layout plugins that ignore `ctx.nx_graph` do not force a conversion. `to_networkx` remains available when you want a NetworkX object.
 
 The payload stores node coordinates, module/rank/depth metadata, and edge columns; the browser viewer consumes those directly.
 
@@ -146,7 +146,7 @@ The payload builder (`to_web_viz_payload`) and the viewer (`write_web_viz_html`)
 - `layout_config={...}`: plugin-specific optional config.
 - `include_guarded_edges`: include/exclude guarded edges in core/local edge export.
 - `include_guarded_edges_for_partition`: include/exclude guarded edges in module partitioning.
-- `include_module_overlay`: include partition overlay metadata and module color semantics.
+- `include_module_overlay`: include community membership and module colors.
 
 #### Shared layout: clustered force
 
@@ -168,7 +168,7 @@ payload = to_web_viz_payload(
     g,
     layout="clustered_force",  # default
     layout_config={"rank_pull": "between"},  # or "none" / "everywhere"
-    include_module_overlay=True,  # include Louvain partition overlay
+    include_module_overlay=True,  # show Louvain communities
 )
 write_web_viz_html(payload, "model-web.html", data_mode="auto")
 ```
@@ -186,14 +186,17 @@ Size is node count for cells and statements plus twice the bundles for statement
 Interpret the cell viewer with this mental model:
 
 - **Position**: `x`/`y` - Louvain modules as regions, inputs pulled towards the top.
-- **Color**: node color maps to `module_id` (partition/community id). With no module overlay, all nodes are one module color.
+- **Color**: node color maps to `module_id` (community id). With no module overlay, all nodes are one module color.
 - **Edges**: overview prefers node-level `local_edges`; if unavailable, it falls back to module-centroid edges.
 - **Label `Module edges` / `Graph edges`**: reflects which edge set is currently drawn in overview.
 - **Rank** in tooltip is SCC-condensation rank metadata, not a drawing axis.
 
-`excel_grapher.exporter.to_web_viz_payload(...)` includes the partition overlay by default and is the canonical payload entrypoint for this visualization workflow. Open the exported HTML directly in a browser. The interface supports panning, zooming, hover tooltips, and **Relayout selection** for untangling the neighborhood (or, on large graphs, the module) around a selected node.
+`excel_grapher.exporter.to_web_viz_payload(...)` includes the module overlay by default and is the canonical payload entrypoint for this visualization workflow. Open the exported HTML directly in a browser. The interface supports panning, zooming, hover tooltips, and **Relayout selection** for untangling the neighborhood (or, on large graphs, the module) around a selected node.
 
 ### Statement graph (series bindings)
+
+The [engineering glossary](10-engineering-glossary.qmd#visualization) distinguishes
+visualization communities from the statements and instance partitions used here.
 
 Cell-level visualization does not scale to million-edge workbooks. When series bindings exist, build a **statement graph**: one node per formula-shape run, with instance edges deduplicated by access class and schedule distance. Instance partitions stay on the bundles as metadata. Ranks use the distance-zero residual (same legality test as inverted-tree scheduling), not Louvain modules. Positions come from the shared clustered force layout with series as clusters.
 
@@ -249,7 +252,7 @@ identity = drilldown_bundle(
 )
 ```
 
-`drilldown_statement(view, g, "path__1")` narrows that expansion to one shape run. `drilldown_partition` keeps one outer-key block. `drilldown_bundle` lists every canonical instance edge behind a compressed bundle. Drilldown edges keep series ids and add `consumer_statement_id` / `producer_statement_id` so they join to the statement graph. NetworkX statement edges are `consumer -> producer` (depends-on) and keep `access`, `distance`, affine coefficients, `guarded`, partition keys, and representative cells. Nodes carry a `representative_cell` rather than formula text. Multiple bundles between the same pair remain distinct multi-edges. `excel_grapher.grapher.to_networkx` rejects statement graphs and drilldowns; use `statement_graph_to_networkx` or `SeriesDrilldown.to_networkx`.
+`drilldown_statement(view, g, "path__1")` narrows that expansion to one formula-shape run. `drilldown_partition` selects one instance partition by its outer-key tuple. `drilldown_bundle` lists every canonical instance edge behind a compressed bundle. Drilldown edges keep series ids and add `consumer_statement_id` / `producer_statement_id` so they join to the statement graph. NetworkX statement edges are `consumer -> producer` (depends-on) and keep `access`, `distance`, affine coefficients, `guarded`, partition keys, and representative cells. Nodes carry a `representative_cell` rather than formula text. Multiple bundles between the same pair remain distinct multi-edges. `excel_grapher.grapher.to_networkx` rejects statement graphs and drilldowns; use `statement_graph_to_networkx` or `SeriesDrilldown.to_networkx`.
 
 On the Q-CRAFT extraction-pipeline workbook (`Teal-Insights/qcraft-extraction-pipeline`, 260,027 bound cells / 489,651 graph edges), catalog analysis plus the statement quotient finished in about 16s and emitted 715 statements / 5,725 bundles (no unbound remainder). Workbooks that declare `BLANK_RANGES` (LIC-DSF) must pass the same list into catalog analysis; otherwise range walks fail-closed on those spacer cells.
 

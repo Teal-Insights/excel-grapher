@@ -221,6 +221,10 @@ Deferred (no change needed yet):
 
 ## Package dependency direction
 
+Use the [engineering glossary](10-engineering-glossary.qmd#schedule) to
+distinguish an instance partition (outer-key tuple) from a statement
+(formula-shape run) when describing changes to scheduling or visualization.
+
 `excel_grapher.semantic_model` is the module owner for bound-series catalog
 topology (key points, statements, occupancy, schedule axes, classified
 instance edges). Visualization and inverted-tree export consume that contract.

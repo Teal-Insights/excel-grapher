@@ -123,7 +123,7 @@ class DrilldownEdge:
 
 @dataclass(frozen=True, slots=True)
 class SeriesDrilldown:
-    """Cells and classified adjacency for one series, statement, or partition.
+    """Cells and classified edges for one series, statement, or instance partition.
 
     `cells` are the selected series members in catalog order. `neighbors` are
     one-hop producer/consumer cells outside that selection. `in_series` is True
