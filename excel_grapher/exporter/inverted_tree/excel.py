@@ -86,7 +86,7 @@ from excel_grapher.series_bindings.input_coerce import (
 )
 from excel_grapher.series_bindings.input_coerce import require_input_domain as require_input_domain
 
-T = TypeVar("T")
+_SelectedT = TypeVar("_SelectedT")
 
 XL_ERROR_CODES = frozenset(
     {
@@ -180,7 +180,7 @@ def as_measure(value: object, dtype: str = "float") -> int | float | str | bool 
     raise TypeError(f"cannot coerce {type(value).__name__} to float measure")
 
 
-def _raise_stored_error(value: T) -> T:
+def _raise_stored_error(value: _SelectedT) -> _SelectedT:
     """Raise a stored code or core error sentinel without scanning a grid."""
     if is_error(value):
         raise XlError(str(value))
@@ -765,7 +765,7 @@ def xl_xlookup(*args: object) -> object:
     return _shared_value(_shared_xlookup, *args)
 
 
-def xl_at(values: Sequence[T], index: object) -> T:
+def xl_at(values: Sequence[_SelectedT], index: object) -> _SelectedT:
     """Return `values[index]` (0-based), raising `#VALUE!` when out of range.
 
     `index` is coerced with core `to_number` and truncated toward zero.
