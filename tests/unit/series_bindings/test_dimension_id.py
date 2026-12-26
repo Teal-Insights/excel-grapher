@@ -137,6 +137,15 @@ def test_schema_accepts_dimension_and_attribute_id() -> None:
     assert dims[1]["concept"] == "TIME_PERIOD"
 
 
+@pytest.mark.parametrize("field", ["concept", "id"])
+@pytest.mark.parametrize("invalid", ["Grade-Level", "2ndGrade", "Grade.Level", "Grade Level"])
+def test_schema_rejects_invalid_dimension_identifiers(field: str, invalid: str) -> None:
+    doc = _reference_period_document()
+    doc["series"][0]["structure"]["dimensions"][1][field] = invalid
+    with pytest.raises(SeriesBindingsSchemaError, match=rf"dimensions\[1\]\.{field}:"):
+        validate_bindings_document(doc)
+
+
 # --- validation ---
 
 
@@ -147,6 +156,21 @@ def test_validate_accepts_key_by_dimension_id(tmp_path: Path) -> None:
     codes = {issue["code"] for issue in report["issues"]}
     assert "key_not_in_dimensions" not in codes
     assert report["ok"] is True
+
+
+def test_validate_preserves_mixed_case_concept_and_dimension_id(tmp_path: Path) -> None:
+    wb_path, graph = _reference_period_graph(tmp_path)
+    doc = _reference_period_document(key=["TIME_PERIOD", "ReferenceYear"])
+    doc["concept_scheme"]["concepts"].append({"id": "CalendarYear", "dtype": "int"})
+    dim = doc["series"][0]["structure"]["dimensions"][1]
+    dim.update(concept="CalendarYear", id="ReferenceYear")
+
+    bindings = validate_bindings_document(doc)
+    validated = bindings["series"][0]["structure"]["dimensions"][1]
+    assert validated["concept"] == "CalendarYear"
+    assert validated["id"] == "ReferenceYear"
+    report = validate_series_bindings(graph, bindings, workbook=wb_path)
+    assert report["ok"], report["issues"]
 
 
 def test_validate_rejects_duplicate_effective_dimension_ids(tmp_path: Path) -> None:
@@ -163,13 +187,14 @@ def test_validate_rejects_duplicate_effective_dimension_ids(tmp_path: Path) -> N
     assert report["ok"] is False
 
 
-def test_validate_key_must_use_declared_dimension_id(tmp_path: Path) -> None:
-    """A key entry naming the concept fails when the dimension declares an id."""
+@pytest.mark.parametrize("wrong_key", ["TIME_PERIOD", "projection_time_period"])
+def test_validate_key_must_use_declared_dimension_id(tmp_path: Path, wrong_key: str) -> None:
+    """Neither the concept nor a differently cased id matches a declared id."""
     wb_path, graph = _reference_period_graph(tmp_path)
     doc = _reference_period_document()
     dims = doc["series"][0]["structure"]["dimensions"]
     dims[0]["id"] = "PROJECTION_TIME_PERIOD"
-    doc["series"][0]["key"] = ["TIME_PERIOD", "REFERENCE_TIME_PERIOD"]
+    doc["series"][0]["key"] = [wrong_key, "REFERENCE_TIME_PERIOD"]
     bindings = validate_bindings_document(doc)
     report = validate_series_bindings(graph, bindings, workbook=wb_path)
     codes = {issue["code"] for issue in report["issues"]}

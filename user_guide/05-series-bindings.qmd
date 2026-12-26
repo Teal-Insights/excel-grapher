@@ -55,7 +55,7 @@ display(
 | **Format** | YAML by default (`.bindings.yaml`); JSON (`.bindings.json`) also accepted |
 | **Location** | One sidecar per workbook, colocated with the `.xlsx` |
 | **Granularity (MVP)** | One `series[]` entry per logical indicator → one `compute_*` argument (`layout: series`) |
-| **Naming** | Stable `id` (snake_case); becomes the `compute_*` / `Model` argument name |
+| **Naming** | Use snake_case for the series `id` (the `compute_*` / `Model` argument name). [Concept and dimension ids](#binding-identifiers) can use mixed case. |
 | **Mixed-series leaves** | To tune a retained graph leaf inside an `internal`/`output` range, also bind that cell as a separate `input` or `constant` series |
 | **Non-executable prose** | `sdmx_notes`, `notes` — documentation only |
 
@@ -1188,6 +1188,41 @@ must be used in `key` entries; effective ids must be unique within a series' str
 from `concept_scheme` (here `REFERENCE_TIME_PERIOD` inherits `TIME_PERIOD`'s `int` dtype).
 Attributes accept `id` the same way. Manifests without `id` are unchanged —
 the effective id defaults to the concept.
+
+### Choosing identifiers {#binding-identifiers}
+
+All caps is an SDMX convention, not a requirement. A dimension or attribute's `concept`
+and optional `id`, and each concept `id` in `concept_scheme`, must match
+`^[A-Za-z][A-Za-z0-9_]*$`. Start with an ASCII letter, then use ASCII letters, digits
+or underscores. `GradeLevel` and `Grade_2` are valid; `2ndGrade`, `Grade-Level`,
+`Grade.Level` and `Grade Level` are not.
+
+For example, suppose `School!B1:D1` contains entry grades 6, 7 and 8, and `B2:D2`
+contains the number of students who enrolled in each grade:
+
+```yaml
+schema_version: "1.22.0"
+series:
+  - id: student_count
+    data_range: School!B2:D2
+    input: {}
+    structure:
+      measure: {concept: OBS_VALUE, dtype: int, bind: {kind: data_cell}}
+      dimensions:
+        - concept: GradeLevel
+          id: EntryGrade
+          role: key
+          scope: cell
+          bind: {kind: column_header, header_row: 1, read: int}
+    key: [EntryGrade]
+```
+
+`key` is case-sensitive: use `EntryGrade`, not `entrygrade` or `GradeLevel`.
+If you omit `id: EntryGrade`, use `key: [GradeLevel]` instead.
+
+The series `id` (`student_count`) has a separate rule because it names a Python
+argument. It must match `^[a-z][a-z0-9_]*$` and cannot be a Python keyword.
+The measure's `concept` is always `OBS_VALUE`.
 
 ### Per-dimension `dtype`
 
