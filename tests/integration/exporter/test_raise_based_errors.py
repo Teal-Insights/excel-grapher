@@ -200,10 +200,15 @@ class TestErrorCodeParity:
             ('=IF("nope", 1, 2)', XlError.VALUE),
             ("=IFERROR(1/0, NA())", XlError.NA),
             ("=IFNA(NA(), 1/0)", XlError.DIV),
+            ("=CHOOSE(2, S!B2, S!B3)", XlError.DIV),
+            ("=IF(TRUE(), S!B3, S!B2)", XlError.DIV),
+            ("=INDEX(S!B1:S!B3, 3)", XlError.DIV),
+            ("=VLOOKUP(1, S!A3:S!B3, 2, FALSE())", XlError.DIV),
         ],
     )
     def test_error_code_parity(self, formula: str, expected: XlError) -> None:
         graph = _make_graph(
+            _make_node("S!A3", None, 1),
             _make_node("S!B1", None, 1),
             _make_node("S!B2", None, 2),
             _make_node("S!B3", "=1/0", None),
