@@ -180,6 +180,27 @@ labeller.
 The representation is versioned as `named-axis-v1`. Flat arguments are rejected.
 Use `Tensor.from_records` with an explicit domain when adapting an ordered buffer.
 
+### How Excel errors travel through a package
+
+If one year divides by zero, `compute_*` can return `"#DIV/0!"` for that year
+and numbers for the others. A scalar output can also be an error-code string.
+Inside a formula, however, an unhandled Excel error must stop that calculation
+before an operator can treat the code as ordinary text.
+
+| Boundary | What the caller receives |
+|---|---|
+| `FormulaEvaluator` and shared core functions | An `XlError` **value** (a sentinel) such as `XlError.DIV`. |
+| Range probes (`Range.value_at`, `Grid.at`) | A cell value, including an error sentinel if present. The consumer decides whether to skip, handle, or propagate it. |
+| Scalar range reads (`Range.cell`) and shared `export_runtime` wrappers | An `XlErrorException` for an unhandled core error. A range or array result is not checked cell by cell at this boundary. |
+| Generated `excel.py` formula helpers | The package's `XlError` **exception** with the same Excel code. Selecting a stored error as a scalar raises it again. |
+| Generated result for one coordinate | The exception's `.code` string. Other coordinates can still be evaluated. |
+
+For example, with `10`, `#DIV/0!`, and `20` in `A1:A3`, `COUNTIF(A1:A3,">5")`
+counts two matches, `INDEX(A1:A3,3)` returns `20`, and `SUM(A1:A3)` propagates
+`#DIV/0!`. Raising on every range probe would break the first two cases.
+`IFERROR` can handle the division error; `IFNA` only handles `#N/A`. Both
+evaluate the fallback only when needed and propagate an error in that fallback.
+
 ### Records view (`as_records`)
 
 Convert a tensor or scalar result to a list of coordinate/value dictionaries:
