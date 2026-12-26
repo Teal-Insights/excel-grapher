@@ -9,8 +9,6 @@ returns) and raise `XlErrorException` at this boundary.
 
 from __future__ import annotations
 
-from typing import cast
-
 from excel_grapher.core import XlError, to_bool, to_int, to_number
 from excel_grapher.core.operator_maps import (
     map_arithmetic,
@@ -21,6 +19,7 @@ from excel_grapher.core.operator_maps import (
 from excel_grapher.core.operators_reference import compare_scalars
 from excel_grapher.core.types import XlErrorException
 
+from .errors import _raise_if_error
 from .ranges import Range
 from .values import CellValue, ExcelRange, as_scalar
 
@@ -41,12 +40,6 @@ __all__ = [
 def _raise_error(code: XlError) -> XlErrorException:
     """Build the exception for an Excel error code (callers raise the result)."""
     return XlErrorException(code)
-
-
-def _raise_if_error(value: object) -> CellValue:
-    if isinstance(value, XlError):
-        raise _raise_error(value)
-    return cast(CellValue, value)
 
 
 def xl_number(value: CellValue) -> float:

@@ -86,7 +86,7 @@ from excel_grapher.series_bindings.input_coerce import (
 )
 from excel_grapher.series_bindings.input_coerce import require_input_domain as require_input_domain
 
-T = TypeVar("T")
+_SelectedT = TypeVar("_SelectedT")
 
 XL_ERROR_CODES = frozenset(
     {
@@ -180,10 +180,11 @@ def as_measure(value: object, dtype: str = "float") -> int | float | str | bool 
     raise TypeError(f"cannot coerce {type(value).__name__} to float measure")
 
 
-def _raise_stored_error(value: object) -> None:
-    """Re-raise a cached Excel error-code measure."""
-    if isinstance(value, str) and is_error(value):
-        raise XlError(value)
+def _raise_stored_error(value: _SelectedT) -> _SelectedT:
+    """Raise a stored code or core error sentinel without scanning a grid."""
+    if is_error(value):
+        raise XlError(str(value))
+    return value
 
 
 def _raise_stored_errors_in(value: object) -> None:
@@ -418,7 +419,7 @@ def xl_max(*args: object) -> object:
 
 def xl_if(cond: object, then_value: object, else_value: object = False) -> object:
     """Excel `IF` via `core.logic_funcs.logical_if` (scalar or element-wise)."""
-    return _adapt_core(logical_if(cond, then_value, else_value))
+    return _raise_stored_error(logical_if(cond, then_value, else_value))
 
 
 def xl_and(*args: object) -> object:
@@ -454,14 +455,14 @@ def xl_choose(index: object, *choices: float) -> float:
 def xl_choose_lazy(index: object, *choices: Callable[[], object]) -> object:
     """Select one CHOOSE branch before evaluating its workbook expression."""
     selected = int(xl_choose(index, *range(len(choices))))
-    return choices[selected]()
+    return _raise_stored_error(choices[selected]())
 
 
 def xl_choose_range(index: object, cells: Range) -> object:
     """Select the `index`-th cell of a one-row or one-column view, as `CHOOSE` lists it."""
     rows, cols = cells.shape
     selected = int(xl_choose(index, *range(rows * cols)))
-    return cells.cell(selected // cols + 1, selected % cols + 1)
+    return _raise_stored_error(cells.value_at(selected // cols + 1, selected % cols + 1))
 
 
 def xl_lookup_cell(measure: object, workbook: object) -> object:
@@ -516,7 +517,7 @@ def xl_typed_range(values: Range, natives: object) -> Range:
 
 def xl_index(array: object, row_num: object = None, col_num: object = None) -> object:
     """Excel `INDEX` via `core.lookup_funcs.index_cells`."""
-    return _adapt_core(index_cells(array, row_num, col_num))
+    return _raise_stored_error(index_cells(array, row_num, col_num))
 
 
 def xl_match(lookup: object, lookup_array: object, match_type: int = 0) -> int:
@@ -539,7 +540,7 @@ def xl_vlookup(
     _raise_stored_error(lookup)
     _raise_stored_error(col_index_num)
     _raise_stored_error(range_lookup)
-    return _adapt_core(vlookup_cells(lookup, table_array, col_index_num, range_lookup))
+    return _raise_stored_error(vlookup_cells(lookup, table_array, col_index_num, range_lookup))
 
 
 def _call_shared(function: Callable[..., object], *args: object) -> object:
@@ -764,7 +765,7 @@ def xl_xlookup(*args: object) -> object:
     return _shared_value(_shared_xlookup, *args)
 
 
-def xl_at(values: Sequence[T], index: object) -> T:
+def xl_at(values: Sequence[_SelectedT], index: object) -> _SelectedT:
     """Return `values[index]` (0-based), raising `#VALUE!` when out of range.
 
     `index` is coerced with core `to_number` and truncated toward zero.
@@ -772,7 +773,7 @@ def xl_at(values: Sequence[T], index: object) -> T:
     position = int(_as_number(index))
     if position < 0 or position >= len(values):
         raise XlError("#VALUE!")
-    return values[position]
+    return _raise_stored_error(values[position])
 
 
 def xl_raise(code: str) -> NoReturn:

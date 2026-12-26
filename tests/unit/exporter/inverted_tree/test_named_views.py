@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
+import pytest
+
+from excel_grapher.core.grid import Range
+from excel_grapher.core.types import XlError as CoreXlError
 from excel_grapher.exporter.export_runtime.tensor import Axis, Domain, Tensor
 from excel_grapher.exporter.inverted_tree import excel, runtime
 
@@ -84,3 +90,36 @@ def test_stored_error_in_aggregated_view_propagates() -> None:
         assert error.code == "#N/A"
     else:
         raise AssertionError("expected the stored error to propagate")
+
+
+@pytest.mark.parametrize(
+    "select",
+    [
+        pytest.param(lambda row: excel.xl_index(row, None, 2), id="index"),
+        pytest.param(lambda row: excel.xl_vlookup(1, row, 2, False), id="vlookup"),
+        pytest.param(lambda row: excel.xl_choose_range(2, row), id="choose-range"),
+    ],
+)
+@pytest.mark.parametrize("error", ["#DIV/0!", CoreXlError.DIV], ids=["stored", "sentinel"])
+def test_selected_error_raises_package_exception(
+    select: Callable[[Range], object], error: str
+) -> None:
+    row = runtime.lazy_table(((lambda: 1.0, lambda: error),))
+    with pytest.raises(excel.XlError) as exc:
+        select(row)
+    assert exc.value.code == "#DIV/0!"
+    assert type(exc.value.code) is str
+    assert excel.xl_countif(row, ">0") == 1
+
+
+@pytest.mark.parametrize("error", ["#N/A", CoreXlError.NA], ids=["stored", "sentinel"])
+def test_scalar_selection_raises_only_for_the_chosen_error(error: str) -> None:
+    assert excel.xl_choose_lazy(1, lambda: 7, lambda: pytest.fail("unused branch")) == 7
+    with pytest.raises(excel.XlError, match="#N/A"):
+        excel.xl_choose_lazy(2, lambda: 7, lambda: error)
+    with pytest.raises(excel.XlError, match="#N/A"):
+        excel.xl_at((7, error), 1)
+    with pytest.raises(excel.XlError, match="#N/A"):
+        excel.xl_if(True, error, 7)
+    assert excel.xl_if(False, error, 7) == 7
+    assert excel.xl_if(((True, False),), error, 7) == [[error, 7]]
