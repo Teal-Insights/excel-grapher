@@ -9,6 +9,9 @@ succeed. `bindings burndown` is a **coverage worklist** for leftover formula
 cells **inside the current bound graph closure** (not a full workbook walk),
 not a generator of candidate series.
 
+The [engineering glossary](10-engineering-glossary.qmd#catalog) defines the
+binding, key, group, and schedule terms used while authoring sidecars.
+
 The author-bindings skill is a **separate distribution artifact**. It is not
 inside the `excel-grapher` wheel. Consumers copy it into their own project.
 Canonical files live at `skills/author-bindings/`. This repository does not
