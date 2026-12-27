@@ -1,9 +1,12 @@
 """Tests for incremental computation and cache invalidation."""
 
 from collections.abc import Iterator
+from datetime import date, datetime
+from unittest.mock import patch
 
 import pytest
 
+import excel_grapher.evaluator.evaluator as evaluator_module
 from excel_grapher import DependencyGraph, Node
 from excel_grapher.core.address_keys import parse_address
 from excel_grapher.core.types import ExcelRange
@@ -193,6 +196,123 @@ def test_overrides_validate_all_inputs_before_evaluation() -> None:
         invalid = {"S!A1": ExcelRange("S", 1, 2, 1, 2)}
         ev.evaluate("S!A1", overrides=invalid)  # ty: ignore[no-matching-overload]
     assert not seen
+
+
+def test_overrides_reuse_compiled_shapes() -> None:
+    graph = _make_graph(
+        _make_node("S!A1", None, 10),
+        _make_node("S!B1", "=S!A1*2", None),
+        _make_node("S!B2", "=S!A1*3", None),
+    )
+    graph.formula_shapes = warm_formula_shapes(graph)
+    ev = FormulaEvaluator(graph)
+    walked: list[str] = []
+    original = FormulaEvaluator._evaluate_ast
+
+    def tracking(self: FormulaEvaluator, node: object) -> object:
+        walked.append(type(node).__name__)
+        return original(self, node)
+
+    with patch.object(FormulaEvaluator, "_evaluate_ast", tracking):
+        assert ev.evaluate("S!B1") == 20
+        assert "BinaryOpNode" not in walked
+        walked.clear()
+        assert ev.evaluate("S!B1", overrides={"S!A1": 4}) == 8
+        assert "BinaryOpNode" not in walked
+        walked.clear()
+        assert ev.evaluate("S!B2", overrides={"S!A1": 4}) == 12
+        assert "BinaryOpNode" not in walked
+
+
+def test_overrides_reuse_unaffected_cached_cells() -> None:
+    graph = _make_graph(
+        _make_node("S!A1", None, 10),
+        _make_node("S!A2", None, 5),
+        _make_node("S!B1", "=S!A1*2", None),
+        _make_node("S!B2", "=S!A2*3", None),
+    )
+    seen: list[str] = []
+    ev = FormulaEvaluator(graph, on_cell_evaluated=lambda key, _: seen.append(key))
+    assert ev.evaluate(["S!B1", "S!B2"]) == {"S!B1": 20, "S!B2": 15}
+    seen.clear()
+    assert ev.evaluate(["S!B1", "S!B2"], overrides={"S!A1": 4}) == {"S!B1": 8, "S!B2": 15}
+    assert "S!B1" in seen
+    assert "S!A1" in seen
+    assert "S!B2" not in seen
+    assert "S!A2" not in seen
+    seen.clear()
+    assert ev.evaluate(["S!B1", "S!B2"]) == {"S!B1": 20, "S!B2": 15}
+    assert not seen
+
+
+def test_overrides_see_durable_leaf_updates_for_unshadowed_inputs() -> None:
+    graph = _make_graph(
+        _make_node("S!A1", None, 10),
+        _make_node("S!A2", None, 5),
+        _make_node("S!B1", "=S!A1+S!A2", None),
+    )
+    ev = FormulaEvaluator(graph)
+    assert ev.evaluate("S!B1") == 15
+    graph.set_node_value("S!A2", 7)
+    assert ev.evaluate("S!B1", overrides={"S!A1": 1}) == 8
+    assert ev.evaluate("S!B1") == 17
+
+
+def test_overrides_do_not_mutate_baseline_ast_cache_stats() -> None:
+    graph = _make_graph(
+        _make_node("S!A1", None, 10),
+        _make_node("S!B1", "=S!A1*2", None),
+    )
+    formula = graph._get_internal_node("S!B1")
+    assert formula is not None
+    nf = formula.normalized_formula
+    assert isinstance(nf, str) and nf.strip()
+    formula.formula_ast = None
+    formula._unparseable_formula = nf
+    ev = FormulaEvaluator(graph)
+    parse_calls = {"count": 0}
+    original_parse = evaluator_module.parse
+
+    def counting_parse(text: str):
+        parse_calls["count"] += 1
+        return original_parse(text)
+
+    with patch.object(evaluator_module, "parse", counting_parse):
+        assert ev.evaluate("S!B1") == 20
+        misses_after_baseline = ev.ast_cache_info()
+        assert parse_calls["count"] == 1
+        assert ev.evaluate("S!B1", overrides={"S!A1": 3}) == 6
+        assert ev.ast_cache_info() == misses_after_baseline
+        assert parse_calls["count"] == 1
+
+
+def test_overrides_accept_date_and_datetime_leaves() -> None:
+    graph = _make_graph(
+        _make_node("S!A1", None, datetime(2020, 1, 2)),
+        _make_node("S!B1", "=S!A1", None),
+    )
+    ev = FormulaEvaluator(graph)
+    stamp = datetime(2021, 6, 7, 8, 9, 10)
+    assert ev.evaluate("S!A1", overrides={"S!A1": stamp}) == stamp
+    day = date(2022, 3, 4)
+    assert ev.evaluate("S!A1", overrides={"S!A1": day}) == day
+    node = graph.get_node("S!A1")
+    assert node is not None and node.value == datetime(2020, 1, 2)
+    assert ev.evaluate("S!B1") == datetime(2020, 1, 2)
+
+
+def test_overrides_accept_numpy_scalars() -> None:
+    np = pytest.importorskip("numpy")
+    graph = _make_graph(
+        _make_node("S!A1", None, 3),
+        _make_node("S!B1", "=S!A1*2", None),
+        _make_node("S!C1", "=IF(S!A1,1,0)", None),
+    )
+    ev = FormulaEvaluator(graph)
+    assert ev.evaluate("S!B1", overrides={"S!A1": np.int64(4)}) == 8
+    assert ev.evaluate("S!C1", overrides={"S!A1": np.bool_(False)}) == 0
+    with pytest.raises(TypeError, match="S!A1"):
+        ev.evaluate("S!B1", overrides={"S!A1": np.array([1, 2])})
 
 
 # --- auto_detect_changes tests ---

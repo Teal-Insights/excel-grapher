@@ -89,3 +89,9 @@ class AstCache:
             maxsize=self._maxsize,
             currsize=len(self._cache),
         )
+
+    def copy(self) -> AstCache:
+        """Return an independent cache with the same entries and a fresh stats counter."""
+        cloned = AstCache(maxsize=self._maxsize)
+        cloned._cache = self._cache.copy()
+        return cloned
