@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.5.0 (2026-12-27)
+
+### Bug Fixes
+
+- **docs**: Prevent Graphviz crash on cross-cluster issue cycles
+  ([`081eb5d`](https://github.com/Teal-Insights/excel-grapher/commit/081eb5d6056a54abfea33332b750156a57c0f0ab))
+
+- **export**: Close remaining error-channel leaks in scalar selectors and IFNA/IFERROR
+  ([`2b7cd2f`](https://github.com/Teal-Insights/excel-grapher/commit/2b7cd2f45e53d221983d42fa3ed316b81e66a3d6))
+
+- **grapher**: Mask string literals once at extraction entry so named-range scans skip quoted text
+  ([`6f361c5`](https://github.com/Teal-Insights/excel-grapher/commit/6f361c5405fc93730e58512aff5992813aad5979))
+
+### Documentation
+
+- **bindings**: Document exact-case TIME_PERIOD schedule axis
+  ([`e64c167`](https://github.com/Teal-Insights/excel-grapher/commit/e64c1673e771a9f6be44deaa02585fe4276c3a44))
+
+### Features
+
+- **viz**: Forward align_clusters through high-level visualization APIs
+  ([`8eb3874`](https://github.com/Teal-Insights/excel-grapher/commit/8eb38744830aa0877361cfd891cd296a420e5247))
+
+### Performance Improvements
+
+- **evaluator**: Reuse compiled shapes and caches for overrides
+  ([`c6f06b0`](https://github.com/Teal-Insights/excel-grapher/commit/c6f06b04c8ca2db41adf2e4cf98634404588be37))
+
+### Testing
+
+- **bindings**: Cover mixed-case attributes and inverted-tree export
+  ([`04da95a`](https://github.com/Teal-Insights/excel-grapher/commit/04da95a0db345e824bd058cfa2dac1610d5debc9))
+
+
 ## v25.4.1 (2026-12-27)
 
 ### Bug Fixes
