@@ -1224,6 +1224,12 @@ The series `id` (`student_count`) has a separate rule because it names a Python
 argument. It must match `^[a-z][a-z0-9_]*$` and cannot be a Python keyword.
 The measure's `concept` is always `OBS_VALUE`.
 
+`TIME_PERIOD` is a reserved schedule-axis key and must be spelled in exact
+uppercase. Export treats that effective dimension id as the inner ordered
+axis for instance partitions, lags, and schedule coordinates. `TimePeriod`
+and `time_period` are valid identifiers, but they are ordinary keys: a series
+keyed by either spelling does not join the `TIME_PERIOD` schedule axis.
+
 ### Per-dimension `dtype`
 
 Same-concept dimensions usually share the concept's storage type. When they genuinely differ —

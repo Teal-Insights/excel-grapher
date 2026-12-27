@@ -56,7 +56,10 @@ does not change keys, dependencies, or evaluation order.
 series that share a formula shape. If a row starts with a seed formula and
 then repeats a growth calculation, the seed and the repeated calculation
 form separate statements. A statement need not correspond to a Python
-function.
+function. A non-formula `SeriesHole` (a retained graph leaf, blank, literal,
+or off-closure cell) has no formula shape, so it cannot join a formula-shape
+run. Each hole occupies its own statement and splits the runs on either
+side, including when two holes sit next to each other.
 
 **Instance partition.** The outer-key tuple held fixed while walking the
 inner dimension. For `gdp[SCENARIO, TIME_PERIOD]`, `(Baseline,)` selects
@@ -64,10 +67,12 @@ all baseline periods. A statement groups members by formula shape; an
 instance partition selects them by key.
 
 **Schedule axis and coordinate.** `TIME_PERIOD`, when present, is the inner
-ordered dimension. Its *axis coordinate* is a position, not the year label.
-Baseline and stress observations for 2026 share that position but have
-different *schedule coordinates* for their full keys. `ScheduleIndex`
-records both positions and the instance partition.
+ordered dimension. The key name is reserved and exact-case: `TimePeriod` or
+`time_period` is an ordinary key and does not become the schedule axis. Its
+*axis coordinate* is a position, not the year label. Baseline and stress
+observations for 2026 share that position but have different *schedule
+coordinates* for their full keys. `ScheduleIndex` records both positions
+and the instance partition.
 
 **Fused region and plan.** A fused region is a set of computations evaluated
 together in one loop, for example two series that each need the other's
