@@ -3,7 +3,8 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from copy import copy
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast, overload
+from datetime import date, datetime
+from typing import TYPE_CHECKING, TypeAlias, cast, overload
 
 import fastpyxl.utils.cell
 
@@ -95,6 +96,8 @@ from .parser import (
 )
 from .shape_eval import ShapeEvalFn, compile_formula_shape
 
+OverrideValue: TypeAlias = Scalar | date | datetime
+
 _SKIP_ERROR_PRECHECK = {
     # Selective Grid consumers: AST precheck must not force a full scan.
     "LOOKUP",
@@ -184,11 +187,11 @@ class FormulaEvaluator:
         table = getattr(self.graph, "formula_shapes", None)
         if table is not None:
             for shape_key, skeleton in table.shapes.items():
-                self._shape_fns[shape_key] = compile_formula_shape(self, skeleton)
+                self._shape_fns[shape_key] = compile_formula_shape(skeleton)
 
     def _reset_evaluation_state(self) -> None:
         """Allocate independent value caches and dependency tracking for one scenario."""
-        self._overrides: dict[str, Scalar] = {}
+        self._overrides: dict[str, OverrideValue] = {}
         self._cache: dict[str, FormulaValue] = {}
         self._call_stack: list[str] = []
         self._leaf_values: dict[str, FormulaValue] = {}  # For auto-detection
@@ -295,13 +298,24 @@ class FormulaEvaluator:
 
         return handler
 
-    def _with_overrides(self, overrides: Mapping[str, Scalar]) -> FormulaEvaluator:
-        """Share the graph and parsed ASTs without reseeding from every formula."""
+    def _clone_evaluation_state_for_scenario(self) -> None:
+        """Copy baseline caches so a scenario invalidates only overridden cones."""
+        self._overrides = {}
+        self._cache = dict(self._cache)
+        self._call_stack = []
+        self._leaf_values = dict(self._leaf_values)
+        self._iteration_values = {}
+        self._runtime_deps = {key: set(children) for key, children in self._runtime_deps.items()}
+        self._runtime_reverse_deps = {
+            key: set(parents) for key, parents in self._runtime_reverse_deps.items()
+        }
+        self._circular_warning_roots = set(self._circular_warning_roots)
+
+    def _with_overrides(self, overrides: Mapping[str, OverrideValue]) -> FormulaEvaluator:
+        """Share the graph, compiled shapes, and a cloned AST cache for one scenario."""
         scenario = copy(self)
-        scenario._reset_evaluation_state()
-        # Compiled shapes close over the original evaluator. Use the underlying
-        # ASTs so every reference, including lazy range reads, sees this scenario.
-        scenario._shape_fns = {}
+        scenario._clone_evaluation_state_for_scenario()
+        scenario._ast_cache = self._ast_cache.copy()
         for address, value in overrides.items():
             key = normalize_address(address)
             if key in scenario._overrides:
@@ -313,29 +327,31 @@ class FormulaEvaluator:
                 raise ValueError(f"Override requires a leaf cell without a formula: {key}")
             if self._blank_range_rects and address_in_blank_ranges(key, self._blank_range_rects):
                 raise ValueError(f"Cannot override {key} inside blank_ranges")
-            if not isinstance(value, Scalar):
-                raise TypeError(f"Override for {key} must be a scalar value")
-            scenario._overrides[key] = value
+            scenario._overrides[key] = _coerce_override_value(value, key)
+            scenario._invalidate_with_dependents(key)
         return scenario
 
     @overload
     def evaluate(
-        self, targets: str, *, overrides: Mapping[str, Scalar] | None = None
+        self, targets: str, *, overrides: Mapping[str, OverrideValue] | None = None
     ) -> FormulaValue: ...
 
     @overload
     def evaluate(
-        self, targets: Sequence[str], *, overrides: Mapping[str, Scalar] | None = None
+        self, targets: Sequence[str], *, overrides: Mapping[str, OverrideValue] | None = None
     ) -> dict[str, FormulaValue]: ...
 
     def evaluate(
-        self, targets: str | Sequence[str], *, overrides: Mapping[str, Scalar] | None = None
+        self, targets: str | Sequence[str], *, overrides: Mapping[str, OverrideValue] | None = None
     ) -> FormulaValue | dict[str, FormulaValue]:
         """Evaluate one or more cells, optionally with temporary inputs.
 
         `overrides` maps sheet-qualified leaf addresses to scalar values for this call
-        only. Unlike `DependencyGraph.set_node_value` or an exported context's
-        `set_inputs`, it changes neither the graph nor subsequent evaluations.
+        only. Accepted values are `Scalar` members, `date`/`datetime` leaves, and
+        NumPy 0-d scalars (`np.int64`, `np.bool_`, …), which coerce to Python
+        scalars. Unlike `DependencyGraph.set_node_value` or inverted-tree
+        `compute_*` / `Model` inputs, it changes neither the graph nor subsequent
+        evaluations.
 
         Raises:
             KeyError: An override names a cell missing from the graph.
@@ -552,7 +568,7 @@ class FormulaEvaluator:
                 shape_key, _skeleton, params = found
                 compiled = self._shape_fns.get(shape_key)
                 if compiled is not None:
-                    return compiled(params)
+                    return compiled(self, params)
         if formula_ast is not None:
             return self._evaluate_ast(formula_ast)
         if formula is None:
@@ -1096,6 +1112,19 @@ class FormulaEvaluator:
         if isinstance(evaluated, ExcelRange):
             return evaluated
         return XlError.VALUE
+
+
+def _coerce_override_value(value: object, key: str) -> OverrideValue:
+    """Return a stored override scalar, coercing NumPy 0-d values when needed."""
+    if isinstance(value, OverrideValue):
+        return value
+    ndim = getattr(value, "ndim", None)
+    item = getattr(value, "item", None)
+    if ndim == 0 and callable(item):
+        native = item()
+        if isinstance(native, OverrideValue):
+            return native
+    raise TypeError(f"Override for {key} must be a scalar value")
 
 
 def _range_from_a1(start: str, end: str) -> ExcelRange:
