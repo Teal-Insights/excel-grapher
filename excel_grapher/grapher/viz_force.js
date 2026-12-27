@@ -172,9 +172,17 @@
       if (!(key in ids)) ids[key] = k++;
       cid[i] = ids[key];
     }
-    var align =
-      pull !== "none" &&
-      (o.alignClusters == null ? cfg.align_clusters && k <= cfg.align_clusters_max : o.alignClusters);
+    var align = false;
+    if (pull !== "none") {
+      if (o.alignClusters == null) {
+        if (typeof cfg.align_clusters_max !== "number") {
+          throw new Error("cfg.align_clusters_max is required");
+        }
+        align = !!cfg.align_clusters && k <= cfg.align_clusters_max;
+      } else {
+        align = !!o.alignClusters;
+      }
+    }
     var sizes = new Float64Array(k);
     for (i = 0; i < n; i++) sizes[cid[i]] += 1;
     var radii = new Float64Array(k);

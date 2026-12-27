@@ -26,6 +26,7 @@ from excel_grapher.exporter.semantic_viz import (
     SEMANTIC_VIZ_PAYLOAD_VERSION,
     semantic_viz_tier,
     serialize_semantic_viz_json,
+    statement_graph_layout,
     to_semantic_viz_payload,
     write_semantic_viz_html,
 )
@@ -354,7 +355,12 @@ def _zipper_payload(tmp_path: Path, **kwargs):
 def test_payload_positions_come_from_shared_clustered_layout(tmp_path: Path) -> None:
     payload = _zipper_payload(tmp_path)
     data = payload.to_dict()
-    assert data["layout"] == {"tier": "small", "rank_pull": "between", "cluster_by": "series"}
+    assert data["layout"] == {
+        "tier": "small",
+        "rank_pull": "between",
+        "align_clusters": None,
+        "cluster_by": "series",
+    }
 
     g = payload.graph
     index = {node.statement_id: i for i, node in enumerate(g.nodes)}
@@ -388,6 +394,56 @@ def test_rank_pull_is_configurable(tmp_path: Path) -> None:
     assert pulled.positions != free.positions
     with pytest.raises(ValueError, match="rank_pull"):
         _zipper_payload(tmp_path, rank_pull="sideways")
+
+
+def _zipper_layout_inputs(payload):
+    g = payload.graph
+    index = {node.statement_id: i for i, node in enumerate(g.nodes)}
+    edges = sorted(
+        {
+            (index[b.consumer_id], index[b.producer_id])
+            for b in g.bundles
+            if b.consumer_id != b.producer_id
+        }
+    )
+    depths = input_depths(len(g.nodes), schedule_edges(g.nodes, g.bundles))
+    clusters = [node.series_id for node in g.nodes]
+    return g, edges, clusters, depths
+
+
+@requires_numpy
+def test_align_clusters_is_configurable(tmp_path: Path) -> None:
+    stacked = _zipper_payload(tmp_path, align_clusters=True)
+    spread = _zipper_payload(tmp_path, align_clusters=False)
+    assert stacked.to_dict()["layout"]["align_clusters"] is True
+    assert spread.to_dict()["layout"]["align_clusters"] is False
+    assert stacked.positions != spread.positions
+
+    g, edges, clusters, depths = _zipper_layout_inputs(spread)
+    want = clustered_force_layout(
+        len(g.nodes),
+        edges,
+        clusters,
+        depths=depths,
+        rank_pull="between",
+        align_clusters=False,
+    )
+    for i, (x, y) in enumerate(spread.positions):
+        assert x == pytest.approx(want[i][0])
+        assert y == pytest.approx(want[i][1])
+
+    layout_pos, layout_depths = statement_graph_layout(
+        spread.graph, rank_pull="between", align_clusters=False
+    )
+    assert layout_depths == spread.depths
+    assert layout_pos == spread.positions
+
+    with pytest.raises(ValueError, match="align_clusters"):
+        _zipper_payload(tmp_path, rank_pull="none", align_clusters=True)
+    with pytest.raises(ValueError, match="align_clusters"):
+        statement_graph_layout(spread.graph, rank_pull="none", align_clusters=True)
+    with pytest.raises(ValueError, match="align_clusters"):
+        _zipper_payload(tmp_path, align_clusters="yes")
 
 
 @requires_numpy

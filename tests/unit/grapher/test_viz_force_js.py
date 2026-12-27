@@ -137,6 +137,41 @@ def test_align_clusters_can_be_turned_off() -> None:
     assert max(xs) - min(xs) > 1.0
 
 
+def test_align_clusters_coerces_truthy_and_falsy_values() -> None:
+    stacked = {**_role_dag(), "rankPull": "between", "alignClusters": 1}
+    spread = {**_role_dag(), "rankPull": "between", "alignClusters": 0}
+    stacked_xs = _cluster_x(_run(_LAYOUT, stacked), stacked["clusters"])
+    spread_xs = _cluster_x(_run(_LAYOUT, spread), spread["clusters"])
+    assert all(abs(x) < 1e-9 for x in stacked_xs)
+    assert max(spread_xs) - min(spread_xs) > 1.0
+
+
+def test_clustered_layout_requires_align_clusters_max() -> None:
+    script = """
+    const custom = Object.assign({}, cfg);
+    delete custom.align_clusters_max;
+    try {
+      VizForce.clusteredLayout(input, custom);
+      process.stdout.write(JSON.stringify({ok: true}));
+    } catch (err) {
+      process.stdout.write(JSON.stringify({ok: false, message: String(err && err.message || err)}));
+    }
+    """
+    payload = {**_role_dag(), "rankPull": "between"}
+    out = _run(script, payload)
+    assert out["ok"] is False
+    assert "align_clusters_max" in out["message"]
+
+    explicit = """
+    const custom = Object.assign({}, cfg);
+    delete custom.align_clusters_max;
+    const laid = VizForce.clusteredLayout(input, custom);
+    process.stdout.write(JSON.stringify({x: Array.from(laid.x), y: Array.from(laid.y)}));
+    """
+    stacked = _run(explicit, {**payload, "alignClusters": True})
+    assert all(abs(x) < 1e-9 for x in _cluster_x(stacked, payload["clusters"]))
+
+
 @pytest.mark.parametrize(
     "count,align,stacked", [(8, None, True), (9, None, False), (9, True, True)]
 )

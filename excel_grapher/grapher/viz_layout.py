@@ -377,6 +377,17 @@ def _cluster_ids(clusters: Sequence[Hashable]) -> tuple[list[int], int]:
     return ids, len(seen)
 
 
+def normalize_align_clusters(value: object) -> bool | None:
+    """Return `value` when it is `None` or a `bool`.
+
+    Raises:
+        ValueError: `value` is any other type.
+    """
+    if value is None or isinstance(value, bool):
+        return value
+    raise ValueError(f"align_clusters must be True, False, or None, got {value!r}")
+
+
 def clustered_force_layout(
     n: int,
     edges: Sequence[tuple[int, int]],
@@ -417,8 +428,8 @@ def clustered_force_layout(
 
     Raises:
         ValueError: `clusters` or `depths` length mismatch, unknown
-            `rank_pull`, a pull without `depths`, or `align_clusters`
-            without a pull.
+            `rank_pull`, a pull without `depths`, invalid `align_clusters`,
+            or `align_clusters` without a pull.
     """
     np = _numpy()
     if rank_pull not in RANK_PULL_MODES:
@@ -430,6 +441,7 @@ def clustered_force_layout(
             raise ValueError("rank_pull needs depths")
         if len(depths) != n:
             raise ValueError("depths must have one entry per node")
+    align_clusters = normalize_align_clusters(align_clusters)
     if align_clusters and rank_pull == "none":
         raise ValueError("align_clusters needs a rank_pull")
     if n == 0:

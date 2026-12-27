@@ -409,6 +409,43 @@ def test_clustered_force_rank_pull_is_configurable() -> None:
 
 
 @requires_numpy
+def test_clustered_force_align_clusters_is_configurable() -> None:
+    from excel_grapher.grapher.lightweight_viz import _build_int_adjacencies
+    from excel_grapher.grapher.viz_layout import clustered_force_layout, input_depths
+
+    graph = _build_two_component_graph()
+    stacked = to_web_viz_payload(graph, seed=5, layout_config={"align_clusters": True})
+    spread = to_web_viz_payload(graph, seed=5, layout_config={"align_clusters": False})
+    assert stacked.annotations is not None and stacked.annotations["align_clusters"] is True
+    assert spread.annotations is not None and spread.annotations["align_clusters"] is False
+    assert stacked.core.nodes.x != spread.core.nodes.x
+
+    keys = graph.keys(order="workbook")
+    key_id = {k: i for i, k in enumerate(keys)}
+    uncond, all_adj = _build_int_adjacencies(graph, keys, key_id)
+    edges = [(u, v) for u in range(len(keys)) for v in all_adj[u]]
+    depths = input_depths(len(keys), [(u, v) for u in range(len(keys)) for v in uncond[u]])
+    modules = spread.overlays[0].data["node_module_id"]
+    want = clustered_force_layout(
+        len(keys),
+        edges,
+        modules,
+        depths=depths,
+        rank_pull="between",
+        align_clusters=False,
+        seed=5,
+    )
+    for i in range(len(keys)):
+        assert spread.core.nodes.x[i] == pytest.approx(want[i][0])
+        assert spread.core.nodes.y[i] == pytest.approx(want[i][1])
+
+    with pytest.raises(ValueError, match="align_clusters"):
+        to_web_viz_payload(graph, layout_config={"rank_pull": "none", "align_clusters": True})
+    with pytest.raises(ValueError, match="align_clusters"):
+        to_web_viz_payload(graph, layout_config={"align_clusters": "yes"})
+
+
+@requires_numpy
 def test_to_web_viz_payload_can_omit_module_overlay() -> None:
     g = _build_two_component_digraph()
     payload = to_web_viz_payload(g, include_module_overlay=False, seed=1)
