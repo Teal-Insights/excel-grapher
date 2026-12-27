@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.4.1 (2026-12-27)
+
+### Bug Fixes
+
+- **export**: Isolate selector types from embedded criteria constraints
+  ([`36c1683`](https://github.com/Teal-Insights/excel-grapher/commit/36c168367ce5b4634e9d62046c74d53de0e914db))
+
+- **export**: Propagate selected scalar errors without scanning sibling cells
+  ([`e9efed5`](https://github.com/Teal-Insights/excel-grapher/commit/e9efed50449a0f35d8e5358dca9c856bf962f84f))
+
+- **export**: Raise unhandled IFNA and IFERROR result sentinels
+  ([`f68d7fa`](https://github.com/Teal-Insights/excel-grapher/commit/f68d7fadf37b80e834fa949987f9d20aea151508))
+
+### Documentation
+
+- **bindings**: Explain and test mixed-case identifier rules
+  ([`34c8da3`](https://github.com/Teal-Insights/excel-grapher/commit/34c8da39f0c86fbc4d07f55379f7a564b75c40bc))
+
+- **export**: Explain formula errors, range probes and result codes
+  ([`88f41f0`](https://github.com/Teal-Insights/excel-grapher/commit/88f41f0c2b687fc7ea7e57db49f7034e330d51ea))
+
+- **guide**: Distinguish graph, binding, and export concepts in a glossary
+  ([`b1587a1`](https://github.com/Teal-Insights/excel-grapher/commit/b1587a1b4f1ef2728f0ad9cca0db697221bbd618))
+
+
 ## v25.4.0 (2026-12-24)
 
 ### Features
