@@ -306,3 +306,59 @@ def test_replace_off_path_formula_cell_extracts_its_subgraph(tmp_path: Path) -> 
     assert graph.get_dependencies("Sheet1!D1") == frozenset({"Sheet1!C1"})
     assert graph.get_dependencies("Sheet1!C1") == frozenset({"Sheet1!B1"})
     graph.validate_consistency()
+
+
+def test_replace_ignores_supported_defined_name_inside_string(tmp_path: Path) -> None:
+    path = tmp_path / "quoted_taxrate.xlsx"
+    wb = xlsxwriter.Workbook(path)
+    sheet = wb.add_worksheet("Sheet1")
+    sheet.write(0, 0, 1)  # A1 TaxRate target
+    sheet.write(0, 1, 2)  # B1
+    sheet.write_formula(0, 2, "=A1")  # C1
+    wb.define_name("TaxRate", "Sheet1!$A$1")
+    wb.close()
+
+    graph = create_dependency_graph(path, ["Sheet1!C1"], load_values=False)
+    graph.replace_node_formula(
+        "Sheet1!C1",
+        '="TaxRate is high"&B1',
+        '="TaxRate is high"&Sheet1!B1',
+        workbook=path,
+    )
+    assert graph.get_dependencies("Sheet1!C1") == frozenset({"Sheet1!B1"})
+
+    graph.replace_node_formula(
+        "Sheet1!C1",
+        '="TaxRate is high"&B1',
+        '="TaxRate is high"&Sheet1!B1',
+    )
+    assert graph.get_dependencies("Sheet1!C1") == frozenset({"Sheet1!B1"})
+    graph.validate_consistency()
+
+
+def test_replace_ignores_unsupported_defined_name_inside_string(tmp_path: Path) -> None:
+    path = tmp_path / "quoted_mytable.xlsx"
+    wb = xlsxwriter.Workbook(path)
+    sheet = wb.add_worksheet("Sheet1")
+    sheet.write(0, 0, 1)  # A1
+    sheet.write(0, 1, 2)  # B1
+    sheet.write_formula(0, 2, "=A1")  # C1
+    wb.define_name("MyTable", "Sheet1!$A$1,Sheet1!$B$1")
+    wb.close()
+
+    graph = create_dependency_graph(path, ["Sheet1!C1"], load_values=False)
+    graph.replace_node_formula(
+        "Sheet1!C1",
+        '="MyTable is high"&B1',
+        '="MyTable is high"&Sheet1!B1',
+        workbook=path,
+    )
+    assert graph.get_dependencies("Sheet1!C1") == frozenset({"Sheet1!B1"})
+
+    graph.replace_node_formula(
+        "Sheet1!C1",
+        '="MyTable is high"&B1',
+        '="MyTable is high"&Sheet1!B1',
+    )
+    assert graph.get_dependencies("Sheet1!C1") == frozenset({"Sheet1!B1"})
+    graph.validate_consistency()

@@ -34,6 +34,7 @@ from .parser import (
     expand_range_ref,
     mask_ref_only_function_calls,
     mask_spans,
+    mask_string_literals,
     parse_dynamic_range_refs_with_spans,
     parse_range_refs_with_spans,
     parse_standalone_cell_refs_with_spans,
@@ -430,6 +431,7 @@ def _unknown_defined_name(
     named_ranges: Mapping[str, tuple[str, str]],
     named_range_ranges: Mapping[str, tuple[str, str, str]],
 ) -> str | None:
+    formula = mask_string_literals(formula)
     for match in _NAME_TOKEN_RE.finditer(formula):
         token = match.group(1)
         rest = formula[match.end() :].lstrip()
@@ -488,6 +490,7 @@ def _static_dep_keys(
             deps[format_key(arg_sheet, f"{ref.column}{ref.row}")] = cause
     masked = mask_spans(masked, dyn_spans)
     masked = mask_ref_only_function_calls(masked)
+    masked = mask_string_literals(masked)
 
     if expand_ranges:
         for start, end, _span in parse_range_refs_with_spans(masked):

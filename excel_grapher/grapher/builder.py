@@ -98,6 +98,7 @@ from .parser import (
     lookup_table_line_cells,
     mask_ref_only_function_calls,
     mask_spans,
+    mask_string_literals,
     parse_dynamic_range_refs_with_spans,
     parse_guard_expr,
     parse_range_refs_with_spans,
@@ -1453,6 +1454,7 @@ def create_dependency_graph(
                         )
             masked = mask_spans(masked, dyn_spans)
             masked = mask_ref_only_function_calls(masked)
+            masked = mask_string_literals(masked)
 
             # Expand ranges when requested, then always parse standalone cells
             # (range spans masked) so bare endpoints in single-prefix forms are
@@ -2161,7 +2163,7 @@ def list_dynamic_ref_constraint_candidates(
             spans = [span for _fn, _inner, span in dyn]
             masked = mask_spans(f, spans)
             masked = mask_ref_only_function_calls(masked)
-            norm = normalizer.normalize(masked, sheet)
+            norm = mask_string_literals(normalizer.normalize(masked, sheet))
             out: set[str] = set()
             for ref in parse_standalone_cell_refs(norm):
                 sh = ref.sheet if ref.sheet is not None else sheet

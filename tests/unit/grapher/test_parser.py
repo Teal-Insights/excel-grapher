@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import pytest
 
+from excel_grapher.grapher import parser as parser_mod
 from excel_grapher.grapher.parser import (
     CellRef,
     parse_cell_refs,
     parse_cell_refs_with_spans,
     parse_range_refs_with_spans,
+    parse_standalone_cell_refs,
     parse_standalone_cell_refs_with_spans,
     split_top_level_choose,
     split_top_level_function,
@@ -177,6 +179,32 @@ def test_double_quote_in_sheet_name_does_not_start_a_string() -> None:
 def test_unterminated_literal_hides_remaining_references() -> None:
     formula = '=A1&"see ""B2"" and C1:C3'
     assert parse_cell_refs(formula) == [CellRef(sheet=None, column="A", row=1)]
+
+
+def test_parse_standalone_cell_refs_still_ignores_quoted_text() -> None:
+    formula = '="C1 A1:A3"&B5'
+    assert parse_standalone_cell_refs(formula) == [CellRef(sheet=None, column="B", row=5)]
+    assert parse_range_refs_with_spans(formula) == []
+
+
+def test_parse_standalone_cell_refs_masks_string_literals_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = {"n": 0}
+    real = parser_mod.string_literal_spans
+
+    def counting(formula: str) -> list[tuple[int, int]]:
+        calls["n"] += 1
+        return real(formula)
+
+    monkeypatch.setattr(parser_mod, "string_literal_spans", counting)
+    formula = '="C1"&SUM(A1:A3)+B5'
+    assert parse_standalone_cell_refs(formula) == [CellRef(sheet=None, column="B", row=5)]
+    assert parse_standalone_cell_refs_with_spans(formula) == [
+        (CellRef(sheet=None, column="B", row=5), (formula.index("B5"), formula.index("B5") + 2))
+    ]
+    parse_cell_refs('="C1"&B5')
+    assert calls["n"] == 3
 
 
 class TestParseRangeRefsWithSpans:

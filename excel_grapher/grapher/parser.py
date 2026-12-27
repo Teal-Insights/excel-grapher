@@ -128,10 +128,13 @@ _RANGE_WHOLE_ROW_LOCAL_RE = re.compile(
 
 
 def _reject_unmasked_ranges(formula: str, *, allow_unmasked_ranges: bool) -> None:
-    """Raise if *formula* still contains range spans and opt-in was not given."""
+    """Raise if *formula* still contains range spans and opt-in was not given.
+
+    *formula* must already have Excel string literals masked.
+    """
     if allow_unmasked_ranges:
         return
-    if parse_range_refs_with_spans(formula):
+    if _scan_range_refs_with_spans(formula):
         raise ValueError(
             "Formula text still contains unmasked range spans; "
             "prefer parse_standalone_cell_refs (or mask_spans) so range endpoints "
@@ -139,20 +142,11 @@ def _reject_unmasked_ranges(formula: str, *, allow_unmasked_ranges: bool) -> Non
         )
 
 
-def parse_cell_refs(formula: str, *, allow_unmasked_ranges: bool = False) -> list[CellRef]:
-    """Extract single-cell references outside Excel string literals.
-
-    This function does not expand ranges. Use `parse_range_refs_with_spans`
-    plus expand_range.
-    By default it refuses formula text that still contains range spans — prefer
-    `parse_standalone_cell_refs` (or mask spans yourself). Pass
-    `allow_unmasked_ranges=True` only when intentionally inspecting raw text
-    that may include ranges (for example lookbehind regression tests).
-    """
+def _scan_cell_refs(formula: str, *, allow_unmasked_ranges: bool = False) -> list[CellRef]:
+    """Scan cell refs in formula text whose string literals are already masked."""
     if not isinstance(formula, str) or not formula.startswith("="):
         return []
 
-    formula = mask_spans(formula, string_literal_spans(formula))
     _reject_unmasked_ranges(formula, allow_unmasked_ranges=allow_unmasked_ranges)
 
     out: list[CellRef] = []
@@ -170,6 +164,24 @@ def parse_cell_refs(formula: str, *, allow_unmasked_ranges: bool = False) -> lis
     return out
 
 
+def parse_cell_refs(formula: str, *, allow_unmasked_ranges: bool = False) -> list[CellRef]:
+    """Extract single-cell references outside Excel string literals.
+
+    This function does not expand ranges. Use `parse_range_refs_with_spans`
+    plus expand_range.
+    By default it refuses formula text that still contains range spans — prefer
+    `parse_standalone_cell_refs` (or mask spans yourself). Pass
+    `allow_unmasked_ranges=True` only when intentionally inspecting raw text
+    that may include ranges (for example lookbehind regression tests).
+    """
+    if not isinstance(formula, str) or not formula.startswith("="):
+        return []
+
+    return _scan_cell_refs(
+        mask_string_literals(formula), allow_unmasked_ranges=allow_unmasked_ranges
+    )
+
+
 def parse_standalone_cell_refs(formula: str) -> list[CellRef]:
     """Extract cell refs after masking range spans.
 
@@ -177,18 +189,20 @@ def parse_standalone_cell_refs(formula: str) -> list[CellRef]:
     text, so single-prefix forms like `Sheet1!A1:A3` do not yield a bare `A3`
     or double-count the range start as a sheet-qualified cell.
     """
-    spans = [span for _start, _end, span in parse_range_refs_with_spans(formula)]
-    return parse_cell_refs(mask_spans(formula, spans))
+    if not isinstance(formula, str) or not formula.startswith("="):
+        return []
+    masked = mask_string_literals(formula)
+    spans = [span for _start, _end, span in _scan_range_refs_with_spans(masked)]
+    return _scan_cell_refs(mask_spans(masked, spans) if spans else masked)
 
 
-def parse_cell_refs_with_spans(
+def _scan_cell_refs_with_spans(
     formula: str, *, allow_unmasked_ranges: bool = False
 ) -> list[tuple[CellRef, tuple[int, int]]]:
-    """Like parse_cell_refs, but returns (CellRef, (start, end)) span positions in `formula`."""
+    """Scan cell refs and spans in formula text whose string literals are already masked."""
     if not isinstance(formula, str) or not formula.startswith("="):
         return []
 
-    formula = mask_spans(formula, string_literal_spans(formula))
     _reject_unmasked_ranges(formula, allow_unmasked_ranges=allow_unmasked_ranges)
 
     out: list[tuple[CellRef, tuple[int, int]]] = []
@@ -208,6 +222,18 @@ def parse_cell_refs_with_spans(
     return out
 
 
+def parse_cell_refs_with_spans(
+    formula: str, *, allow_unmasked_ranges: bool = False
+) -> list[tuple[CellRef, tuple[int, int]]]:
+    """Like parse_cell_refs, but returns (CellRef, (start, end)) span positions in `formula`."""
+    if not isinstance(formula, str) or not formula.startswith("="):
+        return []
+
+    return _scan_cell_refs_with_spans(
+        mask_string_literals(formula), allow_unmasked_ranges=allow_unmasked_ranges
+    )
+
+
 def parse_standalone_cell_refs_with_spans(
     formula: str,
 ) -> list[tuple[CellRef, tuple[int, int]]]:
@@ -216,8 +242,11 @@ def parse_standalone_cell_refs_with_spans(
     Spans remain valid in the original text because `mask_spans` only replaces
     range characters with spaces of the same width.
     """
-    spans = [span for _start, _end, span in parse_range_refs_with_spans(formula)]
-    return parse_cell_refs_with_spans(mask_spans(formula, spans))
+    if not isinstance(formula, str) or not formula.startswith("="):
+        return []
+    masked = mask_string_literals(formula)
+    spans = [span for _start, _end, span in _scan_range_refs_with_spans(masked)]
+    return _scan_cell_refs_with_spans(mask_spans(masked, spans) if spans else masked)
 
 
 def parse_range_refs_with_spans(formula: str) -> list[tuple[CellRef, CellRef, tuple[int, int]]]:
@@ -225,11 +254,18 @@ def parse_range_refs_with_spans(formula: str) -> list[tuple[CellRef, CellRef, tu
 
     The span corresponds to the exact matched substring in the original formula and is
     intended for masking to prevent endpoint tokens from being re-parsed as separate refs.
+    String literals are ignored so quoted range text is not treated as a dependency.
     """
     if not isinstance(formula, str) or not formula.startswith("="):
         return []
+    return _scan_range_refs_with_spans(mask_string_literals(formula))
 
-    formula = mask_spans(formula, string_literal_spans(formula))
+
+def _scan_range_refs_with_spans(formula: str) -> list[tuple[CellRef, CellRef, tuple[int, int]]]:
+    """Scan range refs in formula text whose string literals are already masked."""
+    if not isinstance(formula, str) or not formula.startswith("="):
+        return []
+
     out: list[tuple[CellRef, CellRef, tuple[int, int]]] = []
 
     for m in _RANGE_WHOLE_COL_QUOTED_RE.finditer(formula):
@@ -410,6 +446,15 @@ def mask_spans(s: str, spans: list[tuple[int, int]]) -> str:
         for i in range(a, b):
             buf[i] = " "
     return "".join(buf)
+
+
+def mask_string_literals(formula: str) -> str:
+    """Mask Excel string literals with spaces of the same width.
+
+    Offsets stay aligned with `formula` so later range, cell, and defined-name
+    scans can ignore quoted text without shifting spans.
+    """
+    return mask_spans(formula, string_literal_spans(formula))
 
 
 def ref_only_function_spans(formula: str) -> list[tuple[int, int]]:

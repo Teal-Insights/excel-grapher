@@ -49,14 +49,14 @@ def _count_parse_range_refs_with_spans(
 
     from excel_grapher.grapher import parser as parser_mod
 
-    orig = parser_mod.parse_range_refs_with_spans
+    orig = parser_mod._scan_range_refs_with_spans
     count = {"n": 0}
 
     def counted(formula: str) -> list:
         count["n"] += 1
         return orig(formula)
 
-    with patch.object(parser_mod, "parse_range_refs_with_spans", counted):
+    with patch.object(parser_mod, "_scan_range_refs_with_spans", counted):
         create_dependency_graph(
             path,
             ["Sheet1!F1"],
@@ -118,7 +118,7 @@ def test_provenance_does_not_multiply_range_parses_on_index_match_chain(
     """Provenance must reuse extract's cached argument-subgraph walk (issue #539).
 
     Before the shared `DynamicRefWalkContext`, enabling provenance caused ~9×
-    more `parse_range_refs_with_spans` calls than extract-only on this grid.
+    more range scans than extract-only on this grid.
     """
     path = tmp_path / "index_chain.xlsx"
     _build_index_match_chain_workbook(path)
@@ -132,7 +132,7 @@ def test_provenance_does_not_multiply_range_parses_on_index_match_chain(
     # walk caches plus skipping BFS on a `_dyn_cache` hit should keep the
     # remaining overhead (per-formula span collection) well below that.
     assert ratio < 3, (
-        f"parse_range_refs_with_spans without provenance: {without}; "
+        f"range scans without provenance: {without}; "
         f"with provenance: {with_prov}; ratio: {ratio:.2f} (issue #539)"
     )
 
