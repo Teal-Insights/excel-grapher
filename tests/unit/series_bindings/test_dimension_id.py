@@ -146,6 +146,39 @@ def test_schema_rejects_invalid_dimension_identifiers(field: str, invalid: str) 
         validate_bindings_document(doc)
 
 
+def test_schema_accepts_mixed_case_attribute_concept_and_id() -> None:
+    doc = _reference_period_document()
+    doc["series"][0]["structure"]["attributes"] = [
+        {
+            "id": "SourceUnit",
+            "concept": "UnitMeasure",
+            "role": "attribute",
+            "value": "PC_GDP",
+            "include_in_record": True,
+        }
+    ]
+    bindings = validate_bindings_document(doc)
+    attribute = bindings["series"][0]["structure"]["attributes"][0]
+    assert attribute["concept"] == "UnitMeasure"
+    assert attribute["id"] == "SourceUnit"
+
+
+@pytest.mark.parametrize("field", ["concept", "id"])
+@pytest.mark.parametrize("invalid", ["Grade-Level", "2ndGrade", "Grade.Level", "Grade Level"])
+def test_schema_rejects_invalid_attribute_identifiers(field: str, invalid: str) -> None:
+    doc = _reference_period_document()
+    doc["series"][0]["structure"]["attributes"] = [
+        {
+            "concept": "UNIT_MEASURE",
+            "role": "attribute",
+            "value": "PC_GDP",
+        }
+    ]
+    doc["series"][0]["structure"]["attributes"][0][field] = invalid
+    with pytest.raises(SeriesBindingsSchemaError, match=rf"attributes\[0\]\.{field}:"):
+        validate_bindings_document(doc)
+
+
 # --- validation ---
 
 
@@ -169,6 +202,27 @@ def test_validate_preserves_mixed_case_concept_and_dimension_id(tmp_path: Path) 
     validated = bindings["series"][0]["structure"]["dimensions"][1]
     assert validated["concept"] == "CalendarYear"
     assert validated["id"] == "ReferenceYear"
+    report = validate_series_bindings(graph, bindings, workbook=wb_path)
+    assert report["ok"], report["issues"]
+
+
+def test_validate_preserves_mixed_case_attribute_concept_and_id(tmp_path: Path) -> None:
+    wb_path, graph = _reference_period_graph(tmp_path)
+    doc = _reference_period_document()
+    doc["concept_scheme"]["concepts"].append({"id": "UnitMeasure", "dtype": "string"})
+    doc["series"][0]["structure"]["attributes"] = [
+        {
+            "id": "SourceUnit",
+            "concept": "UnitMeasure",
+            "role": "attribute",
+            "value": "PC_GDP",
+            "include_in_record": True,
+        }
+    ]
+    bindings = validate_bindings_document(doc)
+    attribute = bindings["series"][0]["structure"]["attributes"][0]
+    assert attribute["concept"] == "UnitMeasure"
+    assert attribute["id"] == "SourceUnit"
     report = validate_series_bindings(graph, bindings, workbook=wb_path)
     assert report["ok"], report["issues"]
 
@@ -231,6 +285,37 @@ def test_resolve_dimensions_sharing_concept(tmp_path: Path) -> None:
     assert leaf["record"]["TIME_PERIOD"] == 2021
     assert leaf["record"]["REFERENCE_TIME_PERIOD"] == 2019
     assert leaf["record"]["OBS_VALUE"] == 2.0
+
+
+def test_resolve_preserves_mixed_case_attribute_id(tmp_path: Path) -> None:
+    wb_path, graph = _reference_period_graph(tmp_path)
+    doc = _reference_period_document()
+    doc["concept_scheme"]["concepts"].append({"id": "UnitMeasure", "dtype": "string"})
+    doc["series"][0]["structure"]["attributes"] = [
+        {
+            "id": "SourceUnit",
+            "concept": "UnitMeasure",
+            "role": "attribute",
+            "value": "PC_GDP",
+            "include_in_record": True,
+        }
+    ]
+    bindings = validate_bindings_document(doc)
+    series = bindings["series"][0]
+
+    resolved = resolve_series_binding(
+        graph,
+        wb_path,
+        series,
+        concept_scheme=bindings.get("concept_scheme"),
+        direction="input",
+    )
+
+    assert resolved["ok"] is True, resolved["issues"]
+    leaf = resolved["leaves"][0]
+    assert leaf["record"]["SourceUnit"] == "PC_GDP"
+    assert "UnitMeasure" not in leaf["record"]
+    assert "sourceunit" not in leaf["record"]
 
 
 # --- per-dimension dtype (same concept, different storage type) ---
