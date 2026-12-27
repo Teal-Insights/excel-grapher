@@ -7,6 +7,7 @@ The evaluator keeps `XlError` sentinels. Export-runtime wrappers raise
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any, cast
 
 import pytest
@@ -15,6 +16,7 @@ from excel_grapher import DependencyGraph, Node
 from excel_grapher.core.address_keys import parse_address
 from excel_grapher.core.types import XlErrorException
 from excel_grapher.evaluator.types import XlError
+from excel_grapher.exporter.export_runtime import xl_iferror, xl_ifna, xl_raise
 from excel_grapher.exporter.export_runtime.offset import xl_index_ref
 from excel_grapher.exporter.export_runtime.operators import xl_bool, xl_int
 from tests.integration.utils.parity_harness import evaluate_targets
@@ -80,6 +82,25 @@ class TestExportRuntimeBoundaryHelpers:
 
 class TestErrorConsumers:
     """IFERROR/IFNA/IS* consume error arguments with Excel IS semantics."""
+
+    def test_ifna_propagates_non_na_sentinel_without_evaluating_fallback(self) -> None:
+        with pytest.raises(XlErrorException) as exc_info:
+            xl_ifna(lambda: XlError.DIV, lambda: pytest.fail("unexpected fallback"))
+        assert exc_info.value.code is XlError.DIV
+
+    @pytest.mark.parametrize("helper", [xl_iferror, xl_ifna])
+    @pytest.mark.parametrize("raised", [False, True])
+    def test_fallback_sentinel_propagates(
+        self, helper: Callable[[Callable[[], XlError], Callable[[], XlError]], object], raised: bool
+    ) -> None:
+        def primary() -> XlError:
+            if raised:
+                xl_raise(XlError.NA)
+            return XlError.NA
+
+        with pytest.raises(XlErrorException) as exc_info:
+            helper(primary, lambda: XlError.REF)
+        assert exc_info.value.code is XlError.REF
 
     def test_iferror_catches_raised_division_error(self) -> None:
         graph = _make_graph(_make_node("S!A1", "=IFERROR(1/0, 99)", None))
@@ -177,10 +198,17 @@ class TestErrorCodeParity:
             ("=SUM(S!B1:S!B3)", XlError.DIV),
             ("=CHOOSE(9, 1, 2)", XlError.VALUE),
             ('=IF("nope", 1, 2)', XlError.VALUE),
+            ("=IFERROR(1/0, NA())", XlError.NA),
+            ("=IFNA(NA(), 1/0)", XlError.DIV),
+            ("=CHOOSE(2, S!B2, S!B3)", XlError.DIV),
+            ("=IF(TRUE(), S!B3, S!B2)", XlError.DIV),
+            ("=INDEX(S!B1:S!B3, 3)", XlError.DIV),
+            ("=VLOOKUP(1, S!A3:S!B3, 2, FALSE())", XlError.DIV),
         ],
     )
     def test_error_code_parity(self, formula: str, expected: XlError) -> None:
         graph = _make_graph(
+            _make_node("S!A3", None, 1),
             _make_node("S!B1", None, 1),
             _make_node("S!B2", None, 2),
             _make_node("S!B3", "=1/0", None),

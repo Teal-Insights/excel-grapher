@@ -251,17 +251,12 @@ def _merge_stdlib_imports(excel: str, extra: list[ast.ImportFrom]) -> str:
 
 
 def _adapter_body(adapter_source: str) -> str:
-    """Return adapter source with imports, module docstring, and duplicate `T` removed."""
+    """Return adapter source without imports or the module docstring."""
     tree = ast.parse(adapter_source)
     lines = adapter_source.splitlines(keepends=True)
     skip: set[int] = set()
     for index, node in enumerate(tree.body):
-        drop = isinstance(node, ast.Import | ast.ImportFrom) or (
-            isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-            and node.targets[0].id == "T"
-        )
+        drop = isinstance(node, ast.Import | ast.ImportFrom)
         if index == 0 and isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
             drop = isinstance(node.value.value, str)
         if drop:

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from typing import NoReturn
+from typing import NoReturn, cast
 
 from excel_grapher.core import XlError
 from excel_grapher.core.types import XlErrorException
+
+from .values import CellValue
 
 __all__ = [
     "XlErrorException",
@@ -20,6 +22,13 @@ __all__ = [
 def xl_raise(code: XlError) -> NoReturn:
     """Raise an Excel error code from an expression position."""
     raise XlErrorException(code)
+
+
+def _raise_if_error(value: object) -> CellValue:
+    """Raise a scalar error without inspecting members of a range or array."""
+    if isinstance(value, XlError):
+        raise XlErrorException(value)
+    return cast(CellValue, value)
 
 
 def raise_if_sentinel_float(value: float | XlError) -> float:

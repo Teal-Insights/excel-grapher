@@ -14,6 +14,7 @@ from typing import cast
 from excel_grapher.core import XlError
 from excel_grapher.core.types import XlErrorException
 
+from .errors import _raise_if_error
 from .ranges import Range
 from .values import CellValue
 
@@ -42,10 +43,10 @@ def xl_iferror(
     """Excel IFERROR over lazily-evaluated value and fallback thunks."""
     try:
         value = _resolve_scalar(value_fn)
-    except XlErrorException:
-        return fallback_fn()
+    except XlErrorException as exc:
+        value = exc.code
     if isinstance(value, XlError):
-        return fallback_fn()
+        return _raise_if_error(fallback_fn())
     return value
 
 
@@ -54,12 +55,12 @@ def xl_ifna(value_fn: Callable[[], CellValue], fallback_fn: Callable[[], CellVal
     try:
         value = _resolve_scalar(value_fn)
     except XlErrorException as exc:
-        if exc.code == XlError.NA:
-            return fallback_fn()
-        raise
+        if exc.code != XlError.NA:
+            raise
+        value = exc.code
     if value == XlError.NA:
-        return fallback_fn()
-    return value
+        value = fallback_fn()
+    return _raise_if_error(value)
 
 
 def xl_iserror(value_fn: Callable[[], CellValue]) -> bool:
