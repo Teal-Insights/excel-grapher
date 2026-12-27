@@ -16,7 +16,8 @@ from excel_grapher import DependencyGraph, Node
 from excel_grapher.core.address_keys import parse_address
 from excel_grapher.core.types import XlErrorException
 from excel_grapher.evaluator.types import XlError
-from excel_grapher.exporter.export_runtime import xl_iferror, xl_ifna, xl_raise
+from excel_grapher.exporter.export_runtime import Range, xl_iferror, xl_ifna, xl_raise
+from excel_grapher.exporter.export_runtime.error_funcs import xl_isna
 from excel_grapher.exporter.export_runtime.offset import xl_index_ref
 from excel_grapher.exporter.export_runtime.operators import xl_bool, xl_int
 from tests.integration.utils.parity_harness import evaluate_targets
@@ -181,6 +182,31 @@ class TestErrorConsumers:
         results = evaluate_targets(graph, ["S!A1"])
         assert results["S!A1"] == XlError.DIV
 
+    def test_ifna_keeps_literal_na_text(self) -> None:
+        assert xl_ifna(lambda: "#N/A", lambda: 7) == "#N/A"
+
+    def test_isna_false_for_literal_na_text(self) -> None:
+        assert xl_isna(lambda: "#N/A") is False
+        assert xl_isna(lambda: XlError.NA) is True
+
+    def _one_cell_error(self, code: XlError) -> Range:
+        return Range(
+            "S",
+            1,
+            1,
+            1,
+            1,
+            lambda _address: code,
+        )
+
+    @pytest.mark.parametrize("helper", [xl_iferror, xl_ifna])
+    def test_fallback_one_by_one_range_error_raises(
+        self, helper: Callable[[Callable[[], XlError], Callable[[], Range]], object]
+    ) -> None:
+        with pytest.raises(XlErrorException) as exc_info:
+            helper(lambda: XlError.NA, lambda: self._one_cell_error(XlError.REF))
+        assert exc_info.value.code is XlError.REF
+
 
 class TestErrorCodeParity:
     """Evaluator returns Excel error sentinels for these formulas."""
@@ -203,6 +229,8 @@ class TestErrorCodeParity:
             ("=CHOOSE(2, S!B2, S!B3)", XlError.DIV),
             ("=IF(TRUE(), S!B3, S!B2)", XlError.DIV),
             ("=INDEX(S!B1:S!B3, 3)", XlError.DIV),
+            ("=INDEX(S!B1:S!B2, S!B3)", XlError.DIV),
+            ("=IF(S!B3, 1, 2)", XlError.DIV),
             ("=VLOOKUP(1, S!A3:S!B3, 2, FALSE())", XlError.DIV),
         ],
     )

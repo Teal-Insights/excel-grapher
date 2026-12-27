@@ -417,9 +417,27 @@ def xl_max(*args: object) -> object:
     return _adapt_core(max_cells(*(_as_core_cells(arg) for arg in args)))
 
 
+def _core_error_condition(value: object) -> object:
+    """Convert stored error-code measures in an `IF` condition to core sentinels."""
+    if isinstance(value, Range):
+        nrows, ncols = value.shape
+
+        def resolve(row: int, column: int) -> FormulaValue:
+            cell = value.value_at(row, column)
+            if is_error(cell):
+                return CoreXlError(str(cell))
+            return cell
+
+        return Range("", 1, 1, nrows, ncols, lambda _address: None, _coord_resolver=resolve)
+    return _as_core_cells(value)
+
+
 def xl_if(cond: object, then_value: object, else_value: object = False) -> object:
     """Excel `IF` via `core.logic_funcs.logical_if` (scalar or element-wise)."""
-    return _raise_stored_error(logical_if(cond, then_value, else_value))
+    if isinstance(cond, str) or not isinstance(cond, (Range, Sequence)):
+        _raise_stored_error(cond)
+        return _raise_stored_error(logical_if(cond, then_value, else_value))
+    return _raise_stored_error(logical_if(_core_error_condition(cond), then_value, else_value))
 
 
 def xl_and(*args: object) -> object:
@@ -444,12 +462,12 @@ def xl_sumproduct(*args: object) -> object:
     return _adapt_core(sumproduct_cells(*(_as_core_cells(arg) for arg in args)))
 
 
-def xl_choose(index: object, *choices: float) -> float:
+def xl_choose(index: object, *choices: _SelectedT) -> _SelectedT:
     """Excel `CHOOSE`: 1-based selection over already-evaluated arguments."""
     position = int(_as_number(index))
     if position < 1 or position > len(choices):
         raise XlError("#VALUE!")
-    return choices[position - 1]
+    return _raise_stored_error(choices[position - 1])
 
 
 def xl_choose_lazy(index: object, *choices: Callable[[], object]) -> object:
@@ -507,9 +525,13 @@ def xl_typed_range(values: Range, natives: object) -> Range:
     grid = _as_native_grid(natives, height, width)
 
     def resolve(row: int, column: int) -> FormulaValue:
+        try:
+            cell = values.cell(row, column)
+        except SharedXlError as exc:
+            raise XlError(str(exc.code)) from exc
         return cast(
             FormulaValue,
-            xl_lookup_cell(values.cell(row, column), grid[row - 1][column - 1]),
+            xl_lookup_cell(_raise_stored_error(cell), grid[row - 1][column - 1]),
         )
 
     return Range("", 1, 1, height, width, lambda address: None, _coord_resolver=resolve)
@@ -517,6 +539,10 @@ def xl_typed_range(values: Range, natives: object) -> Range:
 
 def xl_index(array: object, row_num: object = None, col_num: object = None) -> object:
     """Excel `INDEX` via `core.lookup_funcs.index_cells`."""
+    if row_num is not None:
+        _raise_stored_error(row_num)
+    if col_num is not None:
+        _raise_stored_error(col_num)
     return _raise_stored_error(index_cells(array, row_num, col_num))
 
 

@@ -37,6 +37,11 @@ def _resolve_scalar(value_fn: Callable[[], CellValue]) -> CellValue:
     return value
 
 
+def _is_na_error(value: object) -> bool:
+    """True only for the `#N/A` sentinel, not the literal text `"#N/A"`."""
+    return isinstance(value, XlError) and value is XlError.NA
+
+
 def xl_iferror(
     value_fn: Callable[[], CellValue], fallback_fn: Callable[[], CellValue]
 ) -> CellValue:
@@ -46,7 +51,7 @@ def xl_iferror(
     except XlErrorException as exc:
         value = exc.code
     if isinstance(value, XlError):
-        return _raise_if_error(fallback_fn())
+        return _raise_if_error(_resolve_scalar(fallback_fn))
     return value
 
 
@@ -58,8 +63,8 @@ def xl_ifna(value_fn: Callable[[], CellValue], fallback_fn: Callable[[], CellVal
         if exc.code != XlError.NA:
             raise
         value = exc.code
-    if value == XlError.NA:
-        value = fallback_fn()
+    if _is_na_error(value):
+        value = _resolve_scalar(fallback_fn)
     return _raise_if_error(value)
 
 
@@ -78,7 +83,7 @@ def xl_isna(value_fn: Callable[[], CellValue]) -> bool:
         value = _resolve_scalar(value_fn)
     except XlErrorException as exc:
         return exc.code == XlError.NA
-    return value == XlError.NA
+    return _is_na_error(value)
 
 
 def xl_isblank(value_fn: Callable[[], CellValue]) -> bool:
