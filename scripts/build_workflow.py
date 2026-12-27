@@ -328,7 +328,10 @@ def build_dot(
     lines: list[str] = []
     lines.append("digraph workflow {")
     lines.append(
-        f"  graph [compound=true, rankdir={rankdir}, nodesep={GRAPH_NODE_SEP}, ranksep={GRAPH_RANK_SEP}];"
+        "  graph ["
+        f"compound=true, newrank=true, rankdir={rankdir}, "
+        f"nodesep={GRAPH_NODE_SEP}, ranksep={GRAPH_RANK_SEP}"
+        "];"
     )
     lines.append(
         f'  node [shape=box, style="rounded", fontname={_quote(GRAPH_FONT_NAME)}, fontsize={GRAPH_FONT_SIZE}];'
@@ -369,37 +372,29 @@ def build_dot(
         if by_repo_direct.get(repo):
             lines.append("")
 
-        for pre_key in sorted(by_repo_pre_only.get(repo, {})):
+        pre_keys = sorted(set(by_repo_pre_only.get(repo, {})) | set(by_repo_grouped.get(repo, {})))
+        for pre_key in pre_keys:
             pre_key_safe = re.sub(r"[^A-Za-z0-9_]", "_", pre_key)
             pre_label = pre_labels[(repo, pre_key)] or pre_key
             lines.append(f'    subgraph "cluster_repo_{repo_key}_{pre_key_safe}" {{')
             lines.append(f"      label={_quote(pre_label)};")
-            for issue in sorted(by_repo_pre_only[repo][pre_key], key=lambda item: item.number):
+            pre_only_issues = by_repo_pre_only.get(repo, {}).get(pre_key, [])
+            for issue in sorted(pre_only_issues, key=lambda item: item.number):
                 append_issue_node("      ", issue)
-            lines.append("    }")
-            lines.append("")
-
-        for pre_key in sorted(by_repo_grouped.get(repo, {})):
-            pre_key_safe = re.sub(r"[^A-Za-z0-9_]", "_", pre_key)
-            pre_label = pre_labels[(repo, pre_key)] or pre_key
-            lines.append(f'    subgraph "cluster_repo_{repo_key}_{pre_key_safe}" {{')
-            lines.append(f"      label={_quote(pre_label)};")
-            lines.append("")
-
-            for post_key in sorted(by_repo_grouped[repo][pre_key]):
-                post_key_safe = re.sub(r"[^A-Za-z0-9_]", "_", post_key)
-                post_label = post_labels[(repo, pre_key, post_key)] or post_key
-                lines.append(
-                    f'      subgraph "cluster_repo_{repo_key}_{pre_key_safe}_{post_key_safe}" {{'
-                )
-                lines.append(f"        label={_quote(post_label)};")
-                for issue in sorted(
-                    by_repo_grouped[repo][pre_key][post_key], key=lambda item: item.number
-                ):
-                    append_issue_node("        ", issue)
-                lines.append("      }")
+            grouped_posts = by_repo_grouped.get(repo, {}).get(pre_key, {})
+            if grouped_posts:
                 lines.append("")
-
+                for post_key in sorted(grouped_posts):
+                    post_key_safe = re.sub(r"[^A-Za-z0-9_]", "_", post_key)
+                    post_label = post_labels[(repo, pre_key, post_key)] or post_key
+                    lines.append(
+                        f'      subgraph "cluster_repo_{repo_key}_{pre_key_safe}_{post_key_safe}" {{'
+                    )
+                    lines.append(f"        label={_quote(post_label)};")
+                    for issue in sorted(grouped_posts[post_key], key=lambda item: item.number):
+                        append_issue_node("        ", issue)
+                    lines.append("      }")
+                    lines.append("")
             lines.append("    }")
             lines.append("")
 
@@ -431,7 +426,7 @@ def render_dot_to_svg(*, dot_path: Path, svg_path: Path) -> None:
 
 def _parse_graphviz_json(dot_text: str, *, dot_bin: str = "dot") -> dict[str, Any]:
     result = subprocess.run(
-        [dot_bin, "-Tjson"],
+        [dot_bin, "-Tjson", "-Gsplines=false"],
         input=dot_text,
         capture_output=True,
         text=True,
