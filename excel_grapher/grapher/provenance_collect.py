@@ -35,6 +35,7 @@ from .parser import (
     format_key,
     mask_ref_only_function_calls,
     mask_spans,
+    mask_string_literals,
     parse_dynamic_range_refs_with_spans,
     parse_range_refs_with_spans,
     parse_standalone_cell_refs,
@@ -358,6 +359,7 @@ def _flat_provenance_one_string(
 
     masked = mask_spans(masked, dyn_spans)
     masked = mask_ref_only_function_calls(masked)
+    masked = mask_string_literals(masked)
 
     if expand_ranges:
         bounds = (
