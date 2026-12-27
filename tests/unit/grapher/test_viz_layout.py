@@ -163,6 +163,12 @@ def test_align_clusters_needs_rank_pull() -> None:
         vl.clustered_force_layout(n, edges, clusters, align_clusters=True)
 
 
+def test_align_clusters_rejects_non_bool() -> None:
+    n, edges, clusters = _two_cliques()
+    with pytest.raises(ValueError, match="align_clusters"):
+        vl.clustered_force_layout(n, edges, clusters, align_clusters="yes")
+
+
 def test_rank_pull_requires_depths() -> None:
     with pytest.raises(ValueError, match="depths"):
         vl.clustered_force_layout(2, [(0, 1)], [0, 0], rank_pull="between")

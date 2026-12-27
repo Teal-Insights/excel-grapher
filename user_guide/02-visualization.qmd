@@ -158,7 +158,7 @@ Both viewers (cells here, statements below) use one layout policy from `excel_gr
 
 A weak **vertical pull** towards input depth (longest path from the inputs) keeps the input -> output direction readable: inputs sit at the top. `rank_pull` selects it: `"between"` clusters (default), `"everywhere"` (also weakly inside each cluster), or `"none"`.
 
-With a vertical pull, both viewers stack up to eight clusters in one column. With nine or more clusters, they keep the horizontal spread of the force layout while still pulling inputs toward the top. To override this default, pass `align_clusters=True` (stack) or `False` (spread) to `clustered_force_layout`.
+With a vertical pull, both viewers stack up to eight clusters in one column. That cutoff is the default threshold `FORCE_ALIGN_CLUSTERS_MAX`. With nine or more clusters, they keep the horizontal spread of the force layout while still pulling inputs toward the top. To override the default, pass `align_clusters=True` (stack) or `False` (spread) through the high-level APIs: `layout_config={"align_clusters": ...}` on `to_web_viz_payload`, or `align_clusters=` on `to_semantic_viz_payload` and `statement_graph_layout`. `align_clusters=True` requires a rank pull.
 
 ```python
 from excel_grapher.exporter import to_web_viz_payload, list_web_viz_layouts
@@ -167,7 +167,10 @@ from excel_grapher.grapher import write_web_viz_html
 payload = to_web_viz_payload(
     g,
     layout="clustered_force",  # default
-    layout_config={"rank_pull": "between"},  # or "none" / "everywhere"
+    layout_config={
+        "rank_pull": "between",  # or "none" / "everywhere"
+        "align_clusters": None,  # True stacks, False spreads; None uses the eight-cluster default
+    },
     include_module_overlay=True,  # show Louvain communities
 )
 write_web_viz_html(payload, "model-web.html", data_mode="auto")
@@ -213,7 +216,12 @@ g = create_dependency_graph(
     "model.xlsx", all_series_targets(bindings, workbook=Path("model.xlsx")), load_values=True
 )
 payload = to_semantic_viz_payload(
-    g, bindings, workbook="model.xlsx", blank_ranges=["Lookup!A1:C3"], rank_pull="between"
+    g,
+    bindings,
+    workbook="model.xlsx",
+    blank_ranges=["Lookup!A1:C3"],
+    rank_pull="between",
+    align_clusters=None,  # True stacks every series; False keeps 2D spread
 )
 write_semantic_viz_html(payload, Path("model-statements.html"))
 ```

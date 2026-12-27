@@ -149,6 +149,8 @@ def _clustered_force(ctx: WebVizLayoutContext, layout_config: dict[str, Any]) ->
 
     `layout_config["rank_pull"]` selects the vertical pull towards input depth
     (`"none"`, `"between"` (default), or `"everywhere"`).
+    `layout_config["align_clusters"]` stacks clusters on `x = 0` (`True`),
+    keeps horizontal spread (`False`), or uses the default threshold (`None`).
     """
     from excel_grapher.exporter import lightweight_viz as lv
     from excel_grapher.grapher import viz_layout
@@ -159,6 +161,7 @@ def _clustered_force(ctx: WebVizLayoutContext, layout_config: dict[str, Any]) ->
         raise ValueError(
             f"rank_pull must be one of {viz_layout.RANK_PULL_MODES}, got {rank_pull!r}"
         )
+    align_clusters = viz_layout.normalize_align_clusters(layout_config.get("align_clusters"))
     ma = lv._analyze_modules_directed_louvain_for_viz(
         ctx.dep_graph,
         keys=ctx.keys,
@@ -178,6 +181,7 @@ def _clustered_force(ctx: WebVizLayoutContext, layout_config: dict[str, Any]) ->
         ma.module_of,
         depths=depths,
         rank_pull=rank_pull,
+        align_clusters=align_clusters,
         seed=ctx.seed,
     )
     positions = {key: (float(pos[i][0]), float(pos[i][1])) for i, key in enumerate(ctx.keys)}
@@ -187,6 +191,7 @@ def _clustered_force(ctx: WebVizLayoutContext, layout_config: dict[str, Any]) ->
         annotations={
             "layout": LAYOUT_CLUSTERED_FORCE,
             "rank_pull": rank_pull,
+            "align_clusters": align_clusters,
             "tier": viz_layout.viz_tier(n),
         },
         viewer_hints={},

@@ -27,6 +27,7 @@ from excel_grapher.grapher.viz_layout import (
     VizTier,
     clustered_force_layout,
     input_depths,
+    normalize_align_clusters,
     viz_layout_js_bootstrap,
     viz_tier,
 )
@@ -69,16 +70,32 @@ def semantic_viz_tier(*, statement_count: int, bundle_count: int) -> VizTier:
 
 
 def statement_graph_layout(
-    graph: StatementGraph, *, rank_pull: RankPull = DEFAULT_RANK_PULL
+    graph: StatementGraph,
+    *,
+    rank_pull: RankPull = DEFAULT_RANK_PULL,
+    align_clusters: bool | None = None,
 ) -> tuple[tuple[tuple[float, float], ...], tuple[int, ...]]:
     """Lay out a statement graph with the shared clustered force layout.
 
     Clusters are series. Depth is input depth over the schedule edges
     (`schedule_edges`), so the pull puts inputs at the top.
 
+    Args:
+        graph: Statement graph to lay out.
+        rank_pull: Vertical pull towards input depth.
+        align_clusters: Stack series on `x = 0` (`True`), keep the force
+            layout's horizontal spread (`False`), or use the default
+            threshold (`None`): stack when there is a pull and at most
+            `FORCE_ALIGN_CLUSTERS_MAX` series.
+
     Returns:
         `(positions, depths)`, one entry per `graph.nodes`.
+
+    Raises:
+        ValueError: Unknown `rank_pull`, invalid `align_clusters`, or
+            `align_clusters=True` with `rank_pull="none"`.
     """
+    align_clusters = normalize_align_clusters(align_clusters)
     nodes = graph.nodes
     n = len(nodes)
     index = {node.statement_id: i for i, node in enumerate(nodes)}
@@ -96,6 +113,7 @@ def statement_graph_layout(
         [node.series_id for node in nodes],
         depths=depths,
         rank_pull=rank_pull,
+        align_clusters=align_clusters,
     )
     return tuple((float(x), float(y)) for x, y in pos.tolist()), depths
 
@@ -115,6 +133,7 @@ class SemanticVizPayload:
     positions: tuple[tuple[float, float], ...]
     depths: tuple[int, ...]
     rank_pull: RankPull = DEFAULT_RANK_PULL
+    align_clusters: bool | None = None
     annotations: Mapping[str, Any] | None = None
 
     @property
@@ -142,6 +161,7 @@ class SemanticVizPayload:
             "layout": {
                 "tier": self.tier,
                 "rank_pull": self.rank_pull,
+                "align_clusters": self.align_clusters,
                 "cluster_by": SEMANTIC_VIZ_CLUSTER_BY,
             },
             "stats": {
@@ -229,6 +249,7 @@ def to_semantic_viz_payload(
     view: SemanticCatalogView | None = None,
     blank_ranges: Iterable[str] | None = None,
     rank_pull: RankPull = DEFAULT_RANK_PULL,
+    align_clusters: bool | None = None,
 ) -> SemanticVizPayload:
     """Build a statement-graph payload from a cell graph plus series bindings.
 
@@ -244,26 +265,34 @@ def to_semantic_viz_payload(
             to catalog edge classification when `view` is omitted.
         rank_pull: Vertical pull towards input depth: `"none"`, `"between"`
             series clusters (default), or `"everywhere"`.
+        align_clusters: Stack series on `x = 0` (`True`), keep horizontal
+            spread (`False`), or use the default of stacking at most
+            `FORCE_ALIGN_CLUSTERS_MAX` series when there is a pull (`None`).
 
     Raises:
         SemanticCatalogError: Catalog or instance-edge analysis failed.
-        ValueError: Unknown `rank_pull`.
+        ValueError: Unknown `rank_pull`, invalid `align_clusters`, or
+            `align_clusters=True` with `rank_pull="none"`.
     """
     if rank_pull not in RANK_PULL_MODES:
         raise ValueError(f"rank_pull must be one of {RANK_PULL_MODES}, got {rank_pull!r}")
+    align_clusters = normalize_align_clusters(align_clusters)
     snapshot = (
         view
         if view is not None
         else load_semantic_catalog(graph, bindings, workbook=workbook, blank_ranges=blank_ranges)
     )
     statement_graph = build_statement_graph(snapshot, graph)
-    positions, depths = statement_graph_layout(statement_graph, rank_pull=rank_pull)
+    positions, depths = statement_graph_layout(
+        statement_graph, rank_pull=rank_pull, align_clusters=align_clusters
+    )
     return SemanticVizPayload(
         version=SEMANTIC_VIZ_PAYLOAD_VERSION,
         graph=statement_graph,
         positions=positions,
         depths=depths,
         rank_pull=rank_pull,
+        align_clusters=align_clusters,
     )
 
 

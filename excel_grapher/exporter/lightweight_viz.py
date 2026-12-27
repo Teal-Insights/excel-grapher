@@ -409,7 +409,9 @@ def to_web_viz_payload(
     multilevel clustered force layout (`excel_grapher.grapher.viz_layout`)
     with directed Louvain modules as clusters; pass
     `layout_config={"rank_pull": "none" | "between" | "everywhere"}` to set its
-    vertical pull towards input depth (default `"between"`).
+    vertical pull towards input depth (default `"between"`), and
+    `layout_config={"align_clusters": True | False | None}` to stack clusters,
+    keep horizontal spread, or use the default stacking threshold.
     Other built-in ids are `spring`, `forceatlas2`, `graphviz_dot`, and
     `graphviz_sfdp`.
 
