@@ -22,7 +22,10 @@ from excel_grapher.core.addressing import (
     indirect_text_to_range,
     split_sheet_qualified_address,
 )
-from excel_grapher.core.excel_function_meta import grid_range_arg_indices
+from excel_grapher.core.excel_function_meta import (
+    grid_range_arg_indices,
+    lookup_array_arg_indices,
+)
 from excel_grapher.core.formula_ast import (
     bind_axes,
     resolve_cell_ref,
@@ -205,6 +208,7 @@ class FormulaEvaluator:
         self._runtime_deps: dict[str, set[str]] = {}
         self._runtime_reverse_deps: dict[str, set[str]] = {}
         self._circular_warning_roots: set[str] = set()
+        self._preserve_1x1_ranges: bool = False
         # Last `DependencyGraph._value_generation` observed by a full eager
         # leaf scan (or construction). Eager `evaluate` skips the O(|leaves|)
         # poll while this matches the graph counter.
@@ -310,6 +314,7 @@ class FormulaEvaluator:
             key: set(parents) for key, parents in self._runtime_reverse_deps.items()
         }
         self._circular_warning_roots = set(self._circular_warning_roots)
+        self._preserve_1x1_ranges = False
 
     def _with_overrides(self, overrides: Mapping[str, OverrideValue]) -> FormulaEvaluator:
         """Share the graph, compiled shapes, and a cloned AST cache for one scenario."""
@@ -534,6 +539,8 @@ class FormulaEvaluator:
             formula = nf.strip()
 
         self._call_stack.append(norm)
+        prev_preserve = self._preserve_1x1_ranges
+        self._preserve_1x1_ranges = False
         try:
             result = self._evaluate_formula(formula, node_key=norm, formula_ast=formula_ast)
             # Auto-resolve 1x1 ExcelRange to single value
@@ -546,6 +553,7 @@ class FormulaEvaluator:
                 self.on_cell_evaluated(norm, result)
             return result
         finally:
+            self._preserve_1x1_ranges = prev_preserve
             self._call_stack.pop()
 
     def _evaluate_formula(
@@ -641,7 +649,15 @@ class FormulaEvaluator:
             fn = FUNCTIONS.get(name)
             if fn is None:
                 raise NotImplementedError(f"Excel function not implemented: {name}")
-            args = [self._evaluate_ast(a) for a in node.args]
+            array_arg_indices = lookup_array_arg_indices(name)
+            prev_preserve = self._preserve_1x1_ranges
+            args: list[FormulaValue] = []
+            try:
+                for index, arg_node in enumerate(node.args):
+                    self._preserve_1x1_ranges = index in array_arg_indices
+                    args.append(self._evaluate_ast(arg_node))
+            finally:
+                self._preserve_1x1_ranges = prev_preserve
             args = [self._resolve_function_arg(arg, name, index) for index, arg in enumerate(args)]
             if name not in _SKIP_ERROR_PRECHECK:
                 err = get_error(*args)
@@ -675,24 +691,23 @@ class FormulaEvaluator:
     ) -> FormulaValue:
         """Resolve ``ExcelRange`` arguments for runtime function calls.
 
-        Policy (multi-cell):
+        Policy:
 
-        - ``grid_range_arg_indices`` → lazy ``Range`` (lookups + full-scan
-          reductions); consumers walk cells via ``flatten`` / ``Grid``
-        - otherwise → ``#VALUE!`` (scalar / non-Grid consumers; no Range leak)
-
-        Single-cell references in value contexts (e.g. ``TEXT(INDEX(...))``)
-        promote to scalars so export parity matches codegen's scalar ``INDEX``
-        handling.
+        - ``grid_range_arg_indices`` → lazy ``Range`` (lookups, criteria
+          functions, and full-scan reductions, including 1x1 ranges so skip and
+          laziness semantics match Excel and exported code)
+        - other 1x1 references in value contexts (e.g. ``TEXT(INDEX(...))``) →
+          auto-resolve to scalar
+        - multi-cell range in a non-Grid argument → ``#VALUE!``
         """
         if not isinstance(value, ExcelRange):
             return value
-        if value.start_row == value.end_row and value.start_col == value.end_col:
-            return self._auto_resolve_single_cell(value)
         if arg_index in grid_range_arg_indices(func_name):
             # Lazy Range is a legal function operand; omitted from CellValue to
             # avoid a circular import with core.grid.
             return cast(FormulaValue, self._as_lazy_range(value))
+        if value.start_row == value.end_row and value.start_col == value.end_col:
+            return self._auto_resolve_single_cell(value)
         return XlError.VALUE
 
     def _single_cell_address(self, rng: ExcelRange) -> str:
@@ -752,11 +767,18 @@ class FormulaEvaluator:
         """Bind range geometry for element-wise operators.
 
         Single-cell references (including 1x1 results from `INDEX`) resolve to
-        their scalar value so comparisons and concatenation match Excel scalar
-        context. Multi-cell ranges stay as lazy `Range` for broadcast ops.
+        their scalar value in scalar context so comparisons and concatenation
+        match Excel. Inside lookup array arguments (`_preserve_1x1_ranges`),
+        1x1 ranges stay lazy `Range` values so element-wise expressions such as
+        `INDEX((N39:N$39<>0), 0)` keep their 1x1 array shape (issue #1135).
+        Multi-cell ranges always stay lazy `Range` for broadcast ops.
         """
         if isinstance(value, ExcelRange):
-            if value.start_row == value.end_row and value.start_col == value.end_col:
+            if (
+                not self._preserve_1x1_ranges
+                and value.start_row == value.end_row
+                and value.start_col == value.end_col
+            ):
                 return self._auto_resolve_single_cell(value)
             return cast(FormulaValue, self._as_lazy_range(value))
         return value
@@ -1018,7 +1040,12 @@ class FormulaEvaluator:
             # Nested INDEX may yield a computed array rather than geometry; fall
             # through to the shared value-INDEX path.
 
-        array = self._evaluate_ast(array_node)
+        prev_preserve = self._preserve_1x1_ranges
+        self._preserve_1x1_ranges = True
+        try:
+            array = self._evaluate_ast(array_node)
+        finally:
+            self._preserve_1x1_ranges = prev_preserve
         if isinstance(array, XlError):
             return array
         if isinstance(array, ExcelRange):
@@ -1040,22 +1067,27 @@ class FormulaEvaluator:
     def _index_row_col_args(
         self, args: Sequence[AstNode]
     ) -> tuple[FormulaValue | None, FormulaValue | None, XlError | None]:
-        if len(args) < 2 or isinstance(args[1], EmptyArgNode):
-            row_num: FormulaValue | None = None
-        else:
-            row_num = self._evaluate_ast(args[1])
-            if isinstance(row_num, XlError):
-                return None, None, row_num
-        if len(args) < 3:
-            col_num: FormulaValue | None = None
-        elif isinstance(args[2], EmptyArgNode):
-            # A trailing empty column is Excel's whole-row form, same as 0.
-            col_num = 0
-        else:
-            col_num = self._evaluate_ast(args[2])
-            if isinstance(col_num, XlError):
-                return None, None, col_num
-        return row_num, col_num, None
+        prev_preserve = self._preserve_1x1_ranges
+        self._preserve_1x1_ranges = False
+        try:
+            if len(args) < 2 or isinstance(args[1], EmptyArgNode):
+                row_num: FormulaValue | None = None
+            else:
+                row_num = self._evaluate_ast(args[1])
+                if isinstance(row_num, XlError):
+                    return None, None, row_num
+            if len(args) < 3:
+                col_num: FormulaValue | None = None
+            elif isinstance(args[2], EmptyArgNode):
+                # A trailing empty column is Excel's whole-row form, same as 0.
+                col_num = 0
+            else:
+                col_num = self._evaluate_ast(args[2])
+                if isinstance(col_num, XlError):
+                    return None, None, col_num
+            return row_num, col_num, None
+        finally:
+            self._preserve_1x1_ranges = prev_preserve
 
     def _index_base_range(self, array_node: AstNode) -> ExcelRange | XlError:
         """Resolve INDEX's array argument to `ExcelRange` geometry when possible."""

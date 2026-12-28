@@ -26,6 +26,13 @@ __all__ = [
 ]
 
 
+def _whole_grid_value(grid: Grid) -> object:
+    """Return the single cell of a 1x1 grid, else the full grid array."""
+    if grid.nrows == 1 and grid.ncols == 1:
+        return grid.at(0, 0)
+    return grid.as_array()
+
+
 def index_cells(
     array: object,
     row_num: object = None,
@@ -34,14 +41,16 @@ def index_cells(
     """Excel INDEX over a lazy grid or nested-list array.
 
     Returns a scalar cell value, or a row/column slice (`Range` or nested list)
-    when only one of `row_num` / `col_num` selects a vector.
+    when only one of `row_num` / `col_num` selects a multi-cell vector.
 
     A `row_num` or `col_num` of `0` selects the entire column or row (Excel
-    whole-vector form). Both `0` returns the full array. `col_num is None` is
-    the two-argument form: a vector index, or `#REF!` when `array` has more
-    than one row and column. Callers pass `0` for an empty third argument
-    (`INDEX(array, row,)`).
+    whole-vector form). Both `0` returns the full array (or the single cell
+    when 1x1). `col_num is None` is the two-argument form: a vector index, or
+    `#REF!` when `array` has more than one row and column. Callers pass `0` for
+    an empty third argument (`INDEX(array, row,)`).
     """
+    if isinstance(array, XlError):
+        return array
     grid = Grid.wrap(array)
     if grid is None:
         return XlError.VALUE
@@ -67,7 +76,7 @@ def index_cells(
             return cn
         col = int(cn)
         if col == 0:
-            return grid.as_array()
+            return _whole_grid_value(grid)
         if col < 1 or col > ncols:
             return XlError.REF
         if nrows == 1:
@@ -84,7 +93,7 @@ def index_cells(
 
     if col_omitted:
         if row == 0:
-            return grid.as_array()
+            return _whole_grid_value(grid)
         if nrows == 1:
             if row < 1 or row > ncols:
                 return XlError.REF
@@ -103,7 +112,7 @@ def index_cells(
         return cn
     col = int(cn)
     if row == 0 and col == 0:
-        return grid.as_array()
+        return _whole_grid_value(grid)
     if row == 0:
         if col < 1 or col > ncols:
             return XlError.REF

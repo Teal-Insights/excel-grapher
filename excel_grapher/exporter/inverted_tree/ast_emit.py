@@ -9,6 +9,7 @@ from itertools import product
 from typing import TYPE_CHECKING, Any, cast
 
 from excel_grapher.core.address_keys import CanonicalAddress, as_canonical, parse_cell_coords
+from excel_grapher.core.excel_function_meta import lookup_array_arg_indices
 from excel_grapher.core.formula_ast import (
     AbsoluteAxis,
     AstNode,
@@ -157,6 +158,7 @@ class EmitContext:
     named_axes: NamedAxes | None = None
     key_remaps: dict[str, dict[object, object]] = field(default_factory=dict)
     restore_lookup_types: bool = False
+    preserve_1x1_ranges: bool = False
 
     def param(self, series_id: str) -> str:
         return series_id
@@ -164,6 +166,13 @@ class EmitContext:
     def use(self, symbol: str) -> str:
         self.used_runtime.add(symbol)
         return symbol
+
+
+def _with_preserve_1x1(ctx: EmitContext, enabled: bool) -> EmitContext:
+    """Return `ctx` with `preserve_1x1_ranges` set to `enabled`."""
+    if ctx.preserve_1x1_ranges == enabled:
+        return ctx
+    return replace(ctx, preserve_1x1_ranges=enabled)
 
 
 def python_measure_type(series: BoundSeries) -> str:
@@ -187,10 +196,12 @@ def _number_literal(value: float) -> str:
     return repr(value)
 
 
-def _range_is_single_cell(node: RangeNode) -> bool:
-    """True when both endpoints name the same worksheet cell."""
+def _range_is_single_cell(node: RangeNode, host_cell: CanonicalAddress) -> bool:
+    """True when both endpoints resolve to the same worksheet cell."""
     start, end = node.start_ref, node.end_ref
-    return start.sheet == end.sheet and start.col == end.col and start.row == end.row
+    if start.sheet == end.sheet and start.col == end.col and start.row == end.row:
+        return True
+    return resolve_cell_ref(start, host_cell) == resolve_cell_ref(end, host_cell)
 
 
 def emit_expr(node: AstNode, ctx: EmitContext) -> str:
@@ -208,8 +219,12 @@ def emit_expr(node: AstNode, ctx: EmitContext) -> str:
             return "0"
         case CellRefNode():
             return _emit_cell_ref(node, ctx)
-        case RangeNode() if _range_is_single_cell(node):
+        case RangeNode() if not ctx.preserve_1x1_ranges and _range_is_single_cell(
+            node, ctx.host_cell
+        ):
             return _emit_cell_ref(CellRefNode(node.start_ref), ctx)
+        case RangeNode() if ctx.preserve_1x1_ranges:
+            return _emit_range_table(node, ctx)
         case RangeNode():
             raise InvertedTreeExportError(
                 f"series {ctx.host.series_id!r}: bare range in value position"
@@ -791,7 +806,11 @@ def _named_keys(
 
 def _emit_value_or_range(node: AstNode, ctx: EmitContext) -> str:
     """Emit a scalar expression or a positional range table."""
-    if isinstance(node, RangeNode) and _range_is_single_cell(node):
+    if (
+        not ctx.preserve_1x1_ranges
+        and isinstance(node, RangeNode)
+        and _range_is_single_cell(node, ctx.host_cell)
+    ):
         return _emit_cell_ref(CellRefNode(node.start_ref), ctx)
     if isinstance(node, (RangeNode, WholeColumnNode, WholeRowNode)):
         return _emit_range_table(node, ctx)
@@ -801,8 +820,9 @@ def _emit_value_or_range(node: AstNode, ctx: EmitContext) -> str:
 def _emit_binary(node: BinaryOpNode, ctx: EmitContext) -> str:
     op = node.op
     if op == "&":
-        left = emit_expr(node.left, ctx)
-        right = emit_expr(node.right, ctx)
+        emit = _emit_value_or_range if ctx.preserve_1x1_ranges else emit_expr
+        left = emit(node.left, ctx)
+        right = emit(node.right, ctx)
         return f"{ctx.use('xl_concat')}({left}, {right})"
     helper = _ARITHMETIC_HELPERS.get(op) or _COMPARE_HELPERS.get(op)
     if helper is not None:
@@ -813,7 +833,11 @@ def _emit_binary(node: BinaryOpNode, ctx: EmitContext) -> str:
 
 
 def _emit_unary(node: UnaryOpNode, ctx: EmitContext) -> str:
-    operand = emit_expr(node.operand, ctx)
+    operand = (
+        _emit_value_or_range(node.operand, ctx)
+        if ctx.preserve_1x1_ranges
+        else emit_expr(node.operand, ctx)
+    )
     helper = _UNARY_HELPERS.get(node.op)
     if helper is not None:
         return f"{ctx.use(helper)}({operand})"
@@ -844,9 +868,9 @@ def _emit_function(node: FunctionCallNode, ctx: EmitContext) -> str:
     if name == "IF":
         return _emit_if(node, ctx)
     if name == "CHOOSE":
-        return _emit_choose(node, ctx)
+        return _emit_choose(node, _with_preserve_1x1(ctx, False))
     if name == "OFFSET":
-        return _emit_offset(node, ctx)
+        return _emit_offset(node, _with_preserve_1x1(ctx, False))
     if name == "INDEX":
         return _emit_index(node, ctx)
     if name == "ROW":
@@ -856,7 +880,7 @@ def _emit_function(node: FunctionCallNode, ctx: EmitContext) -> str:
     if name in {"COLUMNS", "ROWS"}:
         return _emit_reference_geometry(node, ctx)
     if name == "INDIRECT":
-        return _emit_indirect(node, ctx)
+        return _emit_indirect(node, _with_preserve_1x1(ctx, False))
     if name == "MATCH":
         return _emit_match(node, ctx)
     if name == "TRUE":
@@ -864,15 +888,20 @@ def _emit_function(node: FunctionCallNode, ctx: EmitContext) -> str:
     if name == "FALSE":
         return "False"
     if name == "SUMIF":
-        return _emit_sumif(node, ctx)
+        return _emit_sumif(node, _with_preserve_1x1(ctx, False))
     if name == "SUMIFS":
-        return _emit_sumifs(node, ctx)
+        return _emit_sumifs(node, _with_preserve_1x1(ctx, False))
     if name in _RANGE_REDUCE_FUNCTIONS:
-        return _emit_aggregate(node, ctx)
+        return _emit_aggregate(node, _with_preserve_1x1(ctx, False))
     if name in _LOOKUP_TABLE_FUNCTIONS:
-        args = ", ".join(_emit_lookup_arg(arg, ctx) for arg in node.args)
+        array_indices = lookup_array_arg_indices(name)
+        args = ", ".join(
+            _emit_lookup_arg(arg, _with_preserve_1x1(ctx, index in array_indices))
+            for index, arg in enumerate(node.args)
+        )
     else:
-        args = ", ".join(emit_expr(arg, ctx) for arg in node.args)
+        scalar_ctx = _with_preserve_1x1(ctx, False)
+        args = ", ".join(emit_expr(arg, scalar_ctx) for arg in node.args)
     func = f"xl_{name.lower()}"
     if func not in _RUNTIME_FUNCTIONS:
         raise InvertedTreeExportError(
@@ -923,7 +952,7 @@ def _emit_reference_geometry(node: FunctionCallNode, ctx: EmitContext) -> str:
 def _emit_if(node: FunctionCallNode, ctx: EmitContext) -> str:
     if len(node.args) < 2:
         return f"{ctx.use('xl_raise')}('#VALUE!')"
-    if _contains_array_if_operand(node):
+    if _contains_array_if_operand(node, ctx.host_cell):
         if not ctx.array_context:
             raise InvertedTreeExportError(
                 f"series {ctx.host.series_id!r}: bare range in value position"
@@ -940,25 +969,27 @@ def _emit_if(node: FunctionCallNode, ctx: EmitContext) -> str:
     return f"({then} if {ctx.use('xl_bool')}({cond}) else {otherwise})"
 
 
-def _contains_array_if_operand(node: AstNode) -> bool:
+def _contains_array_if_operand(node: AstNode, host_cell: CanonicalAddress) -> bool:
     """True when `node` has a range in element-wise IF/operator position.
 
     Ranges consumed by lookups or aggregates (`VLOOKUP`, `INDEX`, `SUM`, â€¦)
     are not array-`IF` operands; those functions keep their own lowering.
     """
     match node:
-        case RangeNode() if _range_is_single_cell(node):
+        case RangeNode() if _range_is_single_cell(node, host_cell):
             return False
         case RangeNode() | WholeColumnNode() | WholeRowNode():
             return True
         case BinaryOpNode(left=left, right=right):
-            return _contains_array_if_operand(left) or _contains_array_if_operand(right)
+            return _contains_array_if_operand(left, host_cell) or _contains_array_if_operand(
+                right, host_cell
+            )
         case UnaryOpNode(operand=operand):
-            return _contains_array_if_operand(operand)
+            return _contains_array_if_operand(operand, host_cell)
         case FunctionCallNode(name=name, args=args):
             if normalize_excel_function_name(name) != "IF":
                 return False
-            return any(_contains_array_if_operand(arg) for arg in args)
+            return any(_contains_array_if_operand(arg, host_cell) for arg in args)
         case _:
             return False
 
@@ -2026,32 +2057,36 @@ def _emit_index(node: FunctionCallNode, ctx: EmitContext) -> str:
     if len(node.args) < 2:
         raise _host_export_error(ctx, "INDEX expects a range and row")
     ctx = _with_lookup_types(ctx)
+    scalar_ctx = _with_preserve_1x1(ctx, False)
+    array_ctx = _with_preserve_1x1(ctx, True)
     row_arg = node.args[1]
     col_arg = node.args[2] if len(node.args) > 2 else None
-    row_expr = "None" if isinstance(row_arg, EmptyArgNode) else emit_expr(row_arg, ctx)
-    col_expr, col_literal = _emit_index_column_arg(col_arg, ctx)
+    row_expr = "None" if isinstance(row_arg, EmptyArgNode) else emit_expr(row_arg, scalar_ctx)
+    col_expr, col_literal = _emit_index_column_arg(col_arg, scalar_ctx)
     # Worksheet-column slice uses the explicit column argument. Excel's
     # 1-row INDEX(array, n) column reinterpretation stays in xl_index.
     if isinstance(node.args[0], RangeNode) and col_literal is not None and col_literal > 0:
-        column = _emit_worksheet_column(node.args[0], ctx, col_literal)
+        column = _emit_worksheet_column(node.args[0], array_ctx, col_literal)
         if column is not None:
             return f"{ctx.use('xl_index')}({column}, {row_expr}, 1)"
     if row_expr in {"None", "0", "0.0"} or col_expr in {"None", "0", "0.0"}:
         # Omitted and zero selectors request vectors; the lazy table keeps
         # their shape and Excel's single-row special case.
         table = (
-            _emit_range_table(node.args[0], ctx)
+            _emit_range_table(node.args[0], array_ctx)
             if isinstance(node.args[0], RangeNode)
-            else _emit_value_or_range(node.args[0], ctx)
+            else _emit_value_or_range(node.args[0], array_ctx)
         )
         return f"{ctx.use('xl_index')}({table}, {row_expr}, {col_expr})"
-    table = _emit_value_or_range(node.args[0], ctx)
+    table = _emit_value_or_range(node.args[0], array_ctx)
     return f"{ctx.use('xl_index')}({table}, {row_expr}, {col_expr})"
 
 
 def _emit_match_array(node: AstNode, ctx: EmitContext) -> str:
     """Emit a MATCH lookup vector that preserves Excel positions."""
-    return _emit_value_or_range(node, ctx)
+    if isinstance(node, (RangeNode, WholeColumnNode, WholeRowNode)):
+        return _emit_range_table(node, ctx)
+    return emit_expr(node, ctx)
 
 
 def _emit_match(node: FunctionCallNode, ctx: EmitContext) -> str:
@@ -2060,9 +2095,11 @@ def _emit_match(node: FunctionCallNode, ctx: EmitContext) -> str:
             f"series {ctx.host.series_id!r}: MATCH expects lookup and array"
         )
     ctx = _with_lookup_types(ctx)
-    lookup = emit_expr(node.args[0], ctx)
-    array = _emit_match_array(node.args[1], ctx)
-    match_type = emit_expr(node.args[2], ctx) if len(node.args) > 2 else "0"
+    scalar_ctx = _with_preserve_1x1(ctx, False)
+    array_ctx = _with_preserve_1x1(ctx, True)
+    lookup = emit_expr(node.args[0], scalar_ctx)
+    array = _emit_match_array(node.args[1], array_ctx)
+    match_type = emit_expr(node.args[2], scalar_ctx) if len(node.args) > 2 else "0"
     return f"{ctx.use('xl_match')}({lookup}, {array}, {match_type})"
 
 

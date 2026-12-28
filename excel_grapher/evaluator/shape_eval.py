@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import Any, cast
 
+from excel_grapher.core.excel_function_meta import lookup_array_arg_indices
 from excel_grapher.core.formula_ast import (
     AstNode,
     BinaryOpNode,
@@ -150,6 +151,7 @@ def _compile_function(
     from excel_grapher.evaluator.evaluator import _SKIP_ERROR_PRECHECK
 
     skip_precheck = name in _SKIP_ERROR_PRECHECK
+    array_arg_indices = lookup_array_arg_indices(name)
     fn = FUNCTIONS.get(name)
 
     def eval_generic(evaluator: Any, params: tuple[AddressLeaf, ...]) -> FormulaValue:
@@ -158,7 +160,14 @@ def _compile_function(
         # the missing function behind `#VALUE!`.
         if fn is None:
             raise NotImplementedError(f"Excel function not implemented: {name}")
-        values = [arg_fn(evaluator, params) for arg_fn in arg_fns]
+        prev_preserve = evaluator._preserve_1x1_ranges
+        values: list[FormulaValue] = []
+        try:
+            for index, arg_fn in enumerate(arg_fns):
+                evaluator._preserve_1x1_ranges = index in array_arg_indices
+                values.append(arg_fn(evaluator, params))
+        finally:
+            evaluator._preserve_1x1_ranges = prev_preserve
         values = [
             evaluator._resolve_function_arg(value, name, index)
             for index, value in enumerate(values)

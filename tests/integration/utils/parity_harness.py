@@ -549,6 +549,8 @@ def _dtype_for_ast(ast: AstNode) -> str:
             return "string"
         if name == "IF" and len(ast.args) < 3:
             return "bool"
+        if name == "INDEX" and ast.args:
+            return _dtype_for_ast(ast.args[0])
         if name in {"IFNA", "IFERROR"} and ast.args:
             kinds = {_dtype_for_ast(arg) for arg in ast.args}
             if len(kinds) == 1:
