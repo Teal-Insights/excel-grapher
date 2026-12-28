@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import cast
 
+import pytest
+
 from excel_grapher.core import CellValue, FormulaValue, XlError, flatten, get_error
 from excel_grapher.core.excel_function_meta import grid_range_arg_indices
 from excel_grapher.core.grid import Range
@@ -178,7 +180,8 @@ def test_averageif_propagates_error_in_average_range_for_match() -> None:
     assert averageif_cells(cast(CellValue, crit), ">5", cast(CellValue, avg)) == XlError.DIV
 
 
-def test_averageif_length_mismatch_returns_value_error() -> None:
+def test_averageif_shape_mismatch_fails_closed() -> None:
     crit = Range("S", 1, 1, 2, 1, lambda _a: 1)
     avg = Range("S", 1, 1, 3, 1, lambda _a: 1)
-    assert averageif_cells(cast(CellValue, crit), ">0", cast(CellValue, avg)) == XlError.VALUE
+    with pytest.raises(NotImplementedError, match="AVERAGEIF average_range shape"):
+        averageif_cells(cast(CellValue, crit), ">0", cast(CellValue, avg))
