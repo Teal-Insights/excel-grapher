@@ -1,7 +1,8 @@
-"""Excel type-rank comparison: evaluator matches live Excel (#651).
+"""Excel type-rank comparison and blank coercion: evaluator matches live Excel (#651, #1137).
 
-Comparison never coerces across types. Number < text < logical. A blank cell
-compares as `0`; the empty string is text. Requires xlwings or WSL/COM;
+Non-blank comparison never coerces across types: number < text < logical. A
+blank cell coerces to match the other operand's type (`0` against numbers,
+`""` against text, `FALSE` against booleans). Requires xlwings or WSL/COM;
 skips when Excel automation is unavailable.
 """
 
@@ -41,7 +42,19 @@ def test_compare_type_rank_excel_parity(tmp_path: Path) -> None:
             LiveExcelCell("A7", value=True),
             LiveExcelCell("B7", value=1),
             LiveExcelCell("C7", formula="=A7=B7"),
+            # Blank cell (A8 left empty) vs "", text, FALSE, TRUE, 0, and array SUMPRODUCT.
+            LiveExcelCell("A9", value=5),
+            LiveExcelCell("A10", formula='=""'),
+            LiveExcelCell("C8", formula='=A8=""'),
+            LiveExcelCell("C9", formula='=A8<>""'),
+            LiveExcelCell("C10", formula="=A8=FALSE"),
+            LiveExcelCell("C11", formula="=A8=TRUE"),
+            LiveExcelCell("C12", formula="=A8<TRUE"),
+            LiveExcelCell("C13", formula='=A8<"a"'),
+            LiveExcelCell("C14", formula="=A8=0"),
+            LiveExcelCell("C15", formula='=SUMPRODUCT((A8:A10="")*1)'),
+            LiveExcelCell("C16", formula="=SUMPRODUCT((A8:A10=FALSE)*1)"),
         ),
-        targets=("S!C1", "S!C2", "S!C3", "S!C4", "S!C5", "S!C6", "S!C7"),
+        targets=tuple(f"S!C{row}" for row in range(1, 17)),
         workbook_stem="compare_type_rank",
     )

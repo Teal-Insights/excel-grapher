@@ -81,6 +81,39 @@ def test_none_cells_still_coerce_to_zero_not_nan() -> None:
     assert array_tolist(xl_gt(left, -1.0)) == [[True]] * LARGE
 
 
+def test_none_cells_in_large_array_match_empty_string_and_false() -> None:
+    """Issue #1137: large array comparisons coerce blanks to `""` and `FALSE`."""
+    all_blank = np.array([[None] for _ in range(LARGE)], dtype=object)
+    assert array_tolist(xl_eq(all_blank, "")) == [[True]] * LARGE
+    assert array_tolist(xl_eq(all_blank, False)) == [[True]] * LARGE
+    assert array_tolist(xl_eq(all_blank, True)) == [[False]] * LARGE
+    assert array_tolist(xl_eq(all_blank, 0)) == [[True]] * LARGE
+
+    mixed = np.array([[None, "", "a", 5, 0, False, True]] * (LARGE // 2), dtype=object)
+    assert array_tolist(xl_eq(mixed, "")) == [[True, True, False, False, False, False, False]] * (
+        LARGE // 2
+    )
+    assert array_tolist(xl_eq(mixed, False)) == [
+        [True, False, False, False, False, True, False]
+    ] * (LARGE // 2)
+    assert array_tolist(xl_eq(mixed, 0)) == [[True, False, False, False, True, False, False]] * (
+        LARGE // 2
+    )
+    assert array_tolist(xl_eq(mixed, None)) == [[True, True, False, False, True, True, False]] * (
+        LARGE // 2
+    )
+
+    for op in ("=", "<>", "<", ">", "<=", ">="):
+        assert_compare_matches_reference(op, all_blank, "")
+        assert_compare_matches_reference(op, all_blank, False)
+        assert_compare_matches_reference(op, all_blank, 0)
+        assert_compare_matches_reference(op, all_blank, all_blank)
+        assert_compare_matches_reference(op, mixed, "")
+        assert_compare_matches_reference(op, mixed, False)
+        assert_compare_matches_reference(op, mixed, 0)
+        assert_compare_matches_reference(op, mixed, None)
+
+
 def test_sumproduct_still_treats_plain_text_as_zero_at_scale() -> None:
     values = [1.0] * LARGE
     weights: list[object] = [2.0] * LARGE
