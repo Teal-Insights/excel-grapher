@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import numbers
 from collections.abc import Iterator
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 from typing import TypeVar, cast
 
 from .coercions import (
@@ -122,21 +122,24 @@ def max_cells(*args: CellValue) -> float | XlError:
     return current
 
 
-def _round_half_away_from_zero(number: float, digits: int) -> float:
-    """Round `number` to `digits` places using Excel ROUND (ties away from 0)."""
-    if digits > 308:
+def _round_decimal(number: float, digits: int, rounding: str) -> float:
+    """Round `number` to `digits` places after Excel 15-significant-digit normalization."""
+    normalized = Decimal(format(number, ".15g"))
+    if not normalized.is_finite() or digits > 308:
         return number
     if digits < -308:
         return 0.0
     factor = Decimal(10) ** digits
-    shifted = Decimal(str(number)) * factor
-    return float(shifted.to_integral_value(rounding=ROUND_HALF_UP) / factor)
+    shifted = normalized * factor
+    result = float(shifted.to_integral_value(rounding=rounding) / factor)
+    return 0.0 if result == 0.0 else result
 
 
 def round_number(number: CellValue, num_digits: CellValue) -> float | XlError:
     """Round a number to the given number of digits (Excel `ROUND`).
 
-    Halfway cases round away from zero (`ROUND(2.5, 0)` is `3`), matching Excel
+    Normalizes to 15 significant digits first (matching Excel's rounding
+    precision) and rounds halfway cases away from zero (`ROUND(2.5, 0)` is `3`)
     rather than Python's ties-to-even `round`.
     """
     n = to_number(number)
@@ -145,22 +148,23 @@ def round_number(number: CellValue, num_digits: CellValue) -> float | XlError:
     d = to_number(num_digits)
     if isinstance(d, XlError):
         return d
-    return _round_half_away_from_zero(n, int(d))
+    return _round_decimal(n, int(d), ROUND_HALF_UP)
 
 
 def rounddown_number(number: CellValue, num_digits: CellValue) -> float | XlError:
-    """Round a number down to the given number of digits."""
+    """Round a number down toward zero to the given number of digits (Excel `ROUNDDOWN`).
+
+    Normalizes to 15 significant digits before truncating toward zero so binary
+    floating-point residue slightly below a decimal boundary (such as
+    `1.005 * 100`) does not drop an extra unit.
+    """
     n = to_number(number)
     if isinstance(n, XlError):
         return n
     d = to_number(num_digits)
     if isinstance(d, XlError):
         return d
-    digits = int(d)
-    factor = 10**digits
-    if n >= 0:
-        return float(math.floor(n * factor) / factor)
-    return float(math.ceil(n * factor) / factor)
+    return _round_decimal(n, int(d), ROUND_DOWN)
 
 
 def npv_cells(rate: CellValue, *values: CellValue) -> float | XlError:
