@@ -182,6 +182,22 @@ def test_replace_named_range_with_workbook_materializes(tmp_path: Path) -> None:
     graph.validate_consistency()
 
 
+def test_replace_node_formula_with_trailing_dot_defined_name() -> None:
+    """Graph-only replace resolves defined names ending in `.` (e.g. `n.a.`) (#1136)."""
+    graph = DependencyGraph()
+    graph.add_node(_cell("S!A1", "=1", is_leaf=False))
+    graph.add_node(_cell("lookup!AB4", None, is_leaf=True))
+    graph.named_ranges = {"n.a.": ("lookup", "AB4")}
+
+    graph.replace_node_formula("S!A1", "=IF(FALSE, 1, n.a.)", None)
+
+    assert graph.get_dependencies("S!A1") == frozenset({"lookup!AB4"})
+    node = graph.get_node("S!A1")
+    assert node is not None
+    assert node.normalized_formula == "=IF(FALSE,1,lookup!AB4)"
+    graph.validate_consistency()
+
+
 def test_replace_dynamic_ref_without_workbook_fails(tmp_path: Path) -> None:
     path = tmp_path / "dyn.xlsx"
     wb = xlsxwriter.Workbook(path)

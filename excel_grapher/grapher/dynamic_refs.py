@@ -68,6 +68,11 @@ from excel_grapher.core.formula_ast import (
     parse as parse_ast,
 )
 from excel_grapher.core.formula_ast_json import formula_identity_digest
+from excel_grapher.core.formula_normalization import (
+    _mask_string_literals,
+    _unmask_string_literals,
+    build_defined_name_pattern,
+)
 from excel_grapher.core.lookup_funcs import _values_match
 from excel_grapher.core.range_shorthand import (
     expand_whole_column_span_deps,
@@ -1444,8 +1449,8 @@ def _infer_single_index_call(
 
 @lru_cache(maxsize=4096)
 def _defined_name_token_pattern(name: str) -> re.Pattern[str]:
-    """Compiled word-bounded defined-name token that is not a sheet qualifier."""
-    return re.compile(rf"\b{re.escape(name)}\b(?!\s*!)")
+    """Compiled Excel-identifier-bounded defined-name token (not a sheet qualifier)."""
+    return build_defined_name_pattern(name)
 
 
 _QualifyReplacementPairs = tuple[tuple[str, str], ...]
@@ -1519,12 +1524,15 @@ def _qualify_fragment(
     pairs = _cached_qualify_replacement_pairs(named_ranges, named_range_ranges)
     if not pairs:
         return expr
-    result = expr
+    result, literals = _mask_string_literals(expr)
     for name, replacement in pairs:
         if name not in result:
             continue
-        result = _defined_name_token_pattern(name).sub(replacement, result)
-    return result
+        result = _defined_name_token_pattern(name).sub(
+            lambda m, repl=replacement: m.group(0) if m.lastgroup == "sheet" else repl,
+            result,
+        )
+    return _unmask_string_literals(result, literals)
 
 
 def _infer_single_offset_call(

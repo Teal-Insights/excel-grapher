@@ -21,6 +21,7 @@ from excel_grapher.core.formula_ast import (
     parse_formula_text,
     parse_preserving_axes_optional,
 )
+from excel_grapher.core.formula_normalization import DEFINED_NAME_TOKEN_RE
 
 from .dependency_provenance import DependencyCause, EdgeProvenance
 from .guard import GuardExpr
@@ -44,7 +45,6 @@ if TYPE_CHECKING:
     from .dynamic_refs import DynamicRefConfig
     from .graph import DependencyGraph
 
-_NAME_TOKEN_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*!)")
 _CELL_LIKE_TOKEN_RE = re.compile(r"^[A-Za-z]{1,3}\d+$")
 _BOOL_TOKENS = frozenset({"TRUE", "FALSE"})
 _DYNAMIC_REF_FNS = frozenset({"OFFSET", "INDIRECT", "INDEX"})
@@ -432,8 +432,10 @@ def _unknown_defined_name(
     named_range_ranges: Mapping[str, tuple[str, str, str]],
 ) -> str | None:
     formula = mask_string_literals(formula)
-    for match in _NAME_TOKEN_RE.finditer(formula):
-        token = match.group(1)
+    for match in DEFINED_NAME_TOKEN_RE.finditer(formula):
+        token = match.group("name")
+        if token is None:
+            continue
         rest = formula[match.end() :].lstrip()
         if rest.startswith("("):
             continue
@@ -516,8 +518,10 @@ def _static_dep_keys(
         key = format_key(sh, f"{ref.column}{ref.row}")
         deps.setdefault(key, DependencyCause.direct_ref)
 
-    for match in _NAME_TOKEN_RE.finditer(masked):
-        token = match.group(1)
+    for match in DEFINED_NAME_TOKEN_RE.finditer(masked):
+        token = match.group("name")
+        if token is None:
+            continue
         rest = masked[match.end() :].lstrip()
         if rest.startswith("(") or token.upper() in _BOOL_TOKENS:
             continue

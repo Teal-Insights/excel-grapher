@@ -543,3 +543,102 @@ def test_index_match_over_offset_named_start_extracts(tmp_path: Path) -> None:
     deps = graph.get_dependencies("Out!A1")
     assert "Out!C1" in deps
     assert "'data all'!B2" in deps
+
+
+@pytest.mark.parametrize("capture_dependency_provenance", [False, True])
+def test_defined_name_ending_in_dot_resolves_and_evaluates(
+    tmp_path: Path, capture_dependency_provenance: bool
+) -> None:
+    """Defined names ending in `.` (e.g. `n.a.`) expand and evaluate (#1136)."""
+    excel_path = tmp_path / "dotted_name.xlsx"
+    wb = fastpyxl.Workbook()
+    ws = wb.active
+    ws.title = "S"
+    ws2 = wb.create_sheet("lookup")
+    ws2["AB4"] = "n.a."
+    wb.defined_names.add(DefinedName("n.a.", attr_text="lookup!$AB$4"))
+    ws["A1"] = "=IF(FALSE, 1, n.a.)"
+    wb.save(excel_path)
+    wb.close()
+
+    graph = create_dependency_graph(
+        excel_path,
+        ["S!A1"],
+        capture_dependency_provenance=capture_dependency_provenance,
+    )
+    assert graph.get_dependencies("S!A1") == {"lookup!AB4"}
+    with FormulaEvaluator(graph) as ev:
+        assert ev.evaluate(["S!A1"]) == {"S!A1": "n.a."}
+
+
+@pytest.mark.parametrize("capture_dependency_provenance", [False, True])
+def test_defined_name_ending_in_dot_in_nested_if_with_quoted_sheets(
+    tmp_path: Path, capture_dependency_provenance: bool
+) -> None:
+    """Nested IF with quoted sheets and `n.a.` before `,` and `)` (#1136)."""
+    excel_path = tmp_path / "dotted_name_nested_if.xlsx"
+    wb = fastpyxl.Workbook()
+    out = wb.active
+    out.title = "Output 7 - Risk rating summary"
+    inp = wb.create_sheet("Input 6 - Tailored Tests")
+    inp["C11"] = "Yes"
+    mkt = wb.create_sheet("Output 5-2 Market module")
+    mkt["AB12"] = "=1/0"
+    lookup = wb.create_sheet("lookup")
+    lookup["AB4"] = "n.a."
+    wb.defined_names.add(DefinedName("n.a.", attr_text="lookup!$AB$4"))
+    out["E75"] = (
+        "=IF('Input 6 - Tailored Tests'!C11=\"Yes\", "
+        "IF(ISERROR('Output 5-2 Market module'!AB12), n.a., 'Output 5-2 Market module'!AB12), n.a.)"
+    )
+    wb.save(excel_path)
+    wb.close()
+
+    graph = create_dependency_graph(
+        excel_path,
+        ["'Output 7 - Risk rating summary'!E75"],
+        capture_dependency_provenance=capture_dependency_provenance,
+    )
+    deps = graph.get_dependencies("'Output 7 - Risk rating summary'!E75")
+    assert "lookup!AB4" in deps
+    with FormulaEvaluator(graph) as ev:
+        assert ev.evaluate("'Output 7 - Risk rating summary'!E75") == "n.a."
+
+
+def test_unsupported_defined_name_ending_in_dot_raises(tmp_path: Path) -> None:
+    """Unsupported defined names ending in `.` must still be flagged (#1136)."""
+    excel_path = tmp_path / "unsupported_dotted_name.xlsx"
+    wb = _new_workbook()
+    ws = wb["Sheet1"]
+    ws["A1"] = 1
+    ws["B1"] = 2
+    ws["C1"] = "=SUM(bad.name.)"
+    wb.defined_names.add(DefinedName("bad.name.", attr_text="Sheet1!$A$1,Sheet1!$B$1"))
+    wb.save(excel_path)
+    wb.close()
+
+    with pytest.raises(ValueError, match=r"bad\.name\."):
+        create_dependency_graph(excel_path, ["Sheet1!C1"], load_values=False)
+
+
+def test_defined_name_ending_in_dot_in_offset_and_index(tmp_path: Path) -> None:
+    """Defined names ending in `.` work as OFFSET/INDEX bases (#1136)."""
+    excel_path = tmp_path / "dotted_dynamic_name.xlsx"
+    wb = _new_workbook()
+    ws = wb["Sheet1"]
+    ws["A1"] = 10
+    ws["B1"] = 20
+    ws["A2"] = 30
+    ws["B2"] = 40
+    ws["C1"] = "=OFFSET(start., 0, 1)"
+    ws["C2"] = "=INDEX(tbl., 2, 2)"
+    wb.defined_names.add(DefinedName("start.", attr_text="Sheet1!$A$1"))
+    wb.defined_names.add(DefinedName("tbl.", attr_text="Sheet1!$A$1:$B$2"))
+    wb.save(excel_path)
+    wb.close()
+
+    graph = create_dependency_graph(excel_path, ["Sheet1!C1", "Sheet1!C2"])
+    assert graph.get_dependencies("Sheet1!C1") == {"Sheet1!B1"}
+    assert "Sheet1!B2" in graph.get_dependencies("Sheet1!C2")
+    with FormulaEvaluator(graph) as ev:
+        assert ev.evaluate(["Sheet1!C1", "Sheet1!C2"]) == {"Sheet1!C1": 20, "Sheet1!C2": 40}

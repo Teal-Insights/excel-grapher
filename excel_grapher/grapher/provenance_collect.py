@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
@@ -11,6 +10,7 @@ import fastpyxl
 import fastpyxl.utils.cell
 
 from excel_grapher.core.cell_types import leaves_missing_cell_type_constraints
+from excel_grapher.core.formula_normalization import DEFINED_NAME_TOKEN_RE
 
 from .blank_ranges import BlankRangeRect, address_in_blank_ranges
 from .dependency_provenance import DependencyCause, EdgeProvenance, merge_provenance_maps
@@ -46,7 +46,6 @@ from .parser import (
     split_top_level_switch,
 )
 
-_NAME_TOKEN_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*!)")
 _DYNAMIC_REF_FNS = frozenset({"OFFSET", "INDIRECT", "INDEX"})
 
 
@@ -381,8 +380,10 @@ def _flat_provenance_one_string(
         k = format_key(sh, f"{ref.column}{ref.row}")
         _merge_into(acc, k, _prov_with_direct_span(span, collect_spans=collect_spans))
 
-    for m in _NAME_TOKEN_RE.finditer(masked):
-        token = m.group(1)
+    for m in DEFINED_NAME_TOKEN_RE.finditer(masked):
+        token = m.group("name")
+        if token is None:
+            continue
         resolved = named_ranges.get(token)
         if resolved is not None:
             sh, a1 = resolved

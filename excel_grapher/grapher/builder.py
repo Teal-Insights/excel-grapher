@@ -43,6 +43,7 @@ from excel_grapher.core.formula_ast import (
     resolve_whole_column_ref,
     resolve_whole_row_ref,
 )
+from excel_grapher.core.formula_normalization import DEFINED_NAME_TOKEN_RE
 from excel_grapher.core.formula_shape import fingerprint_formula_shape
 
 from .blank_ranges import (
@@ -857,7 +858,6 @@ def create_dependency_graph(
         "arg_subgraph_hits": 0,
         "geometry_skips": 0,
     }
-    _NAME_TOKEN_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*!)")
 
     # Worksheet caches: avoid repeated O(#sheets) __getitem__ scans on every BFS node.
     _ws_f_cache: dict[str, Worksheet] = {}
@@ -1501,8 +1501,10 @@ def create_dependency_graph(
                     deps.append((sh, f"{ref.column}{ref.row}"))
 
             # 3) Named ranges
-            for m in _NAME_TOKEN_RE.finditer(masked):
-                token = m.group(1)
+            for m in DEFINED_NAME_TOKEN_RE.finditer(masked):
+                token = m.group("name")
+                if token is None:
+                    continue
                 resolved = named_ranges.get(token)
                 if resolved is not None:
                     deps.append(resolved)
@@ -2150,7 +2152,6 @@ def list_dynamic_ref_constraint_candidates(
         cell_type_env = {} if dynamic_refs is None else dynamic_refs.cell_type_env
         sheetnames = list(wb_formulas.sheetnames)
         sheetname_set = set(sheetnames)
-        _NAME_TOKEN_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*!)")
 
         def _refs_without_dynamic(formula_str: str, sheet: str) -> set[str]:
             """Static (non-dynamic-ref) cell addresses referenced by *formula_str*."""
@@ -2179,8 +2180,10 @@ def list_dynamic_ref_constraint_candidates(
                     max_cells=max_range_cells,
                 ):
                     out.add(format_key(dep_sheet, dep_a1))
-            for m in _NAME_TOKEN_RE.finditer(norm):
-                token = m.group(1)
+            for m in DEFINED_NAME_TOKEN_RE.finditer(norm):
+                token = m.group("name")
+                if token is None:
+                    continue
                 resolved = named_ranges.get(token)
                 if resolved is not None:
                     out.add(format_key(resolved[0], resolved[1]))
