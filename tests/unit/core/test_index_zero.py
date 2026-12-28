@@ -96,3 +96,23 @@ def test_index_excel_range_row_zero_with_col_selects_column() -> None:
     result = index_excel_range(base, 0, 2)
     assert isinstance(result, ExcelRange)
     assert (result.start_row, result.start_col, result.end_row, result.end_col) == (1, 2, 3, 2)
+
+
+def test_index_cells_1x1_whole_array_and_non_array_semantics() -> None:
+    """1x1 grids/ranges unwrap on INDEX(..., 0) while bare scalars return #VALUE! (#1135)."""
+    assert index_cells([[True]], 0) is True
+    assert index_cells([[False]], 0) is False
+    assert index_cells([[True]], 0, 0) is True
+    assert index_cells([[True]], None, 0) is True
+    assert index_cells([[5]], 1) == 5
+    assert index_cells([[5]], 2) == XlError.REF
+    assert index_cells([[5]], -1) == XlError.REF
+    assert index_cells(XlError.DIV, 0) == XlError.DIV
+    assert index_cells(True, 1) == XlError.VALUE
+    assert index_cells(5, 1) == XlError.VALUE
+
+    rng = Range("S", 1, 1, 1, 1, lambda _addr: 42)
+    assert index_cells(rng, 0) == 42
+
+    assert match_cells(True, index_cells([[True]], 0), 0) == 1
+    assert match_cells(True, index_cells([[False]], 0), 0) == XlError.NA

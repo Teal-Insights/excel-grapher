@@ -816,9 +816,11 @@ def _label_number_literal(value: float) -> str:
     return repr(value)
 
 
-def _range_is_single_cell(node: RangeNode) -> bool:
+def _range_is_single_cell(node: RangeNode, host_cell: CanonicalAddress) -> bool:
     s, e = node.start_ref, node.end_ref
-    return s.sheet == e.sheet and s.col == e.col and s.row == e.row
+    if s.sheet == e.sheet and s.col == e.col and s.row == e.row:
+        return True
+    return resolve_cell_ref(s, host_cell) == resolve_cell_ref(e, host_cell)
 
 
 class _LabelEmitCtx:
@@ -872,7 +874,7 @@ class _LabelEmitCtx:
             case CellRefNode():
                 target = as_canonical(resolve_cell_ref(node, host_cell))
                 return self.emit_cell_address(target)
-            case RangeNode() if _range_is_single_cell(node):
+            case RangeNode() if _range_is_single_cell(node, host_cell):
                 target = as_canonical(resolve_cell_ref(CellRefNode(node.start_ref), host_cell))
                 return self.emit_cell_address(target)
             case RangeNode():
@@ -951,7 +953,7 @@ class _LabelEmitCtx:
     def _emit_offset(self, node: FunctionCallNode, host_cell: CanonicalAddress) -> str:
         self.needs_offset = True
         anchor_node = node.args[0]
-        if isinstance(anchor_node, RangeNode) and _range_is_single_cell(anchor_node):
+        if isinstance(anchor_node, RangeNode) and _range_is_single_cell(anchor_node, host_cell):
             anchor_node = CellRefNode(anchor_node.start_ref)
         if not isinstance(anchor_node, CellRefNode):
             raise InvertedTreeExportError(

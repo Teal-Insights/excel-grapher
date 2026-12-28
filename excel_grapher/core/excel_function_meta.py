@@ -71,9 +71,27 @@ GRID_RANGE_ARG_INDICES: dict[str, frozenset[int]] = {
 }
 
 
+# Lookup array/table argument positions where 1x1 ranges in element-wise
+# expressions (e.g. `INDEX((N39:N$39<>0), 0)`, `LOOKUP(2, 1/(N39:N$39<>0), N39:N$39)`)
+# keep 1x1 array shape instead of collapsing to scalars (issue #1135).
+LOOKUP_ARRAY_ARG_INDICES: dict[str, frozenset[int]] = {
+    "INDEX": frozenset({0}),
+    "LOOKUP": frozenset({1, 2}),
+    "VLOOKUP": frozenset({1}),
+    "HLOOKUP": frozenset({1}),
+    "MATCH": frozenset({1}),
+    "XLOOKUP": frozenset({1, 2}),
+}
+
+
 def grid_range_arg_indices(function_name: str) -> frozenset[int]:
     """Return argument indices that keep lazy `Range` for ``function_name``."""
     return GRID_RANGE_ARG_INDICES.get(function_name.upper(), frozenset())
+
+
+def lookup_array_arg_indices(function_name: str) -> frozenset[int]:
+    """Return argument indices that preserve 1x1 ranges in array expressions."""
+    return LOOKUP_ARRAY_ARG_INDICES.get(function_name.upper(), frozenset())
 
 
 def is_ref_only_arg(function_name: str, arg_index: int) -> bool:

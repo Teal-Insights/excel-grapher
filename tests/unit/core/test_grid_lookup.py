@@ -135,3 +135,27 @@ def test_lookup_skips_error_values_in_lookup_vector() -> None:
     assert lookup_cells(2, [1.0, 1.0, div, 1.0, div, div], ["a", "b", "c", "d", "e", "f"]) == "d"
     assert lookup_cells(2, [[1.0], [1.0], [div], [1.0]], [["a"], ["b"], ["c"], ["d"]]) == "d"
     assert lookup_cells(2, [div, div], ["a", "b"]) == XlError.NA
+
+
+def test_lookup_functions_accept_1x1_grid_and_range_operands() -> None:
+    """Lookup helpers work over 1x1 lazy ranges and 1x1 computed arrays (issue #1135)."""
+    n39 = Range("S", 39, 14, 39, 14, lambda _addr: 0.0436)
+    m39 = Range("S", 39, 13, 39, 13, lambda _addr: 30)
+
+    assert lookup_cells(2, [[1.0]], n39) == 0.0436
+    assert lookup_cells(2, [[XlError.DIV]], n39) == XlError.NA
+    assert lookup_cells(0, [[1.0]], n39) == XlError.NA
+    assert lookup_cells(2, [[1.0]]) == 1.0
+
+    assert xlookup_cells(0.0436, n39, m39) == 30
+    assert xlookup_cells(0.0, n39, m39) == XlError.NA
+    assert xlookup_cells(0.0, n39, m39, "miss") == "miss"
+    assert xlookup_cells(0.0436, n39, [30, 31]) == XlError.VALUE
+
+    assert vlookup_cells(0.0436, n39, 1, False) == 0.0436
+    assert vlookup_cells(0.0436, n39, 2, False) == XlError.REF
+    assert vlookup_cells(0.0, n39, 1, False) == XlError.NA
+
+    assert hlookup_cells(0.0436, n39, 1, False) == 0.0436
+    assert hlookup_cells(0.0436, n39, 2, False) == XlError.REF
+    assert hlookup_cells(0.0, n39, 1, False) == XlError.NA
