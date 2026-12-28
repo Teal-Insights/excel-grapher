@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.5.1 (2026-12-28)
+
+### Bug Fixes
+
+- **core**: Coerce blank cells to other operand type in comparisons
+  ([`6132039`](https://github.com/Teal-Insights/excel-grapher/commit/6132039d21d3d7cf88ec6cb03b3e5306a4ac5c68))
+
+- **core**: Match Excel identifier boundaries for defined names
+  ([`8349845`](https://github.com/Teal-Insights/excel-grapher/commit/8349845892f09dcddfd93bfed92ad6bdfc0eb33b))
+
+- **core**: Normalize ROUND and ROUNDDOWN to 15 significant digits
+  ([`591744d`](https://github.com/Teal-Insights/excel-grapher/commit/591744d70b7ac0885297f519e065a60c3d7b08cb))
+
+- **evaluator**: Preserve 1x1 ranges in lookup array expressions
+  ([`4b3279e`](https://github.com/Teal-Insights/excel-grapher/commit/4b3279e8b729383329d60c9ed5459b30c2984539))
+
+
 ## v25.5.0 (2026-12-27)
 
 ### Bug Fixes
