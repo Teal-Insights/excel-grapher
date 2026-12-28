@@ -62,6 +62,20 @@ class TestQualifyFragmentBehavior:
         named = {f"Name{i}": ("Sheet1", f"A{i + 1}") for i in range(50)}
         assert _qualify("1+2", named) == "1+2"
 
+    def test_trailing_dot_name_substituted_in_dynamic_fragment(self) -> None:
+        """Defined names ending in `.` must substitute before `,`, `)`, and EOF (#1136)."""
+        named = {"n.a.": ("lookup", "AB4")}
+        ranges = {"tbl.": ("Data", "A1", "B2")}
+        assert _qualify("OFFSET(n.a.,0,0)", named) == "OFFSET(lookup!AB4,0,0)"
+        assert _qualify("INDEX(tbl.,1,1)", named, ranges) == "INDEX(Data!A1:Data!B2,1,1)"
+        assert _qualify("n.a.", named) == "lookup!AB4"
+
+    def test_partial_dotted_quoted_sheet_and_string_not_corrupted(self) -> None:
+        named = {"Sales": ("Sheet1", "A1"), "n.a.": ("lookup", "AB4")}
+        assert _qualify("Sales.Total+Sales", named) == "Sales.Total+Sheet1!A1"
+        assert _qualify("'n.a.'!A1+n.a.", named) == "'n.a.'!A1+lookup!AB4"
+        assert _qualify('IF(A1="n.a.",0,n.a.)', named) == 'IF(A1="n.a.",0,lookup!AB4)'
+
 
 class TestQualifyFragmentRegexCache:
     """Issue #527: do not recompile a string pattern per defined name per call."""

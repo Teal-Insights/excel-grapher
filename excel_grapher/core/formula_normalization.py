@@ -62,6 +62,35 @@ def _unmask_string_literals(formula: str, literals: list[str]) -> str:
     return formula
 
 
+# Excel defined-name identifier boundaries: names may start with a letter, `_`,
+# or `\`, and contain letters, digits, `_`, `.`, `?`, or `\`. Using `\b` fails
+# when a name starts or ends with a non-word character such as `.` (e.g. `n.a.`).
+_DEFINED_NAME_PREFIX_BOUNDARY = r"(?<![\w.$?\\])"
+_DEFINED_NAME_SUFFIX_BOUNDARY = r"(?![\w.$?\\])(?!\s*!)"
+
+# Matches either a quoted sheet prefix (`'Sheet Name'!`, skipped by callers)
+# or an Excel identifier token (including dotted/trailing-dot names like `n.a.`).
+DEFINED_NAME_TOKEN_RE = re.compile(
+    rf"{_QUOTED_SHEET_PREFIX}|"
+    rf"{_DEFINED_NAME_PREFIX_BOUNDARY}"
+    rf"(?P<name>(?:[^\W\d]|\\)[\w.?\\]*)"
+    rf"{_DEFINED_NAME_SUFFIX_BOUNDARY}"
+)
+
+
+def build_defined_name_pattern(name: str) -> re.Pattern[str]:
+    """Compile an Excel-identifier-bounded regex for one defined name.
+
+    Quoted sheet prefixes (`'Sheet Name'!`) are matched under group `sheet` so
+    callers can skip defined names that happen to appear inside quoted sheet
+    titles.
+    """
+    return re.compile(
+        rf"{_QUOTED_SHEET_PREFIX}|"
+        rf"{_DEFINED_NAME_PREFIX_BOUNDARY}{re.escape(name)}{_DEFINED_NAME_SUFFIX_BOUNDARY}"
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class NamedRangeReplacementState:
     """Compiled defined-name substitutions for regex normalize and parse.
@@ -104,7 +133,10 @@ def build_named_range_replacement_state(
 
     names = sorted(replacements, key=len, reverse=True)
     alt = "|".join(re.escape(n) for n in names)
-    names_re = re.compile(rf"\b(?:{alt})\b(?!\s*!)")
+    names_re = re.compile(
+        rf"{_QUOTED_SHEET_PREFIX}|"
+        rf"{_DEFINED_NAME_PREFIX_BOUNDARY}(?:{alt}){_DEFINED_NAME_SUFFIX_BOUNDARY}"
+    )
     absolute_replacements = {
         name: _absolutize_defined_name_target(target) for name, target in replacements.items()
     }
@@ -120,6 +152,8 @@ def _apply_named_range_replacements(
         return formula
 
     def replace_name(m: re.Match[str]) -> str:
+        if m.lastgroup == "sheet":
+            return m.group(0)
         return replacements.get(m.group(0), m.group(0))
 
     return names_re.sub(replace_name, formula)
@@ -323,7 +357,7 @@ def _normalize_excel_formula_base(formula: str, current_sheet: str) -> str:
         return format_range_key(current_sheet, f"{c1}{int(r1)}", f"{c2}{int(r2)}")
 
     result = re.sub(
-        r"(?<![!A-Za-z0-9_])(?<!\$)\$?(?P<c1>[A-Z]{1,3})\$?(?P<r1>\d+)\s*:\s*\$?(?P<c2>[A-Z]{1,3})\$?(?P<r2>\d+)(?![A-Za-z0-9_])",
+        r"(?<![!A-Za-z0-9_.])(?<!\$)\$?(?P<c1>[A-Z]{1,3})\$?(?P<r1>\d+)\s*:\s*\$?(?P<c2>[A-Z]{1,3})\$?(?P<r2>\d+)(?![A-Za-z0-9_.])",
         replace_local_range,
         result,
     )
@@ -356,7 +390,7 @@ def _normalize_excel_formula_base(formula: str, current_sheet: str) -> str:
         return format_cell_key(current_sheet, col, int(row))
 
     result = re.sub(
-        r"(?<![!A-Za-z0-9_:])(?<!\$)\$?(?P<col>[A-Z]{1,3})\$?(?P<row>\d+)(?![A-Za-z0-9_!'])",
+        r"(?<![!A-Za-z0-9_.:])(?<!\$)\$?(?P<col>[A-Z]{1,3})\$?(?P<row>\d+)(?![A-Za-z0-9_.!'])",
         replace_local_cell,
         result,
     )

@@ -82,7 +82,7 @@ _SHEET_CELL_RE = re.compile(
 # Exclude `:` so bare endpoints in single-prefix ranges (`Sheet1!A1:A3`) are not
 # treated as local cells; callers that also expand ranges should still mask spans.
 _LOCAL_CELL_RE = re.compile(
-    r"(?<![!A-Za-z0-9_:])(?<!\$)\$?(?P<col>[A-Z]{1,3})\$?(?P<row>\d+)(?![A-Za-z0-9_!'])"
+    r"(?<![!A-Za-z0-9_.:])(?<!\$)\$?(?P<col>[A-Z]{1,3})\$?(?P<row>\d+)(?![A-Za-z0-9_.!'])"
 )
 
 _RANGE_QUOTED_RE = re.compile(
@@ -100,7 +100,7 @@ _RANGE_UNQUOTED_BOTH_ENDPOINTS_RE = re.compile(
     r"(?<![A-Za-z_])(?P<sheet>[A-Za-z][A-Za-z0-9_]*)!\$?(?P<c1>[A-Z]{1,3})\$?(?P<r1>\d+)\s*:\s*(?P=sheet)!\$?(?P<c2>[A-Z]{1,3})\$?(?P<r2>\d+)"
 )
 _RANGE_LOCAL_RE = re.compile(
-    r"(?<![!A-Za-z0-9_])(?<!\$)\$?(?P<c1>[A-Z]{1,3})\$?(?P<r1>\d+)\s*:\s*\$?(?P<c2>[A-Z]{1,3})\$?(?P<r2>\d+)(?![A-Za-z0-9_])"
+    r"(?<![!A-Za-z0-9_.])(?<!\$)\$?(?P<c1>[A-Z]{1,3})\$?(?P<r1>\d+)\s*:\s*\$?(?P<c2>[A-Z]{1,3})\$?(?P<r2>\d+)(?![A-Za-z0-9_.])"
 )
 _RANGE_WHOLE_COL_QUOTED_RE = re.compile(
     _QUOTED_SHEET_PREFIX + r"\$?(?P<c1>[A-Z]{1,3})\s*:\s*\$?(?P<c2>[A-Z]{1,3})(?![A-Za-z0-9_])",
