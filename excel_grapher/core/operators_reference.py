@@ -16,12 +16,16 @@ from typing import Any
 from .coercions import excel_casefold, to_number, to_string
 from .types import CellValue, FormulaValue, XlError
 
+_BLANK_KEY_FOR_RANK: tuple[float, str, bool] = (0.0, "", False)
+
 
 def _compare_rank_key(value: FormulaValue) -> tuple[int, float | str | bool]:
     """Return `(type_rank, key)` using Excel's number < text < logical order.
 
-    A blank (`None`) compares as the number `0`. The empty string is text.
-    Comparison never coerces across types.
+    Non-blank comparison never coerces across types. Callers handle blank
+    (`None`) operands before calling this helper so blanks coerce to match the
+    other operand's type (`0.0` for numbers, `""` for text, `False` for
+    booleans).
     """
     if value is None:
         return 0, 0.0
@@ -51,14 +55,30 @@ def _apply_cmp(op: str, cmp: int) -> bool:
 
 
 def compare_scalars(op: str, left: FormulaValue, right: FormulaValue) -> bool | XlError:
-    """Compare two scalar cell values using Excel type-rank rules."""
+    """Compare two scalar cell values using Excel type-rank and blank coercion rules.
+
+    Non-blank operands follow Excel's `number < text < logical` order without
+    cross-type coercion. A blank (`None`) operand coerces to match the other
+    operand's type (`0.0` against numbers, `""` against text, `False` against
+    booleans); two blanks compare equal.
+    """
     if isinstance(left, XlError):
         return left
     if isinstance(right, XlError):
         return right
 
-    left_rank, left_key = _compare_rank_key(left)
-    right_rank, right_key = _compare_rank_key(right)
+    if left is None and right is None:
+        return _apply_cmp(op, 0)
+    if left is None:
+        right_rank, right_key = _compare_rank_key(right)
+        left_rank, left_key = right_rank, _BLANK_KEY_FOR_RANK[right_rank]
+    elif right is None:
+        left_rank, left_key = _compare_rank_key(left)
+        right_rank, right_key = left_rank, _BLANK_KEY_FOR_RANK[left_rank]
+    else:
+        left_rank, left_key = _compare_rank_key(left)
+        right_rank, right_key = _compare_rank_key(right)
+
     if left_rank != right_rank:
         cmp = -1 if left_rank < right_rank else 1
     elif left_key == right_key:
