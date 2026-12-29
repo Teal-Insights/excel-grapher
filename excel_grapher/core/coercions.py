@@ -17,6 +17,8 @@ from excel_grapher.core.grid.ranges import Range
 from .types import CellValue, ExcelRange, FormulaValue, XlError
 
 _EXCEL_EPOCH = datetime(1899, 12, 30)
+_EXCEL_LOTUS_CUTOFF = datetime(1900, 3, 1)
+_EXCEL_MIN_DATE = datetime(1900, 1, 1)
 T = TypeVar("T")
 
 
@@ -58,7 +60,8 @@ def datetime_to_excel_serial(value: datetime) -> float:
     """Convert a naive datetime to an Excel day serial (1900 date system)."""
     naive = value.replace(tzinfo=None) if value.tzinfo is not None else value
     delta = naive - _EXCEL_EPOCH
-    return delta.days + (delta.seconds + delta.microseconds / 1_000_000) / 86_400.0
+    days = delta.days - 1 if naive < _EXCEL_LOTUS_CUTOFF else delta.days
+    return days + (delta.seconds + delta.microseconds / 1_000_000) / 86_400.0
 
 
 def _try_parse_iso_date_serial(text: str) -> float | None:
@@ -72,6 +75,8 @@ def _try_parse_iso_date_serial(text: str) -> float | None:
                 parsed = parsed.replace(tzinfo=None)
         else:
             parsed = datetime.combine(date.fromisoformat(stripped), datetime.min.time())
+        if parsed < _EXCEL_MIN_DATE:
+            return None
         return datetime_to_excel_serial(parsed)
     except ValueError:
         return None

@@ -101,3 +101,22 @@ def test_export_sumif_runtime_sums_and_raises_on_matched_error() -> None:
     with pytest.raises(xl_error_exception) as exc_info:
         wrapper((1, 2), 2, (10, ns["XlError"].REF))
     assert cast(Any, exc_info.value).code == ns["XlError"].REF
+
+
+def test_export_year_month_day_runtime_handles_dates_serials_and_errors() -> None:
+    """Embedded `xl_year`/`xl_month`/`xl_day` carry core helpers and raise Excel errors."""
+    from datetime import datetime
+
+    code = emit_export_runtime({"xl_year", "xl_month", "xl_day"})
+    ns: dict[str, Any] = {}
+    exec(code, ns)
+    assert ns["xl_year"](datetime(2028, 8, 15)) == 2028
+    assert ns["xl_month"](46980) == 8
+    assert ns["xl_day"](60) == 29
+    xl_error_exception = cast("type[BaseException]", ns["XlErrorException"])
+    with pytest.raises(xl_error_exception) as exc_info:
+        ns["xl_year"](-1)
+    assert cast(Any, exc_info.value).code == ns["XlError"].NUM
+    with pytest.raises(xl_error_exception) as exc_info:
+        ns["xl_month"]("bad")
+    assert cast(Any, exc_info.value).code == ns["XlError"].VALUE

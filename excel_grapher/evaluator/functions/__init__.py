@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from excel_grapher.runtime.datetime import xl_today
+from excel_grapher.runtime.datetime import xl_day, xl_month, xl_today, xl_year
 from excel_grapher.runtime.info import (
     xl_isblank,
     xl_iserror,
@@ -73,7 +73,10 @@ from ..types import CellValue
 
 FUNCTIONS: dict[str, Callable[..., CellValue]] = {
     # datetime
+    "DAY": xl_day,
+    "MONTH": xl_month,
     "TODAY": xl_today,
+    "YEAR": xl_year,
     # info
     "ISNUMBER": xl_isnumber,
     "ISTEXT": xl_istext,
