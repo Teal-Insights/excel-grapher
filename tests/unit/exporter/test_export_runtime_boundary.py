@@ -89,6 +89,28 @@ def test_export_sumifs_runtime_sums_and_raises_on_matched_error() -> None:
     assert cast(Any, exc_info.value).code == ns["XlError"].VALUE
 
 
+def test_export_text_runtime_formats_and_raises_on_invalid_format() -> None:
+    """Embedded `xl_text` carries its format parser and raises on Excel errors."""
+    code = emit_export_runtime({"xl_text"})
+    ns: dict[str, Any] = {}
+    exec(code, ns)
+    wrapper = ns["xl_text"]
+    assert wrapper(0, "#,###") == ""
+    assert wrapper(1234.5, "$#,##0.00") == "$1,234.50"
+    assert wrapper(1234.5, "0.00E+00") == "1.23E+03"
+    assert wrapper(45306, "yyyy-mm-dd") == "2024-01-15"
+    xl_error_exception = cast("type[BaseException]", ns["XlErrorException"])
+    with pytest.raises(xl_error_exception) as exc_info:
+        wrapper(-1, "yyyy-mm-dd")
+    assert cast(Any, exc_info.value).code == ns["XlError"].VALUE
+
+
+def test_emit_runtime_prunes_number_format_helpers_when_text_unused() -> None:
+    """Number-format parser helpers are not emitted unless `xl_text` is required."""
+    code = emit_export_runtime({"xl_sum"})
+    assert "format_excel_text" not in code
+
+
 def test_export_sumif_runtime_sums_and_raises_on_matched_error() -> None:
     """Embedded `xl_sumif` carries its core helpers and raises Excel errors."""
     code = emit_export_runtime({"xl_sumif"})
@@ -101,3 +123,28 @@ def test_export_sumif_runtime_sums_and_raises_on_matched_error() -> None:
     with pytest.raises(xl_error_exception) as exc_info:
         wrapper((1, 2), 2, (10, ns["XlError"].REF))
     assert cast(Any, exc_info.value).code == ns["XlError"].REF
+
+
+def test_export_year_month_day_runtime_handles_dates_serials_and_errors() -> None:
+    """Embedded `xl_year`/`xl_month`/`xl_day` carry core helpers and raise Excel errors."""
+    from datetime import datetime
+
+    code = emit_export_runtime({"xl_year", "xl_month", "xl_day"})
+    ns: dict[str, Any] = {}
+    exec(code, ns)
+    assert ns["xl_year"](datetime(2028, 8, 15)) == 2028
+    assert ns["xl_month"](46980) == 8
+    assert ns["xl_day"](60) == 29
+    xl_error_exception = cast("type[BaseException]", ns["XlErrorException"])
+    with pytest.raises(xl_error_exception) as exc_info:
+        ns["xl_year"](-1)
+    assert cast(Any, exc_info.value).code == ns["XlError"].NUM
+    with pytest.raises(xl_error_exception) as exc_info:
+        ns["xl_month"]("bad")
+    assert cast(Any, exc_info.value).code == ns["XlError"].VALUE
+    with pytest.raises(xl_error_exception) as exc_info:
+        ns["xl_year"]()
+    assert cast(Any, exc_info.value).code == ns["XlError"].VALUE
+    with pytest.raises(xl_error_exception) as exc_info:
+        ns["xl_day"](46980, 46980)
+    assert cast(Any, exc_info.value).code == ns["XlError"].VALUE

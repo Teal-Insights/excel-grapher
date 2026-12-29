@@ -18,6 +18,7 @@ from .coercions import (
     wildcard_regex,
 )
 from .grid import Grid
+from .operators_reference import compare_numbers
 from .types import CellValue, XlError
 
 __all__ = [
@@ -274,9 +275,10 @@ def _criteria_equals(cell_value: CellValue, target: float | bool | str) -> bool:
     if isinstance(cell_value, bool) or cell_value is None:
         return False
     if isinstance(cell_value, numbers.Real):
-        return float(cell_value) == target
+        return compare_numbers(float(cell_value), target) == 0
     if isinstance(cell_value, str):
-        return try_coerce_string_to_float(cell_value) == target
+        parsed = try_coerce_string_to_float(cell_value)
+        return parsed is not None and compare_numbers(parsed, target) == 0
     return False
 
 
@@ -294,8 +296,7 @@ def _criteria_orders(cell_value: CellValue, op: str, target: float | bool | str)
     else:
         if isinstance(cell_value, bool) or not isinstance(cell_value, numbers.Real):
             return False
-        left_number, right_number = float(cell_value), float(target)
-        cmp = (left_number > right_number) - (left_number < right_number)
+        cmp = compare_numbers(float(cell_value), float(target))
     if op == ">":
         return cmp > 0
     if op == "<":

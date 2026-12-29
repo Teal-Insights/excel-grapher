@@ -2110,7 +2110,7 @@ def _emit_match(node: FunctionCallNode, ctx: EmitContext) -> str:
     array_ctx = _with_preserve_1x1(ctx, True)
     lookup = emit_expr(node.args[0], scalar_ctx)
     array = _emit_match_array(node.args[1], array_ctx)
-    match_type = emit_expr(node.args[2], scalar_ctx) if len(node.args) > 2 else "0"
+    match_type = emit_expr(node.args[2], scalar_ctx) if len(node.args) > 2 else "1"
     return f"{ctx.use('xl_match')}({lookup}, {array}, {match_type})"
 
 

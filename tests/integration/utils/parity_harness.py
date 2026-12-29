@@ -508,6 +508,8 @@ def _dtype_for_values(values: Sequence[object]) -> str:
         return "bool"
     if kinds == {"string"}:
         return "string"
+    if kinds == {"datetime"}:
+        return "datetime"
     return "float"
 
 

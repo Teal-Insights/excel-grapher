@@ -1264,3 +1264,59 @@ def test_search_in_labels_matches_evaluator(tmp_path: Path) -> None:
     assert labels_mod.evaluate_axes({"name": "My debt ratio"}, (axis_id,))[
         axis_id
     ] == labels_mod.Axis("LBL", ("k4", "s4", "ratio", "k0"), str)
+
+
+def test_year_month_day_in_labels_matches_evaluator(tmp_path: Path) -> None:
+    """YEAR, MONTH, and DAY in formula-driven labels match the evaluator (#1160)."""
+    from datetime import datetime
+
+    from excel_grapher.evaluator import FormulaEvaluator
+
+    formulas = {
+        "B1": '="Y"&YEAR(A1)',
+        "C1": '="M"&MONTH(A1)',
+        "D1": '="D"&DAY(A1)',
+    }
+    wb = write_workbook(
+        tmp_path / "ymd_labels.xlsx",
+        {
+            "Inputs": {
+                "A1": datetime(2028, 8, 15),
+                **formulas,
+                "B2": 1.0,
+                "C2": 2.0,
+                "D2": 3.0,
+            },
+            "Outputs": {"A1": "=SUM(Inputs!B2:D2)"},
+        },
+        cached_values={"Inputs": {"B1": "Y2028", "C1": "M8", "D1": "D15"}},
+    )
+    bindings = bindings_document(
+        series_entry("as_of", "Inputs!A1", layout="scalar", direction="input", dtype="datetime"),
+        series_entry(
+            "vals",
+            "Inputs!B2:D2",
+            layout="series",
+            direction="input",
+            header_row=1,
+            key_concept="LBL",
+            key_read="string",
+        ),
+        series_entry("out", "Outputs!A1", layout="scalar", direction="output"),
+    )
+    bindings["concept_scheme"]["concepts"].append({"id": "LBL", "dtype": "string"})
+    catalog, _deps, _graph, plan = _build_plan(wb, bindings, targets=["Outputs!A1"])
+    labels_mod = _load_labels_pkg(tmp_path, "lbl_ymd", emit_labels_module(plan, catalog))
+    axis_id = plan.series["vals"].dynamic_axes["LBL"]
+
+    addresses = [f"Inputs!{cell}" for cell in formulas]
+    eval_graph = create_dependency_graph(wb, addresses, load_values=True)
+    ev_res = FormulaEvaluator(eval_graph).evaluate(addresses)
+    expected_keys = ("Y2028", "M8", "D15")
+    assert tuple(ev_res[address] for address in addresses) == expected_keys
+    assert labels_mod.evaluate_axes({"as_of": datetime(2028, 8, 15)}, (axis_id,))[
+        axis_id
+    ] == labels_mod.Axis("LBL", expected_keys, str)
+    assert labels_mod.evaluate_axes({"as_of": datetime(2031, 12, 5)}, (axis_id,))[
+        axis_id
+    ] == labels_mod.Axis("LBL", ("Y2031", "M12", "D5"), str)

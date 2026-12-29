@@ -7,6 +7,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.7.1 (2026-12-29)
+
+### Bug Fixes
+
+- **core**: Skip error cells in approximate lookup scans
+  ([`4e22071`](https://github.com/Teal-Insights/excel-grapher/commit/4e2207105caba06eb661fbfa9105d5129377359f))
+
+
+## v25.7.0 (2026-12-29)
+
+### Bug Fixes
+
+- **core**: Coerce dates in to_number and return #VALUE! on YEAR/MONTH/DAY arity errors
+  ([`a496894`](https://github.com/Teal-Insights/excel-grapher/commit/a4968945c52a65988c5ba477759cc360df41efc6))
+
+- **core**: Unify TEXT date rounding and tighten format edge cases
+  ([`5f7347b`](https://github.com/Teal-Insights/excel-grapher/commit/5f7347b29fb37910f5065b6c725cbf26c9ed12f0))
+
+### Features
+
+- **core**: Parse Excel custom format codes in TEXT
+  ([`a25f41c`](https://github.com/Teal-Insights/excel-grapher/commit/a25f41c43b069b442c2eb2acde311736f00f51fd))
+
+
+## v25.6.5 (2026-12-29)
+
+### Bug Fixes
+
+- **core**: Apply 15-significant-digit precision to criteria functions
+  ([`d5fcaca`](https://github.com/Teal-Insights/excel-grapher/commit/d5fcaca7f974ba7b0f45e27a1f95a5ca0b6c5944))
+
+- **core**: Compare numbers using Excel's 15 significant digits
+  ([`1f7053a`](https://github.com/Teal-Insights/excel-grapher/commit/1f7053ae799f18a79f91bcd40f30fb72ca882ecb))
+
+
+## v25.6.4 (2026-12-29)
+
+### Bug Fixes
+
+- **evaluator**: Bound Python call-stack depth on deep formula chains
+  ([`154331c`](https://github.com/Teal-Insights/excel-grapher/commit/154331c4c6cd121c0c72812ba79778ff70c81575))
+
+- **evaluator**: Guard nested formulas and preserve callbacks and warnings on unwind
+  ([`17a2286`](https://github.com/Teal-Insights/excel-grapher/commit/17a22867527ca050ec793b703a3b7d03fc5f4177))
+
+- **evaluator**: Isolate _call_stack_set and _warning_index in nested trampolines
+  ([`2203861`](https://github.com/Teal-Insights/excel-grapher/commit/220386142202ade9e1824c51ecffeb56e614cacb))
+
+
+## v25.6.3 (2026-12-29)
+
+### Bug Fixes
+
+- **core**: Snap top-level +/- cancellation residue to 0.0 (KB 78113)
+  ([`55267f9`](https://github.com/Teal-Insights/excel-grapher/commit/55267f997fad1c87c5ead308fbbfbd7b2692e9ce))
+
+### Refactoring
+
+- **core**: Share Pratt loop between root and nested expression parsing
+  ([`977416c`](https://github.com/Teal-Insights/excel-grapher/commit/977416c50240059f86af328009d352826a7a55fc))
+
+
 ## v25.6.2 (2026-12-29)
 
 ### Bug Fixes

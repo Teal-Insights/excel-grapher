@@ -50,9 +50,13 @@ def test_value_parity() -> None:
         _make_node("S!A6", "=VALUE(#REF!)", None),
         _make_node("S!A7", '=VALUE("")', None),
         _make_node("S!A8", '=VALUE("2018-03-15")', None),
+        _make_node("S!A9", '=VALUE("1900-01-01")', None),
+        _make_node("S!A10", '=VALUE("1900-02-28")', None),
+        _make_node("S!A11", '=VALUE("1900-03-01")', None),
+        _make_node("S!A12", '=VALUE("1899-12-31")', None),
     )
 
-    results = evaluate_targets(graph, [f"S!A{i}" for i in range(1, 9)])
+    results = evaluate_targets(graph, [f"S!A{i}" for i in range(1, 13)])
     assert results["S!A1"] == 42.0
     assert results["S!A2"] == 12.5
     assert results["S!A3"] == 6522014.0
@@ -61,3 +65,7 @@ def test_value_parity() -> None:
     assert results["S!A6"] == XlError.REF
     assert results["S!A7"] == XlError.VALUE
     assert results["S!A8"] == pytest.approx(expected_date_serial)
+    assert results["S!A9"] == 1.0
+    assert results["S!A10"] == 59.0
+    assert results["S!A11"] == 61.0
+    assert results["S!A12"] == XlError.VALUE

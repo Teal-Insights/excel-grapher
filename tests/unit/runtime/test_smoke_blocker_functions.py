@@ -45,6 +45,17 @@ def test_to_number_parses_iso_date_strings() -> None:
     assert serial == pytest.approx(datetime_to_excel_serial(datetime(2018, 3, 15)))
 
 
+def test_to_number_and_value_early_1900_lotus_serials() -> None:
+    assert to_number("1900-01-01") == 1.0
+    assert to_number("1900-02-28") == 59.0
+    assert to_number("1900-03-01") == 61.0
+    assert to_number("1899-12-31") == XlError.VALUE
+    assert xl_value("1900-01-01") == 1.0
+    assert xl_value("1900-02-28") == 59.0
+    assert xl_value("1900-03-01") == 61.0
+    assert xl_value("1899-12-31") == XlError.VALUE
+
+
 def test_xl_today_returns_positive_serial() -> None:
     today = xl_today()
     assert today > 40_000

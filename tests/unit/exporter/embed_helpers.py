@@ -22,6 +22,7 @@ _EXPORT_RUNTIME_MODULES: tuple[tuple[str, Path], ...] = (
     ("export_runtime.reference", _EXPORT_RUNTIME / "reference.py"),
     ("export_runtime.offset", _EXPORT_RUNTIME / "offset.py"),
     ("export_runtime.info", _EXPORT_RUNTIME / "info.py"),
+    ("export_runtime.datetime", _EXPORT_RUNTIME / "datetime.py"),
     ("export_runtime.error_funcs", _EXPORT_RUNTIME / "error_funcs.py"),
 )
 

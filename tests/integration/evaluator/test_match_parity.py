@@ -176,3 +176,50 @@ def test_match_parity_approximate_kb_blanks_bools_and_errors() -> None:
     assert results["S!B8"] == 3
     assert results["S!B9"] == 1
     assert results["S!B10"] == XlError.NA
+
+
+def test_match_parity_approximate_skips_error_cells() -> None:
+    """Approximate MATCH (1, default, -1) skips error cells in lookup_array (#1157)."""
+    graph = _make_graph(
+        _make_node("S!A1", None, 1.0),
+        _make_node("S!A2", None, XlError.DIV),
+        _make_node("S!A3", None, 2.0),
+        _make_node("S!C1", None, 2.0),
+        _make_node("S!C2", "=1/0", None),
+        _make_node("S!C3", None, 1.0),
+        _make_node("S!D1", None, 1.0),
+        _make_node("S!D2", None, 2.0),
+        _make_node("S!D3", "=1/0", None),
+        _make_node("S!E1", None, XlError.DIV),
+        _make_node("S!E2", None, XlError.NA),
+        _make_node("S!F1", None, 5.0),
+        _make_node("S!F2", None, 0.0),
+        _make_node("S!F3", None, 0.0),
+        _make_node("S!B1", "=MATCH(1, S!A1:S!A3, 1)", None),
+        _make_node("S!B2", "=MATCH(2, S!A1:S!A3, 1)", None),
+        _make_node("S!B3", "=MATCH(1, S!A1:S!A3)", None),
+        _make_node("S!B4", "=MATCH(2, S!C1:S!C3, -1)", None),
+        _make_node("S!B5", "=MATCH(1, S!C1:S!C3, -1)", None),
+        _make_node("S!B6", "=MATCH(5, S!D1:S!D3, 1)", None),
+        _make_node("S!B7", "=MATCH(1, S!E1:S!E2, 1)", None),
+        _make_node("S!B8", "=MATCH(1, S!E1:S!E2, -1)", None),
+        _make_node("S!B9", "=MATCH(2, 1/(S!F1:S!F3<>0), 1)", None),
+        _make_node("S!B10", "=MATCH(1.5, S!A1:S!A3)", None),
+        _make_node("S!B11", "=MATCH(2, S!A1:S!A3, 0)", None),
+        _make_node("S!B12", "=MATCH(1, S!C1:S!C3, 0)", None),
+    )
+
+    targets = [f"S!B{i}" for i in range(1, 13)]
+    results = evaluate_targets(graph, targets)
+    assert results["S!B1"] == 1
+    assert results["S!B2"] == 3
+    assert results["S!B3"] == 1
+    assert results["S!B4"] == 1
+    assert results["S!B5"] == 3
+    assert results["S!B6"] == 2
+    assert results["S!B7"] == XlError.NA
+    assert results["S!B8"] == XlError.NA
+    assert results["S!B9"] == 1
+    assert results["S!B10"] == 1
+    assert results["S!B11"] == 3
+    assert results["S!B12"] == 3

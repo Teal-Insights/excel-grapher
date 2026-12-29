@@ -28,6 +28,7 @@ _MODULES = (
     ("export_runtime.errors", _EXPORT_RUNTIME / "errors.py"),
     *_core_modules(include_operators_fastpath=False),
     ("core.numpy_support", _PACKAGE_ROOT / "core" / "numpy_support.py"),
+    ("export_runtime.datetime", _EXPORT_RUNTIME / "datetime.py"),
     ("export_runtime.error_funcs", _EXPORT_RUNTIME / "error_funcs.py"),
     ("export_runtime.lookup", _EXPORT_RUNTIME / "lookup.py"),
     ("export_runtime.math", _EXPORT_RUNTIME / "math.py"),

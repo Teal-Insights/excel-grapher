@@ -9,6 +9,7 @@ from typing import Any, Literal, cast
 
 import pytest
 
+from excel_grapher.core.grid import Range
 from excel_grapher.exporter.inverted_tree.excel import (
     XlError,
     as_measure,
@@ -373,6 +374,69 @@ def test_xl_approximate_lookups_isolate_types() -> None:
 
     assert xl_lookup(1.5, (1.0, "x", 2.0), ("a", "text", "b")) == "a"
     assert xl_lookup("z", (1.0, "x", 2.0), ("a", "text", "b")) == "text"
+
+
+def test_xl_approximate_lookups_skip_error_cells() -> None:
+    assert xl_match(1.0, (1.0, "#DIV/0!", 2.0), 1) == 1
+    assert xl_match(1.5, (1.0, "#DIV/0!", 2.0)) == 1
+    assert xl_match(2.0, (1.0, "#DIV/0!", 2.0), 1) == 3
+    assert xl_match(2.0, (2.0, "#DIV/0!", 1.0), -1) == 1
+    assert xl_match(1.0, (2.0, "#DIV/0!", 1.0), -1) == 3
+    with pytest.raises(XlError) as exc:
+        xl_match(1.0, ("#DIV/0!", "#N/A"), 1)
+    assert exc.value.code == "#N/A"
+
+    # Lazy Range with stored error strings and raising cells.
+    match_cells_data = {1: 1.0, 2: "#DIV/0!", 3: 2.0}
+    match_range = Range(
+        "S",
+        1,
+        1,
+        3,
+        1,
+        lambda _addr: None,
+        _coord_resolver=lambda r, _c: match_cells_data[r],
+    )
+    assert xl_match(1.0, match_range, 1) == 1
+    assert xl_match(2.0, match_range, 1) == 3
+    assert xl_match(2.0, match_range, 0) == 3
+
+    def resolve_raising_match(r: int, _c: int) -> Any:
+        if r == 2:
+            raise XlError("#DIV/0!")
+        return match_cells_data[r]
+
+    raising_match_range = Range(
+        "S", 1, 1, 3, 1, lambda _addr: None, _coord_resolver=resolve_raising_match
+    )
+    assert xl_match(1.0, raising_match_range, 1) == 1
+    assert xl_match(2.0, raising_match_range, 1) == 3
+    assert xl_match(2.0, raising_match_range, 0) == 3
+
+    vtable = ((1.0, "a"), ("#DIV/0!", "err"), (2.0, "b"))
+    assert xl_vlookup(1.0, vtable, 2, True) == "a"
+    assert xl_vlookup(2.0, vtable, 2, True) == "b"
+    assert xl_vlookup(5.0, ((1.0, "a"), (2.0, "b"), ("#DIV/0!", "err")), 2, True) == "b"
+    with pytest.raises(XlError) as exc:
+        xl_vlookup(1.0, (("#DIV/0!", "a"), ("#N/A", "b")), 2, True)
+    assert exc.value.code == "#N/A"
+
+    def resolve_vtable(r: int, c: int) -> Any:
+        if r == 2 and c == 1:
+            raise XlError("#DIV/0!")
+        return vtable[r - 1][c - 1]
+
+    vtable_range = Range("S", 1, 1, 3, 2, lambda _addr: None, _coord_resolver=resolve_vtable)
+    assert xl_vlookup(1.0, vtable_range, 2, True) == "a"
+    assert xl_vlookup(2.0, vtable_range, 2, True) == "b"
+    assert xl_vlookup(2.0, vtable_range, 2, False) == "b"
+
+    htable = ((1.0, "#DIV/0!", 2.0), ("a", "err", "b"))
+    assert xl_hlookup(1.0, htable, 2, True) == "a"
+    assert xl_hlookup(2.0, htable, 2, True) == "b"
+    with pytest.raises(XlError) as exc:
+        xl_hlookup(1.0, (("#DIV/0!", "#N/A"), ("a", "b")), 2, True)
+    assert exc.value.code == "#N/A"
 
 
 def test_xl_at_and_out_of_range() -> None:

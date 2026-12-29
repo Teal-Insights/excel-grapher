@@ -5,7 +5,7 @@ from __future__ import annotations
 import numbers
 import re
 from collections.abc import Iterable, Iterator
-from datetime import date, datetime
+from datetime import date, datetime, time
 from functools import lru_cache
 from typing import TypeVar, cast
 
@@ -17,6 +17,8 @@ from excel_grapher.core.grid.ranges import Range
 from .types import CellValue, ExcelRange, FormulaValue, XlError
 
 _EXCEL_EPOCH = datetime(1899, 12, 30)
+_EXCEL_LOTUS_CUTOFF = datetime(1900, 3, 1)
+_EXCEL_MIN_DATE = datetime(1900, 1, 1)
 T = TypeVar("T")
 
 
@@ -55,10 +57,21 @@ def as_scalar(value: object) -> Scalar:
 
 
 def datetime_to_excel_serial(value: datetime) -> float:
-    """Convert a naive datetime to an Excel day serial (1900 date system)."""
+    """Convert a `datetime` to an Excel 1900-system serial number.
+
+    Follows Excel's Lotus 1-2-3 leap-year convention: `1900-01-01` -> `1.0`,
+    `1900-02-28` -> `59.0`, `1900-03-01` -> `61.0` (serial `60` is Excel's
+    fictitious `1900-02-29`). Pre-`1900-01-01` values return strictly negative
+    serials relative to `1900-01-01` so date functions reject them with `#NUM!`.
+    Timezone info, if present, is stripped without shifting wall time.
+    """
     naive = value.replace(tzinfo=None) if value.tzinfo is not None else value
+    if naive < _EXCEL_MIN_DATE:
+        delta = naive - _EXCEL_MIN_DATE
+        return delta.days + (delta.seconds + delta.microseconds / 1_000_000) / 86_400.0
     delta = naive - _EXCEL_EPOCH
-    return delta.days + (delta.seconds + delta.microseconds / 1_000_000) / 86_400.0
+    days = delta.days - 1 if naive < _EXCEL_LOTUS_CUTOFF else delta.days
+    return days + (delta.seconds + delta.microseconds / 1_000_000) / 86_400.0
 
 
 def _try_parse_iso_date_serial(text: str) -> float | None:
@@ -72,6 +85,8 @@ def _try_parse_iso_date_serial(text: str) -> float | None:
                 parsed = parsed.replace(tzinfo=None)
         else:
             parsed = datetime.combine(date.fromisoformat(stripped), datetime.min.time())
+        if parsed < _EXCEL_MIN_DATE:
+            return None
         return datetime_to_excel_serial(parsed)
     except ValueError:
         return None
@@ -107,6 +122,14 @@ def to_number(value: FormulaValue) -> float | XlError:
         return 1.0 if value else 0.0
     if isinstance(value, (int, float)):
         return float(value)
+    if isinstance(value, datetime):
+        return datetime_to_excel_serial(value)
+    if isinstance(value, date):
+        return datetime_to_excel_serial(datetime.combine(value, datetime.min.time()))
+    if isinstance(value, time):
+        return (
+            value.hour * 3600 + value.minute * 60 + value.second + value.microsecond / 1_000_000
+        ) / 86_400.0
     if isinstance(value, str):
         number = try_coerce_string_to_float(value)
         if number is None:
@@ -203,8 +226,9 @@ def excel_casefold(value: str) -> str:
 def excel_compare_key(value: FormulaValue) -> tuple[int, float | str | bool]:
     """Return `(type_rank, key)` using Excel's number < text < logical order.
 
-    A blank (`None`) compares as the number `0`. The empty string is text.
-    Comparison never coerces across types.
+    A blank (`None`) compares as the number `0`. `date`/`datetime`/`time` values
+    compare as their Excel serial numbers. The empty string is text. Comparison
+    never coerces across types.
     """
     if value is None:
         return 0, 0.0
@@ -212,6 +236,10 @@ def excel_compare_key(value: FormulaValue) -> tuple[int, float | str | bool]:
         return 2, value
     if isinstance(value, numbers.Real):
         return 0, float(value)
+    if isinstance(value, (date, time)):
+        serial = to_number(cast(CellValue, value))
+        if not isinstance(serial, XlError):
+            return 0, serial
     if isinstance(value, str):
         return 1, excel_casefold(value)
     return 1, excel_casefold(to_string(value))
