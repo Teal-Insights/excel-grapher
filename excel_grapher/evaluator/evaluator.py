@@ -658,10 +658,9 @@ class FormulaEvaluator:
             try:
                 for index, arg_node in enumerate(node.args):
                     self._preserve_1x1_ranges = index in array_arg_indices
-                    args.append(self._evaluate_ast(arg_node))
+                    args.append(self._evaluate_function_arg(arg_node, name, index))
             finally:
                 self._preserve_1x1_ranges = prev_preserve
-            args = [self._resolve_function_arg(arg, name, index) for index, arg in enumerate(args)]
             if name not in _SKIP_ERROR_PRECHECK:
                 err = get_error(*args)
                 if err is not None:
@@ -685,6 +684,20 @@ class FormulaEvaluator:
             rng.end_col,
             self._evaluate_cell,
         )
+
+    def _evaluate_function_arg(self, node: AstNode, func_name: str, arg_index: int) -> FormulaValue:
+        """Evaluate and resolve one argument of a generic function call.
+
+        A bare cell reference in a Grid position binds as a 1x1 reference rather
+        than its value: Excel ignores text and booleans inside references
+        (`SUM(A1)` with `A1 = "2"` is 0) but coerces them as direct arguments.
+        """
+        if isinstance(node, CellRefNode) and arg_index in grid_range_arg_indices(func_name):
+            address = resolve_cell_ref(node.ref, self._formula_anchor())
+            return self._resolve_function_arg(
+                _range_from_a1(address, address), func_name, arg_index
+            )
+        return self._resolve_function_arg(self._evaluate_ast(node), func_name, arg_index)
 
     def _resolve_function_arg(
         self,

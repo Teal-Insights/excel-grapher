@@ -23,6 +23,20 @@ def _as_grid(arg: CellValue) -> Grid:
     return scalar
 
 
+def sumproduct_operand(cell: CellValue) -> float | XlError:
+    """Coerce one SUMPRODUCT array element.
+
+    Excel treats text and booleans in arrays as 0 (not `#VALUE!`); `--(cond)`
+    is the idiom that turns booleans into numbers first. `XlError` is a
+    `StrEnum`, so errors are checked before the `str` branch.
+    """
+    if isinstance(cell, XlError):
+        return cell
+    if isinstance(cell, (str, bool)):
+        return 0.0
+    return to_number(cell)
+
+
 def sumproduct_cells(*args: CellValue) -> float | XlError:
     """Return the sum of element-wise products across aligned array arguments."""
     if len(args) == 0:
@@ -37,17 +51,9 @@ def sumproduct_cells(*args: CellValue) -> float | XlError:
     for index0 in range(grids[0].size):
         product = 1.0
         for grid in grids:
-            cell = cast(CellValue, grid.at_flat(index0))
-            # Excel SUMPRODUCT treats non-numeric text as 0 (not `#VALUE!`).
-            # `XlError` is a `StrEnum` — check errors before the `str` branch.
-            if isinstance(cell, XlError):
-                return cell
-            if isinstance(cell, str):
-                number = 0.0
-            else:
-                number = to_number(cell)
-                if isinstance(number, XlError):
-                    return number
+            number = sumproduct_operand(cast(CellValue, grid.at_flat(index0)))
+            if isinstance(number, XlError):
+                return number
             product *= number
         result += product
     return result

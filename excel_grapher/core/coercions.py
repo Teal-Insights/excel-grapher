@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import numbers
 import re
 from collections.abc import Iterable, Iterator
 from datetime import date, datetime
@@ -126,11 +127,34 @@ def to_int(value: FormulaValue) -> int | XlError:
     return int(n)
 
 
-def _format_general_number(value: float | int) -> str:
+def format_general_number(value: float | int) -> str:
+    """Format a number as Excel's General format does when converting to text.
+
+    The value keeps 15 significant digits (trailing zeros trimmed). Fixed-point
+    notation is used while it fits in 20 characters (sign excluded); longer
+    values switch to scientific notation with at least two exponent digits
+    (`1E+20`, `1.2345678901E-09`).
+    """
     f = float(value)
-    if f.is_integer():
-        return str(int(f))
-    return str(f)
+    if f == 0 or f != f or f in (float("inf"), float("-inf")):
+        return "0" if f == 0 else str(f)
+    mantissa, exponent_text = f"{abs(f):.14e}".split("e")
+    exponent = int(exponent_text)
+    digits = mantissa.replace(".", "").rstrip("0") or "0"
+    if exponent >= 0:
+        if len(digits) <= exponent + 1:
+            fixed = digits + "0" * (exponent + 1 - len(digits))
+        else:
+            fixed = f"{digits[: exponent + 1]}.{digits[exponent + 1 :]}"
+    else:
+        fixed = f"0.{'0' * (-exponent - 1)}{digits}"
+    if len(fixed) <= 20:
+        text = fixed
+    else:
+        fraction = f".{digits[1:]}" if len(digits) > 1 else ""
+        sign = "+" if exponent >= 0 else "-"
+        text = f"{digits[0]}{fraction}E{sign}{abs(exponent):02d}"
+    return f"-{text}" if f < 0 else text
 
 
 def to_string(value: FormulaValue) -> str:
@@ -143,7 +167,7 @@ def to_string(value: FormulaValue) -> str:
     if isinstance(value, bool):
         return "TRUE" if value else "FALSE"
     if isinstance(value, (int, float)):
-        return _format_general_number(float(value))
+        return format_general_number(float(value))
     if isinstance(value, str):
         return value
     return str(value)
@@ -174,6 +198,23 @@ def to_bool(value: FormulaValue) -> bool | XlError:
 
 def excel_casefold(value: str) -> str:
     return value.casefold()
+
+
+def excel_compare_key(value: FormulaValue) -> tuple[int, float | str | bool]:
+    """Return `(type_rank, key)` using Excel's number < text < logical order.
+
+    A blank (`None`) compares as the number `0`. The empty string is text.
+    Comparison never coerces across types.
+    """
+    if value is None:
+        return 0, 0.0
+    if isinstance(value, bool):
+        return 2, value
+    if isinstance(value, numbers.Real):
+        return 0, float(value)
+    if isinstance(value, str):
+        return 1, excel_casefold(value)
+    return 1, excel_casefold(to_string(value))
 
 
 @lru_cache(maxsize=256)

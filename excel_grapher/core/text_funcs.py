@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import math
+from decimal import ROUND_HALF_UP, Decimal
 from typing import cast
 
-from .coercions import as_scalar, to_number, to_string, wildcard_regex
+from .coercions import as_scalar, format_general_number, to_number, to_string, wildcard_regex
 from .types import CellValue, XlError
 
 __all__ = [
@@ -91,48 +92,66 @@ def concatenate_cells(*args: CellValue) -> str | XlError:
     return "".join(parts)
 
 
+# Supported fixed `TEXT` formats: (decimal places, thousands grouping, percent).
+_FIXED_TEXT_FORMATS: dict[str, tuple[int, bool, bool]] = {
+    "0": (0, False, False),
+    "0.0": (1, False, False),
+    "0.00": (2, False, False),
+    "0.000": (3, False, False),
+    "#,##0": (0, True, False),
+    "#,##0.00": (2, True, False),
+    "0%": (0, False, True),
+    "0.0%": (1, False, True),
+    "0.00%": (2, False, True),
+}
+
+
+def _format_fixed(number: float, decimals: int, grouped: bool, percent: bool) -> str:
+    """Round like Excel (halves away from zero on the 15-digit value); no `-0`."""
+    value = Decimal(f"{number:.15g}")
+    if percent:
+        value *= 100
+    rounded = value.quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_HALF_UP)
+    if rounded == 0:
+        rounded = abs(rounded)
+    text = f"{rounded:,.{decimals}f}" if grouped else f"{rounded:.{decimals}f}"
+    return f"{text}%" if percent else text
+
+
 def text_format(value: CellValue, format_text: CellValue) -> str | XlError:
-    """Format a value as text using a format string."""
+    """Format a value as text using a format string (Excel `TEXT`).
+
+    Text and booleans pass through as text. Unsupported formats fall back to
+    Excel's General number format.
+    """
     scalar = as_scalar(value)
     if isinstance(scalar, XlError):
         return scalar
     if isinstance(format_text, XlError):
         return format_text
     fmt = to_string(format_text)
+    if isinstance(scalar, bool):
+        return to_string(scalar)
     n = to_number(cast(CellValue, scalar))
     if isinstance(n, XlError):
         return to_string(cast(CellValue, scalar))
-
-    if fmt == "0":
-        return str(int(round(n)))
-    if fmt == "0.0":
-        return f"{n:.1f}"
-    if fmt == "0.00":
-        return f"{n:.2f}"
-    if fmt == "0.000":
-        return f"{n:.3f}"
-    if fmt == "#,##0":
-        return f"{int(round(n)):,}"
-    if fmt == "#,##0.00":
-        return f"{n:,.2f}"
-    if fmt == "0%":
-        return f"{int(round(n * 100))}%"
-    if fmt == "0.0%":
-        return f"{n * 100:.1f}%"
-    if fmt == "0.00%":
-        return f"{n * 100:.2f}%"
-
-    if n == int(n):
-        return str(int(n))
-    return str(n)
+    spec = _FIXED_TEXT_FORMATS.get(fmt)
+    if spec is not None:
+        return _format_fixed(n, *spec)
+    return format_general_number(n)
 
 
 def numbervalue_parse(
     text: CellValue,
     decimal_separator: CellValue = ".",
-    group_separator: CellValue = ",",
+    group_separator: CellValue = None,
 ) -> float | XlError:
-    """Convert text to a number with explicit decimal and group separators."""
+    """Convert text to a number with explicit separators (Excel `NUMBERVALUE`).
+
+    Only the first character of each separator is used. An omitted group
+    separator defaults to `,` unless that is the decimal separator. Spaces are
+    ignored anywhere, empty text is `0`, and each trailing `%` divides by 100.
+    """
     if isinstance(text, XlError):
         return text
     if isinstance(decimal_separator, XlError):
@@ -143,52 +162,50 @@ def numbervalue_parse(
     if not isinstance(text, str):
         return to_number(text)
 
-    dec_sep = to_string(decimal_separator)
-    grp_sep = to_string(group_separator)
+    dec_sep = to_string(decimal_separator)[:1]
+    if group_separator is None:
+        grp_sep = "" if dec_sep == "," else ","
+    else:
+        grp_sep = to_string(group_separator)[:1]
     if dec_sep == "" or dec_sep == grp_sep:
         return XlError.VALUE
 
-    s = text.replace("\u00a0", " ").strip()
+    # `split()` also drops non-breaking spaces.
+    s = "".join(text.split())
     if s == "":
         return 0.0
     currency_symbols = "$€£¥"
-    while s and (s[0] in currency_symbols or s[-1] in currency_symbols):
-        s = s.lstrip(currency_symbols).rstrip(currency_symbols).strip()
-        if s == "":
-            return XlError.VALUE
+    s = s.strip(currency_symbols)
+    if s == "":
+        return XlError.VALUE
     negative = False
     if s.startswith("(") and s.endswith(")"):
         negative = True
-        s = s[1:-1].strip()
+        s = s[1:-1]
         if s == "":
             return XlError.VALUE
-    percent = False
-    if s.endswith("%"):
-        percent = True
-        s = s[:-1].strip()
-        if s == "":
-            return XlError.VALUE
+    percent_count = len(s) - len(s.rstrip("%"))
+    s = s.rstrip("%")
+    if s == "":
+        return XlError.VALUE
     sign = 1.0
     if s.startswith(("+", "-")):
         if s[0] == "-":
             sign = -1.0
-        s = s[1:].strip()
-        if s == "":
-            return XlError.VALUE
-    while s and (s[0] in currency_symbols or s[-1] in currency_symbols):
-        s = s.lstrip(currency_symbols).rstrip(currency_symbols).strip()
-        if s == "":
-            return XlError.VALUE
+        s = s[1:]
+    s = s.strip(currency_symbols)
+    if s == "" or s.count(dec_sep) > 1:
+        return XlError.VALUE
+    integer_part, _, fraction_part = s.partition(dec_sep)
+    if grp_sep and grp_sep in fraction_part:
+        return XlError.VALUE
     if grp_sep:
-        s = s.replace(grp_sep, "")
-    if dec_sep != ".":
-        s = s.replace(dec_sep, ".")
+        integer_part = integer_part.replace(grp_sep, "")
     try:
-        value = float(s)
+        value = float(f"{integer_part}.{fraction_part}" if fraction_part else integer_part)
     except ValueError:
         return XlError.VALUE
-    if percent:
-        value /= 100.0
+    value /= 100.0**percent_count
     if negative:
         value = -abs(value)
     return value * sign
@@ -273,7 +290,12 @@ def substitute_text(
 
 
 def value_from_text(text: CellValue) -> float | XlError:
-    """Convert locale-formatted text to a number (Excel VALUE)."""
+    """Convert locale-formatted text to a number (Excel VALUE).
+
+    Unlike `NUMBERVALUE`, empty or all-space text is `#VALUE!`.
+    """
+    if isinstance(text, str) and text.strip() == "":
+        return XlError.VALUE
     parsed = numbervalue_parse(text)
     if parsed is XlError.VALUE and isinstance(text, str):
         return to_number(text)

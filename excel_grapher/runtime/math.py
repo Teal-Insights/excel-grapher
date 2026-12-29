@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-import numbers
-
-from excel_grapher.core import CellValue, XlError, flatten
+from excel_grapher.core import CellValue, XlError
 from excel_grapher.core.grid import Grid
 from excel_grapher.core.math_funcs import (
     abs_number,
     average_cells,
     averageif_cells,
+    count_cells,
+    counta_cells,
     countif_cells,
     exp_number,
     large_kth,
@@ -74,19 +74,11 @@ def xl_max(*args: CellValue) -> float | XlError:
 
 
 def xl_count(*args: CellValue) -> int:
-    count = 0
-    for v in flatten(*args):
-        if isinstance(v, numbers.Real) and not isinstance(v, bool):
-            count += 1
-    return count
+    return count_cells(*args)
 
 
 def xl_counta(*args: CellValue) -> int:
-    count = 0
-    for v in flatten(*args):
-        if v is not None and v != "":
-            count += 1
-    return count
+    return counta_cells(*args)
 
 
 def xl_round(number: CellValue, num_digits: CellValue) -> float | XlError:

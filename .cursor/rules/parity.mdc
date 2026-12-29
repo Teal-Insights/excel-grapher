@@ -98,7 +98,8 @@ materialization). Bare `Grid` values are **not** unwrapped by `flatten` — use
 `_iter_arg_cells` / `Grid.wrap` for selective cell walks (decision A in #398).
 
 `AND` / `OR` walk cells via `Grid` with blank skip, first-error propagation,
-and short-circuit semantics (#397).
+and no short-circuit: like Excel, an error anywhere in the arguments wins even
+after the deciding value (#397).
 
 Behavioral parity (evaluator ↔ export ↔ Excel) is unchanged by representation
 convergence. NumPy is an optional accelerator (`excel-grapher[fast]`), not part

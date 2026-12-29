@@ -90,6 +90,15 @@ def _holds_plain_text(arr: np.ndarray, cell_types: frozenset[type] | None) -> bo
     return any(issubclass(kind, str) and not issubclass(kind, XlError) for kind in cell_types)
 
 
+def _holds_bool(arr: np.ndarray, cell_types: frozenset[type] | None) -> bool:
+    """Whether any cell is a boolean, falling back to a scan for unclassified operands."""
+    if arr.dtype == np.bool_:
+        return True
+    if cell_types is None:
+        return any(isinstance(value, (bool, np.bool_)) for value in arr.ravel())
+    return any(issubclass(kind, (bool, np.bool_)) for kind in cell_types)
+
+
 def _try_asarray_float64(arr: np.ndarray) -> np.ndarray | None:
     """Return a float64 view when every cell is a plain int or float."""
     if arr.dtype in (np.float64, np.int64, np.float32, np.int32):
@@ -567,9 +576,9 @@ def try_fastpath_concat_array(
 def try_fastpath_sumproduct(arrays: list[np.ndarray]) -> float | None:
     """Sum element-wise products when every array batch-coerces to float64.
 
-    Arrays containing plain text fall back to the reference path so SUMPRODUCT
-    can treat text as 0 (Excel). `batch_coerce_to_float64` would otherwise
-    parse numeric strings, which diverges from range-text semantics.
+    Arrays containing plain text or booleans fall back to the reference path so
+    SUMPRODUCT can treat them as 0 (Excel). `batch_coerce_to_float64` would
+    otherwise parse numeric strings and count `TRUE` as 1.
     """
     if not arrays:
         return 0.0
@@ -579,7 +588,7 @@ def try_fastpath_sumproduct(arrays: list[np.ndarray]) -> float | None:
     for arr in arrays:
         # `XlError` is a `StrEnum`; plain text must not use numeric coerce.
         cell_types = _object_cell_types(arr)
-        if _holds_plain_text(arr, cell_types):
+        if _holds_plain_text(arr, cell_types) or _holds_bool(arr, cell_types):
             return None
         batch = batch_coerce_to_float64(arr, cell_types)
         if batch is None:

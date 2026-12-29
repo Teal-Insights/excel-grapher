@@ -1635,8 +1635,12 @@ def test_exact_match_proven_misses_keep_full_index_extent() -> None:
     assert targets == {"dump!B1", "dump!B2", "dump!B3"}
 
 
-def test_exact_match_numeric_text_needle_uses_lookup_number_domain() -> None:
-    """A numeric string needle compares against number domains, not only string enums."""
+def test_exact_match_numeric_text_needle_never_certainly_hits_number_domain() -> None:
+    """Excel exact MATCH never equates text `"2018"` with the number `2018`.
+
+    No lookup cell can match, so inference keeps the sound whole-column cover
+    rather than narrowing to the number cell.
+    """
     formula = "=INDEX(dump!B1:B3,MATCH(calc!A1,dump!A1:A3,0),1)"
     env = _make_env(
         {
@@ -1647,7 +1651,7 @@ def test_exact_match_numeric_text_needle_uses_lookup_number_domain() -> None:
         }
     )
     targets = infer_dynamic_index_targets(formula, current_sheet="calc", cell_type_env=env)
-    assert targets == {"dump!B3"}
+    assert targets == {"dump!B1", "dump!B2", "dump!B3"}
 
 
 def test_exact_match_number_interval_excludes_cells_outside_needle() -> None:

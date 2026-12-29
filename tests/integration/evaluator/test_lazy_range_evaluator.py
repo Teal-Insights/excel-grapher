@@ -250,8 +250,8 @@ def test_countif_skips_error_cells_in_range() -> None:
         assert ev.evaluate(["S!B1"]) == {"S!B1": 2}
 
 
-def test_and_or_over_lazy_range_with_short_circuit_and_error() -> None:
-    """AND/OR bind lazy Range and short-circuit without evaluating trailing cells."""
+def test_and_or_over_lazy_range_propagate_any_error() -> None:
+    """AND/OR bind lazy Range; like Excel, an error anywhere in the range wins."""
     graph = _make_graph(
         _make_node("S!A1", None, True),
         _make_node("S!A2", "=1/0", None),
@@ -263,19 +263,12 @@ def test_and_or_over_lazy_range_with_short_circuit_and_error() -> None:
         _make_node("S!C3", None, True),
         _make_node("S!D1", "=OR(S!C1:S!C3)", None),
     )
-    seen: list[str] = []
-
-    def _track(address: str, _value: object) -> None:
-        seen.append(address)
-
-    with FormulaEvaluator(graph, on_cell_evaluated=_track) as ev:
+    with FormulaEvaluator(graph) as ev:
         assert ev.evaluate(["S!B1", "S!B2", "S!D1"]) == {
             "S!B1": XlError.DIV,
-            "S!B2": True,
+            "S!B2": XlError.DIV,
             "S!D1": XlError.DIV,
         }
-    assert "S!A3" not in seen
-    assert "S!C3" not in seen
 
 
 def test_and_or_skip_blanks_in_range() -> None:

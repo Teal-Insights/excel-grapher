@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-from .values import CellValue, flatten
+from excel_grapher.core import CellValue
+from excel_grapher.core.math_funcs import count_cells
 
 __all__ = ["xl_count"]
 
 
 def xl_count(*args: CellValue) -> int:
-    count = 0
-    for v in flatten(*args):
-        if isinstance(v, (int, float)) and not isinstance(v, bool):
-            count += 1
-    return count
+    """Count numbers via the shared Excel `COUNT` implementation (never raises)."""
+    return count_cells(*args)

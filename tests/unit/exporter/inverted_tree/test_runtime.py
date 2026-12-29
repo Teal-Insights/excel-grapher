@@ -292,7 +292,9 @@ def test_xl_match_exact_and_na() -> None:
 
 def test_xl_match_accepts_scalar_index_results() -> None:
     assert xl_match("Loan", "Loan", 0) == 1
-    assert xl_match(None, None, 0) == 1
+    # Excel: a blank lookup cell never matches, even for a blank lookup value.
+    with pytest.raises(XlError, match="#N/A"):
+        xl_match(None, None, 0)
     with pytest.raises(XlError, match="#N/A"):
         xl_match("Loan", None, 0)
 
@@ -366,10 +368,13 @@ def test_xl_and_or_not_scalars_and_ranges() -> None:
     assert xl_not(False) is True
     assert xl_and((True, False, True)) is False
     assert xl_or((False, False, True)) is True
-    assert xl_and((False, "#DIV/0!")) is False
-    assert xl_or((True, "#DIV/0!")) is True
+    # Excel: an error anywhere wins, even after the deciding value.
+    for args in ((False, "#DIV/0!"), ("#DIV/0!", False)):
+        with pytest.raises(XlError) as exc:
+            xl_and(args)
+        assert exc.value.code == "#DIV/0!"
     with pytest.raises(XlError) as exc:
-        xl_and(("#DIV/0!", False))
+        xl_or((True, "#DIV/0!"))
     assert exc.value.code == "#DIV/0!"
     with pytest.raises(XlError) as exc:
         xl_not("#VALUE!")

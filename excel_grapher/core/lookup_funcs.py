@@ -12,7 +12,13 @@ from __future__ import annotations
 
 from typing import cast
 
-from excel_grapher.core.coercions import as_scalar, excel_casefold, to_number
+from excel_grapher.core.coercions import (
+    as_scalar,
+    excel_casefold,
+    excel_compare_key,
+    to_number,
+    wildcard_regex,
+)
 from excel_grapher.core.grid import Grid, Range, Scalar
 from excel_grapher.core.types import CellValue, XlError
 
@@ -148,16 +154,27 @@ def _as_scalar(value: object) -> Scalar:
     return cast(Scalar, value)
 
 
+def _exact_match(lookup: object, cell: object, *, wildcards: bool) -> bool:
+    """Excel exact-match equality for lookups.
+
+    Values match only within one type (`1` never matches `"1"` or `TRUE`); text
+    compares case-insensitively and, when `wildcards` is set, honours `*`, `?`
+    and `~`. Blank and error cells never match; a blank lookup value is `0`.
+    """
+    lookup = _as_scalar(lookup)
+    cell = _as_scalar(cell)
+    if cell is None or isinstance(cell, XlError) or isinstance(lookup, XlError):
+        return False
+    if isinstance(lookup, str) and wildcards and any(ch in lookup for ch in "*?~"):
+        return (
+            isinstance(cell, str) and wildcard_regex(lookup, anchored=True).match(cell) is not None
+        )
+    return excel_compare_key(lookup) == excel_compare_key(cell)
+
+
 def _values_match(a: object, b: object) -> bool:
-    a = _as_scalar(a)
-    b = _as_scalar(b)
-    if isinstance(a, str) and isinstance(b, str):
-        return excel_casefold(a) == excel_casefold(b)
-    an = to_number(a)
-    bn = to_number(b)
-    if not isinstance(an, XlError) and not isinstance(bn, XlError):
-        return an == bn
-    return a == b
+    """Exact `MATCH` equality of lookup value `a` against cell `b` (see `_exact_match`)."""
+    return _exact_match(a, b, wildcards=True)
 
 
 def _compare_values(a: object, b: object) -> int:
@@ -255,6 +272,8 @@ def match_cells(
     if isinstance(mt, XlError):
         return mt
     match_type_int = int(mt)
+    if isinstance(lookup_value, XlError):
+        return lookup_value
     if isinstance(lookup_array, XlError):
         return lookup_array
     grid = Grid.wrap(lookup_array)
@@ -262,12 +281,14 @@ def match_cells(
         grid_wrapped = Grid.wrap([[lookup_array]])
         assert grid_wrapped is not None
         grid = grid_wrapped
+    if grid.nrows > 1 and grid.ncols > 1:
+        return XlError.NA
     if match_type_int == 0:
         for i in range(grid.size):
-            if _values_match(lookup_value, grid.at_flat(i)):
+            if _exact_match(lookup_value, grid.at_flat(i), wildcards=True):
                 return i + 1
         return XlError.NA
-    if match_type_int == 1:
+    if match_type_int > 0:
         last_match = None
         for i in range(grid.size):
             if _compare_values(grid.at_flat(i), lookup_value) <= 0:
@@ -275,15 +296,13 @@ def match_cells(
             else:
                 break
         return XlError.NA if last_match is None else last_match
-    if match_type_int == -1:
-        last_match = None
-        for i in range(grid.size):
-            if _compare_values(grid.at_flat(i), lookup_value) >= 0:
-                last_match = i + 1
-            else:
-                break
-        return XlError.NA if last_match is None else last_match
-    return XlError.VALUE
+    last_match = None
+    for i in range(grid.size):
+        if _compare_values(grid.at_flat(i), lookup_value) >= 0:
+            last_match = i + 1
+        else:
+            break
+    return XlError.NA if last_match is None else last_match
 
 
 def vlookup_cells(
@@ -293,6 +312,8 @@ def vlookup_cells(
     range_lookup: object = True,
 ) -> Scalar:
     """Excel VLOOKUP over a lazy grid or nested-list array."""
+    if isinstance(lookup_value, XlError):
+        return lookup_value
     cn = to_number(cast(CellValue, col_index_num))
     if isinstance(cn, XlError):
         return cn
@@ -307,7 +328,7 @@ def vlookup_cells(
     exact_match = not bool(range_lookup)
     if exact_match:
         for i in range(grid.nrows):
-            if _values_match(lookup_value, grid.at(i, 0)):
+            if _exact_match(lookup_value, grid.at(i, 0), wildcards=True):
                 return grid.at(i, col_index - 1)
         return XlError.NA
     last_match_idx = None
@@ -328,6 +349,8 @@ def hlookup_cells(
     range_lookup: object = True,
 ) -> Scalar:
     """Excel HLOOKUP over a lazy grid or nested-list array."""
+    if isinstance(lookup_value, XlError):
+        return lookup_value
     rn = to_number(cast(CellValue, row_index_num))
     if isinstance(rn, XlError):
         return rn
@@ -342,7 +365,7 @@ def hlookup_cells(
     exact_match = not bool(range_lookup)
     if exact_match:
         for i in range(grid.ncols):
-            if _values_match(lookup_value, grid.at(0, i)):
+            if _exact_match(lookup_value, grid.at(0, i), wildcards=True):
                 return grid.at(row_index - 1, i)
         return XlError.NA
     last_match_idx = None
@@ -356,6 +379,15 @@ def hlookup_cells(
     return grid.at(row_index - 1, last_match_idx)
 
 
+def _key_before(
+    left: tuple[int, float | str | bool], right: tuple[int, float | str | bool]
+) -> bool:
+    """Whether `left` sorts before `right` in Excel's number < text < logical order."""
+    if left[0] != right[0]:
+        return left[0] < right[0]
+    return cast(float, left[1]) < cast(float, right[1])
+
+
 def xlookup_cells(
     lookup_value: object,
     lookup_array: object,
@@ -364,7 +396,15 @@ def xlookup_cells(
     match_mode: object = 0,
     search_mode: object = 1,
 ) -> object:
-    """Excel XLOOKUP (exact match; search forward or backward)."""
+    """Excel XLOOKUP.
+
+    `match_mode` is `0` (exact), `-1` / `1` (exact, else the next smaller /
+    larger value in Excel's number < text < logical order) or `2` (wildcard).
+    `search_mode` `-1` scans last-to-first; the binary modes `2` / `-2` assume
+    sorted keys, where a forward scan finds the same match.
+    """
+    if isinstance(lookup_value, XlError):
+        return lookup_value
     mm = to_number(cast(CellValue, match_mode))
     if isinstance(mm, XlError):
         return mm
@@ -375,9 +415,9 @@ def xlookup_cells(
     mm_i = int(mm)
     sm_i = int(sm)
 
-    if mm_i != 0:
+    if mm_i not in (-1, 0, 1, 2):
         return XlError.VALUE
-    if sm_i not in (1, -1):
+    if sm_i not in (1, -1, 2, -2):
         return XlError.VALUE
 
     keys = Grid.wrap(lookup_array)
@@ -387,9 +427,25 @@ def xlookup_cells(
     if keys.size != vals.size:
         return XlError.VALUE
 
-    idxs = range(keys.size) if sm_i == 1 else range(keys.size - 1, -1, -1)
+    idxs = range(keys.size - 1, -1, -1) if sm_i == -1 else range(keys.size)
     for i in idxs:
-        if _values_match(lookup_value, keys.at_flat(i)):
+        if _exact_match(lookup_value, keys.at_flat(i), wildcards=mm_i == 2):
             return vals.at_flat(i)
+
+    if mm_i in (-1, 1):
+        target = excel_compare_key(cast(CellValue, _as_scalar(lookup_value)))
+        best: int | None = None
+        best_key: tuple[int, float | str | bool] | None = None
+        for i in idxs:
+            cell = _as_scalar(keys.at_flat(i))
+            if cell is None or isinstance(cell, XlError):
+                continue
+            key = excel_compare_key(cast(CellValue, cell))
+            smaller = _key_before(key, target) and (best_key is None or _key_before(best_key, key))
+            larger = _key_before(target, key) and (best_key is None or _key_before(key, best_key))
+            if (mm_i == -1 and smaller) or (mm_i == 1 and larger):
+                best, best_key = i, key
+        if best is not None:
+            return vals.at_flat(best)
 
     return XlError.NA if if_not_found is None else if_not_found

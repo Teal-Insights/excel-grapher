@@ -9,7 +9,10 @@ from itertools import product
 from typing import TYPE_CHECKING, Any, cast
 
 from excel_grapher.core.address_keys import CanonicalAddress, as_canonical, parse_cell_coords
-from excel_grapher.core.excel_function_meta import lookup_array_arg_indices
+from excel_grapher.core.excel_function_meta import (
+    grid_range_arg_indices,
+    lookup_array_arg_indices,
+)
 from excel_grapher.core.formula_ast import (
     AbsoluteAxis,
     AstNode,
@@ -896,8 +899,12 @@ def _emit_function(node: FunctionCallNode, ctx: EmitContext) -> str:
         return _emit_aggregate(node, _with_preserve_1x1(ctx, False))
     if name in _LOOKUP_TABLE_FUNCTIONS:
         array_indices = lookup_array_arg_indices(name)
+        table_args = grid_range_arg_indices(name)
         args = ", ".join(
-            _emit_lookup_arg(arg, _with_preserve_1x1(ctx, index in array_indices))
+            _emit_lookup_arg(
+                _as_reference_range(arg) if index in table_args else arg,
+                _with_preserve_1x1(ctx, index in array_indices),
+            )
             for index, arg in enumerate(node.args)
         )
     else:
@@ -1092,19 +1099,25 @@ def _emit_aggregate(node: FunctionCallNode, ctx: EmitContext) -> str:
             "inverted-tree runtime helper"
         )
     array_ctx = replace(ctx, array_context=True)
-    args = ", ".join(_emit_aggregate_arg(arg, array_ctx, name) for arg in node.args)
+    args = ", ".join(
+        _emit_aggregate_arg(arg, array_ctx, name, index) for index, arg in enumerate(node.args)
+    )
     ctx.use(func)
     return f"{func}({args})"
 
 
-def _emit_aggregate_arg(node: AstNode, ctx: EmitContext, function_name: str) -> str:
+def _emit_aggregate_arg(node: AstNode, ctx: EmitContext, function_name: str, arg_index: int) -> str:
     """Lower one aggregate argument.
 
     An omitted `COUNT` argument is blank, so it does not add to the count.
     Other aggregates keep the scalar lowering, where a missing argument is `0`.
+    A bare cell reference in a range position lowers as a one-cell range, since
+    Excel ignores text and booleans inside references (`SUM(A1)` with `A1 = "2"`).
     """
     if function_name == "COUNT" and isinstance(node, EmptyArgNode):
         return "None"
+    if isinstance(node, CellRefNode) and arg_index in grid_range_arg_indices(function_name):
+        return _emit_range_values(RangeNode(start_ref=node.ref, end_ref=node.ref), ctx)
     if isinstance(node, (RangeNode, WholeColumnNode, WholeRowNode)):
         return _emit_range_values(node, ctx)
     return emit_expr(node, ctx)
@@ -2063,8 +2076,20 @@ def _emit_index(node: FunctionCallNode, ctx: EmitContext) -> str:
     return f"{ctx.use('xl_index')}({table}, {row_expr}, {col_expr})"
 
 
+def _as_reference_range(node: AstNode) -> AstNode:
+    """Treat a bare cell reference as a one-cell range (a reference, not a value)."""
+    if isinstance(node, CellRefNode):
+        return RangeNode(start_ref=node.ref, end_ref=node.ref)
+    return node
+
+
 def _emit_match_array(node: AstNode, ctx: EmitContext) -> str:
-    """Emit a MATCH lookup vector that preserves Excel positions."""
+    """Emit a MATCH lookup vector that preserves Excel positions.
+
+    A one-cell reference stays a table so an error cell is skipped (`#N/A`)
+    rather than raised, as Excel does.
+    """
+    node = _as_reference_range(node)
     if isinstance(node, (RangeNode, WholeColumnNode, WholeRowNode)):
         return _emit_range_table(node, ctx)
     return emit_expr(node, ctx)
