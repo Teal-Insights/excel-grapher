@@ -7,6 +7,9 @@ import fastpyxl.utils.cell
 from . import ExcelRange, FormulaValue, XlError, to_number
 from .address_keys import parse_address
 
+EXCEL_MAX_ROW = 1_048_576
+EXCEL_MAX_COL = 16_384
+
 
 class ExcelRangeGeometry(Protocol):
     """Minimal rectangular geometry shared by core and export-runtime ranges."""
@@ -292,3 +295,64 @@ def indirect_text_to_range(
     if not _in_bounds(rng, bounds):
         return XlError.REF
     return rng
+
+
+def resize_criteria_target_range(
+    criteria_range: ExcelRangeGeometry,
+    target_range: ExcelRangeGeometry,
+    *,
+    max_row: int = EXCEL_MAX_ROW,
+    max_col: int = EXCEL_MAX_COL,
+) -> tuple[ExcelRange, ExcelRange]:
+    """Return `(effective_criteria, effective_target)` under Excel's SUMIF/AVERAGEIF rule.
+
+    Excel anchors on the top-left cell of `target_range` and resizes it to the
+    `(nrows, ncols)` shape of `criteria_range`. When the resized rectangle
+    extends past `(max_row, max_col)`, both effective ranges are clipped to the
+    in-sheet intersection because Excel skips out-of-sheet offsets rather than
+    raising `#REF!`.
+
+    Args:
+        criteria_range: Geometry of the 1st argument (`range`).
+        target_range: Geometry of the 3rd argument (`sum_range` / `average_range`).
+        max_row: Worksheet row limit (default Excel `1_048_576`).
+        max_col: Worksheet column limit (default Excel `16_384`).
+
+    Returns:
+        `(effective_criteria, effective_target)` sharing identical `(nrows, ncols)`
+        dimensions.
+
+    Raises:
+        ValueError: If `target_range`'s top-left anchor lies outside `[1..max_row]`
+            x `[1..max_col]`.
+    """
+    crit_r1, crit_r2 = sorted((criteria_range.start_row, criteria_range.end_row))
+    crit_c1, crit_c2 = sorted((criteria_range.start_col, criteria_range.end_col))
+    targ_r1 = min(target_range.start_row, target_range.end_row)
+    targ_c1 = min(target_range.start_col, target_range.end_col)
+
+    if targ_r1 < 1 or targ_c1 < 1 or targ_r1 > max_row or targ_c1 > max_col:
+        raise ValueError(
+            f"Target anchor ({targ_r1}, {targ_c1}) lies outside sheet bounds ({max_row}, {max_col})"
+        )
+
+    crit_nrows = crit_r2 - crit_r1 + 1
+    crit_ncols = crit_c2 - crit_c1 + 1
+    eff_nrows = min(crit_nrows, max_row - targ_r1 + 1)
+    eff_ncols = min(crit_ncols, max_col - targ_c1 + 1)
+
+    eff_crit = ExcelRange(
+        sheet=criteria_range.sheet,
+        start_row=crit_r1,
+        start_col=crit_c1,
+        end_row=crit_r1 + eff_nrows - 1,
+        end_col=crit_c1 + eff_ncols - 1,
+    )
+    eff_target = ExcelRange(
+        sheet=target_range.sheet,
+        start_row=targ_r1,
+        start_col=targ_c1,
+        end_row=targ_r1 + eff_nrows - 1,
+        end_col=targ_c1 + eff_ncols - 1,
+    )
+    return eff_crit, eff_target

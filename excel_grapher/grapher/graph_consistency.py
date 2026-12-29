@@ -20,13 +20,22 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-from fastpyxl.utils.cell import column_index_from_string, coordinate_from_string
+from fastpyxl.utils.cell import (
+    column_index_from_string,
+    coordinate_from_string,
+    get_column_letter,
+)
 
 from excel_grapher.core.address_keys import (
     format_key,
     format_range_key,
     normalize_key,
     parse_address,
+)
+from excel_grapher.core.addressing import (
+    EXCEL_MAX_COL,
+    EXCEL_MAX_ROW,
+    resize_criteria_target_range,
 )
 from excel_grapher.core.excel_function_names import normalize_excel_function_name
 from excel_grapher.core.formula_ast import (
@@ -46,7 +55,10 @@ from excel_grapher.core.formula_ast import (
 from excel_grapher.core.range_shorthand import (
     expand_whole_column_span_deps,
     expand_whole_row_span_deps,
+    resolve_whole_column_span,
+    resolve_whole_row_span,
 )
+from excel_grapher.core.types import ExcelRange
 from excel_grapher.grapher.dependency_provenance import DependencyCause, EdgeProvenance
 from excel_grapher.grapher.node import NodeKey
 from excel_grapher.grapher.parser import (
@@ -295,7 +307,20 @@ def _expected_formula_ref_keys(
         return set()
     anchor = node.address or key
     expected: set[NodeKey] = set()
-    for leaf, lookup in _iter_static_address_leaves(ast):
+    for leaf, lookup, criteria_pair in _iter_static_address_leaves(ast):
+        if criteria_pair is not None:
+            expected.update(
+                _keys_for_criteria_pair(
+                    graph,
+                    criteria_pair[0],
+                    criteria_pair[1],
+                    anchor=str(anchor),
+                    host_key=key,
+                    add=add,
+                )
+            )
+            continue
+        assert leaf is not None
         keys = _keys_for_address_leaf(graph, leaf, anchor=str(anchor), host_key=key, add=add)
         if lookup is not None and keys:
             keys = _lookup_table_line_keys(keys, leaf, lookup, anchor=str(anchor))
@@ -305,6 +330,7 @@ def _expected_formula_ref_keys(
 
 _LookupSelection = tuple[str, int]
 _AddressLeaf = CellRefNode | RangeNode | WholeColumnNode | WholeRowNode
+_CriteriaPair = tuple[_AddressLeaf, _AddressLeaf]
 
 
 def _lookup_table_line_keys(
@@ -346,21 +372,23 @@ def _lookup_selection(node: FunctionCallNode) -> _LookupSelection | None:
 
 def _iter_static_address_leaves(
     node: AstNode, *, dynamic_mask: bool = False
-) -> Iterator[tuple[_AddressLeaf, _LookupSelection | None]]:
+) -> Iterator[tuple[_AddressLeaf | None, _LookupSelection | None, _CriteriaPair | None]]:
     """Yield address leaves extraction would record as static formula refs.
 
     CellRefs inside OFFSET/INDIRECT/dynamic INDEX still count (argument
     refs). Range and whole-column/row leaves inside those calls are masked,
     matching builder extraction. A leaf that is the table of a literal-index
-    H/VLOOKUP is paired with its `(name, index)` selection.
+    H/VLOOKUP is paired with its `(name, index)` selection. Three-argument
+    SUMIF/AVERAGEIF calls with static worksheet references yield a
+    `CriteriaPair` so target resizing matches builder extraction.
     """
     match node:
         case CellRefNode():
-            yield node, None
+            yield node, None, None
         case RangeNode() | WholeColumnNode() | WholeRowNode() if dynamic_mask:
             return
         case RangeNode() | WholeColumnNode() | WholeRowNode():
-            yield node, None
+            yield node, None, None
         case BinaryOpNode(left=left, right=right):
             yield from _iter_static_address_leaves(left, dynamic_mask=dynamic_mask)
             yield from _iter_static_address_leaves(right, dynamic_mask=dynamic_mask)
@@ -368,6 +396,17 @@ def _iter_static_address_leaves(
             yield from _iter_static_address_leaves(operand, dynamic_mask=dynamic_mask)
         case FunctionCallNode(args=args):
             nested = dynamic_mask or _masks_static_ranges(node)
+            name = normalize_excel_function_name(node.name)
+            if (
+                not nested
+                and name in {"SUMIF", "AVERAGEIF"}
+                and len(args) == 3
+                and isinstance(args[0], CellRefNode | RangeNode | WholeColumnNode | WholeRowNode)
+                and isinstance(args[2], CellRefNode | RangeNode | WholeColumnNode | WholeRowNode)
+            ):
+                yield None, None, (args[0], args[2])
+                yield from _iter_static_address_leaves(args[1], dynamic_mask=nested)
+                return
             lookup = _lookup_selection(node)
             for i, arg in enumerate(args):
                 if (
@@ -376,7 +415,7 @@ def _iter_static_address_leaves(
                     and not nested
                     and isinstance(arg, RangeNode | WholeColumnNode | WholeRowNode)
                 ):
-                    yield arg, lookup
+                    yield arg, lookup, None
                     continue
                 yield from _iter_static_address_leaves(arg, dynamic_mask=nested)
         case _:
@@ -420,6 +459,115 @@ def _is_numeric_literal(node: AstNode) -> bool:
             return _is_numeric_literal(operand)
         case _:
             return False
+
+
+def _leaf_geometry(
+    graph: DependencyGraph,
+    leaf: _AddressLeaf,
+    *,
+    anchor: str,
+    is_criteria: bool,
+) -> ExcelRange | None:
+    """Resolve a static AST leaf to `ExcelRange`, or `None` if unresolvable."""
+    match leaf:
+        case CellRefNode():
+            resolved = normalize_key(resolve_cell_ref(leaf, anchor))
+            sheet, a1 = parse_address(resolved)
+            col_s, row = coordinate_from_string(a1)
+            col = column_index_from_string(col_s)
+            return ExcelRange(sheet, int(row), col, int(row), col)
+        case RangeNode():
+            start = normalize_key(resolve_cell_ref(leaf.start_ref, anchor))
+            end = normalize_key(resolve_cell_ref(leaf.end_ref, anchor))
+            s1, a1 = parse_address(start)
+            s2, a2 = parse_address(end)
+            if s1 != s2:
+                return None
+            c1_s, r1 = coordinate_from_string(a1)
+            c2_s, r2 = coordinate_from_string(a2)
+            c1, c2 = column_index_from_string(c1_s), column_index_from_string(c2_s)
+            return ExcelRange(
+                s1, min(int(r1), int(r2)), min(c1, c2), max(int(r1), int(r2)), max(c1, c2)
+            )
+        case WholeColumnNode():
+            sheet, start_letter, end_letter = resolve_whole_column_ref(leaf, anchor)
+            bounds = graph.sheet_bounds
+            if bounds and sheet in bounds:
+                return resolve_whole_column_span(sheet, start_letter, end_letter, bounds)
+            if is_criteria:
+                return None
+            c1 = column_index_from_string(start_letter.upper())
+            c2 = column_index_from_string(end_letter.upper())
+            return ExcelRange(sheet, 1, min(c1, c2), EXCEL_MAX_ROW, max(c1, c2))
+        case WholeRowNode():
+            sheet, start_row, end_row = resolve_whole_row_ref(leaf, anchor)
+            bounds = graph.sheet_bounds
+            if bounds and sheet in bounds:
+                return resolve_whole_row_span(sheet, start_row, end_row, bounds)
+            if is_criteria:
+                return None
+            return ExcelRange(
+                sheet, min(start_row, end_row), 1, max(start_row, end_row), EXCEL_MAX_COL
+            )
+
+
+def _expand_excel_range_keys(
+    rng: ExcelRange,
+    *,
+    host_key: NodeKey,
+    add: Callable[[GraphConsistencyIssue], None],
+) -> set[NodeKey]:
+    try:
+        pairs = expand_range(
+            sheet=rng.sheet,
+            start_col=get_column_letter(rng.start_col),
+            start_row=rng.start_row,
+            end_col=get_column_letter(rng.end_col),
+            end_row=rng.end_row,
+            max_cells=DEFAULT_MAX_RANGE_CELLS,
+        )
+    except ValueError as exc:
+        add(
+            GraphConsistencyIssue(
+                kind=GraphConsistencyKind.range_too_large,
+                node=host_key,
+                from_key=host_key,
+                message=f"{host_key} range exceeds expansion budget: {exc}",
+            )
+        )
+        return set()
+    return {format_key(sheet, a1) for sheet, a1 in pairs}
+
+
+def _keys_for_criteria_pair(
+    graph: DependencyGraph,
+    crit_leaf: _AddressLeaf,
+    target_leaf: _AddressLeaf,
+    *,
+    anchor: str,
+    host_key: NodeKey,
+    add: Callable[[GraphConsistencyIssue], None],
+) -> set[NodeKey]:
+    """Resolve static `(criteria_range, sum/average_range)` with top-left resizing."""
+    try:
+        crit_geom = _leaf_geometry(graph, crit_leaf, anchor=anchor, is_criteria=True)
+        target_geom = _leaf_geometry(graph, target_leaf, anchor=anchor, is_criteria=False)
+    except ValueError:
+        crit_geom = None
+        target_geom = None
+    if crit_geom is None or target_geom is None:
+        return _keys_for_address_leaf(
+            graph, crit_leaf, anchor=anchor, host_key=host_key, add=add
+        ) | _keys_for_address_leaf(graph, target_leaf, anchor=anchor, host_key=host_key, add=add)
+    try:
+        eff_crit, eff_target = resize_criteria_target_range(crit_geom, target_geom)
+    except ValueError:
+        return _keys_for_address_leaf(
+            graph, crit_leaf, anchor=anchor, host_key=host_key, add=add
+        ) | _keys_for_address_leaf(graph, target_leaf, anchor=anchor, host_key=host_key, add=add)
+    return _expand_excel_range_keys(
+        eff_crit, host_key=host_key, add=add
+    ) | _expand_excel_range_keys(eff_target, host_key=host_key, add=add)
 
 
 def _keys_for_address_leaf(

@@ -60,6 +60,7 @@ from excel_grapher.exporter.inverted_tree.deps import (
     offset_cell_destination,
     offset_index_destination,
     range_ref_label,
+    resolve_criteria_if_ranges,
     resolve_offset_column_span,
     resolve_offset_destination_series,
     resolve_positional_range,
@@ -887,8 +888,8 @@ def _emit_function(node: FunctionCallNode, ctx: EmitContext) -> str:
         return "True"
     if name == "FALSE":
         return "False"
-    if name == "SUMIF":
-        return _emit_sumif(node, _with_preserve_1x1(ctx, False))
+    if name in {"SUMIF", "AVERAGEIF"}:
+        return _emit_criteria_if(node, _with_preserve_1x1(ctx, False), func_name=name)
     if name == "SUMIFS":
         return _emit_sumifs(node, _with_preserve_1x1(ctx, False))
     if name in _RANGE_REDUCE_FUNCTIONS:
@@ -1109,34 +1110,32 @@ def _emit_aggregate_arg(node: AstNode, ctx: EmitContext, function_name: str) -> 
     return emit_expr(node, ctx)
 
 
-def _emit_sumif(node: FunctionCallNode, ctx: EmitContext) -> str:
-    """Emit `SUMIF(range, criteria, [sum_range])` with rows kept paired.
+def _emit_criteria_if(node: FunctionCallNode, ctx: EmitContext, *, func_name: str) -> str:
+    """Emit `SUMIF` / `AVERAGEIF` with Excel top-left-anchor target resizing.
 
     Both ranges lower as shape-preserving lazy ranges (`view(...)` or
     `lazy_table(...)`), keeping declared and empty blank cells as `None` so
-    `(row, col)` positions stay paired. A `sum_range` whose shape differs from
-    `range` fails closed: Excel would resize it from its top-left cell, which
-    changes the formula's precedents.
+    `(row, col)` positions stay paired. When a 3rd argument has a different
+    shape from `range`, `resolve_criteria_if_ranges` resizes it from its
+    top-left cell to match `range` (matching extraction and the evaluator).
     """
-    if len(node.args) not in (2, 3):
-        raise _host_export_error(ctx, f"SUMIF takes 2 or 3 arguments, got {len(node.args)}")
-    criteria_range = node.args[0]
-    range_shape, range_addresses = _criteria_range_shape(criteria_range, ctx, "SUMIF")
+    eff_crit, eff_target = resolve_criteria_if_ranges(
+        node,
+        ctx.host_cell,
+        ctx.graph,
+        func_name=func_name,
+        host_series_id=ctx.host.series_id,
+    )
+    crit_addresses = _validate_criteria_range(eff_crit, ctx, func_name)
     args = [
-        _emit_criteria_range(criteria_range, ctx, addresses=range_addresses),
+        _emit_criteria_range(eff_crit, ctx, addresses=crit_addresses),
         emit_expr(node.args[1], ctx),
     ]
-    if len(node.args) == 3:
-        sum_range = node.args[2]
-        sum_shape, sum_addresses = _criteria_range_shape(sum_range, ctx, "SUMIF")
-        if sum_shape != range_shape:
-            raise _host_export_error(
-                ctx,
-                f"SUMIF sum_range shape {sum_shape} differs from range shape {range_shape}; "
-                "Excel's sum_range resizing is not supported",
-            )
-        args.append(_emit_criteria_range(sum_range, ctx, addresses=sum_addresses))
-    return f"{ctx.use('xl_sumif')}({', '.join(args)})"
+    if eff_target is not None:
+        target_addresses = _validate_criteria_range(eff_target, ctx, func_name)
+        args.append(_emit_criteria_range(eff_target, ctx, addresses=target_addresses))
+    helper = f"xl_{func_name.lower()}"
+    return f"{ctx.use(helper)}({', '.join(args)})"
 
 
 def _emit_sumifs(node: FunctionCallNode, ctx: EmitContext) -> str:
@@ -1193,24 +1192,6 @@ def _validate_criteria_range(
     if len({parse_cell_coords(a)[0] for a in addresses}) != 1:
         raise _host_export_error(ctx, f"{func_name} does not support multi-sheet ranges")
     return addresses
-
-
-def _criteria_range_shape(
-    node: AstNode, ctx: EmitContext, func_name: str
-) -> tuple[tuple[int, int], list[CanonicalAddress] | None]:
-    """Return `((rows, columns), expanded_addresses)` for a criteria-function range."""
-    addresses = _validate_criteria_range(node, ctx, func_name)
-    if isinstance(node, CellRefNode):
-        return ((1, 1), None)
-    if isinstance(node, RangeNode):
-        start = resolve_cell_ref(node.start_ref, ctx.host_cell)
-        end = resolve_cell_ref(node.end_ref, ctx.host_cell)
-        _sheet1, row1, col1 = parse_cell_coords(start)
-        _sheet2, row2, col2 = parse_cell_coords(end)
-        return ((abs(row2 - row1) + 1, abs(col2 - col1) + 1), None)
-    assert addresses is not None
-    coords = [parse_cell_coords(a) for a in addresses]
-    return ((len({row for _s, row, _c in coords}), len({col for _s, _r, col in coords})), addresses)
 
 
 def _emit_criteria_range(

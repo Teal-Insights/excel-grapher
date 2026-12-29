@@ -757,11 +757,11 @@ def test_averageif_is_not_rewritten_as_array_if(tmp_path: Path) -> None:
         series_entry("src", "Inputs!A1:A2", layout="series", direction="input", label_column="Z"),
         series_entry("out", "Outputs!Z1", layout="scalar", direction="output"),
     )
-    with pytest.raises(
-        InvertedTreeExportError,
-        match=r"bare range in value position|no inverted-tree runtime helper",
-    ):
-        generate_inverted(workbook, document)
+    modules = generate_inverted(workbook, document)
+    assert "xl_averageif(" in modules["internals.py"]
+    assert "xl_if(" not in modules["internals.py"]
+    pkg = load_package(modules, tmp_path)
+    assert invoke_public_compute(pkg, pkg.compute_out, {"src": pkg.data.SRC}) == pytest.approx(2.0)
 
 
 @pytest.mark.parametrize("outer", ["AVERAGE", "MAX"])

@@ -17,6 +17,11 @@ from excel_grapher.core.address_keys import (
     quoted_sheet_prefix_regex,
     unescape_formula_sheet_name,
 )
+from excel_grapher.core.addressing import (
+    EXCEL_MAX_COL,
+    EXCEL_MAX_ROW,
+    resize_criteria_target_range,
+)
 from excel_grapher.core.excel_function_meta import ref_only_function_names
 from excel_grapher.core.excel_function_names import excel_function_call_prefixes
 from excel_grapher.core.formula_normalization import (
@@ -29,7 +34,10 @@ from excel_grapher.core.range_shorthand import (
     SheetBounds,
     expand_whole_column_span_deps,
     expand_whole_row_span_deps,
+    resolve_whole_column_span,
+    resolve_whole_row_span,
 )
+from excel_grapher.core.types import ExcelRange
 
 from .guard import And, Arith, Compare, GuardExpr, Literal, Neg, Not, Or, RangeRef, intern_guard
 from .guard import CellRef as GuardCellRef
@@ -994,6 +1002,7 @@ def _split_function_args(inner: str) -> list[str] | None:
 
 
 _LOOKUP_LINE_FN_NAMES = frozenset({"HLOOKUP", "VLOOKUP"})
+_CRITERIA_RESIZE_FN_NAMES = frozenset({"SUMIF", "AVERAGEIF"})
 _POSITIVE_NUMBER_LITERAL_RE = re.compile(r"^\+?(?:\d+(?:\.\d*)?|\.\d+)$")
 
 
@@ -1083,6 +1092,174 @@ def lookup_table_arg_spans(formula: str) -> dict[tuple[int, int], tuple[str, int
         if index < 1:
             continue
         out[arg_spans[1]] = (fn, index)
+    return out
+
+
+def _parse_static_criteria_ref_geometry(
+    token: str,
+    *,
+    current_sheet: str,
+    is_criteria: bool,
+    sheet_bounds: SheetBounds | None,
+    ensure_sheet_bounds: Callable[[str], None] | None,
+    named_ranges: dict[str, tuple[str, str]],
+    named_range_ranges: dict[str, tuple[str, str, str]] | None,
+) -> tuple[ExcelRange, bool] | None:
+    """Parse one static worksheet ref token into `(ExcelRange, is_whole_axis)`."""
+    tok = token.strip()
+    if not tok:
+        return None
+
+    # Both-endpoint sheet-qualified ranges (`Sheet!A1:Sheet!A4` or quoted).
+    for pattern, quoted in (
+        (_RANGE_QUOTED_BOTH_ENDPOINTS_RE, True),
+        (_RANGE_UNQUOTED_BOTH_ENDPOINTS_RE, False),
+    ):
+        m = pattern.fullmatch(tok)
+        if m:
+            sheet = _sheet_from_quoted_group(m) if quoted else m.group("sheet")
+            c1 = fastpyxl.utils.cell.column_index_from_string(m.group("c1"))
+            c2 = fastpyxl.utils.cell.column_index_from_string(m.group("c2"))
+            r1, r2 = int(m.group("r1")), int(m.group("r2"))
+            return (
+                ExcelRange(sheet, min(r1, r2), min(c1, c2), max(r1, r2), max(c1, c2)),
+                False,
+            )
+
+    parsed = _parse_ref_or_range_token(
+        tok,
+        current_sheet=current_sheet,
+        named_ranges=named_ranges,
+        named_range_ranges=named_range_ranges,
+    )
+    if parsed is not None:
+        start_ref, end_ref = parsed
+        start_sheet = start_ref.sheet if start_ref.sheet is not None else current_sheet
+        end_sheet = end_ref.sheet if end_ref.sheet is not None else start_sheet
+        if start_sheet != end_sheet:
+            return None
+        c1 = fastpyxl.utils.cell.column_index_from_string(start_ref.column)
+        c2 = fastpyxl.utils.cell.column_index_from_string(end_ref.column)
+        r1, r2 = start_ref.row, end_ref.row
+        return (
+            ExcelRange(start_sheet, min(r1, r2), min(c1, c2), max(r1, r2), max(c1, c2)),
+            False,
+        )
+
+    # Whole-column shorthand (`A:A`, `Sheet!A:B`, `'My Sheet'!$A:$B`).
+    for pattern, kind in (
+        (_RANGE_WHOLE_COL_QUOTED_RE, "quoted"),
+        (_RANGE_WHOLE_COL_UNQUOTED_RE, "unquoted"),
+        (_RANGE_WHOLE_COL_LOCAL_RE, "local"),
+    ):
+        m = pattern.fullmatch(tok)
+        if m:
+            if kind == "quoted":
+                sheet = _sheet_from_quoted_group(m)
+            elif kind == "unquoted":
+                sheet = m.group("sheet")
+            else:
+                sheet = current_sheet
+            c1_s, c2_s = m.group("c1").upper(), m.group("c2").upper()
+            if is_criteria:
+                if ensure_sheet_bounds is not None:
+                    ensure_sheet_bounds(sheet)
+                if sheet_bounds is None or sheet not in sheet_bounds:
+                    return None
+                return resolve_whole_column_span(sheet, c1_s, c2_s, sheet_bounds), True
+            if sheet_bounds is not None and sheet in sheet_bounds:
+                return resolve_whole_column_span(sheet, c1_s, c2_s, sheet_bounds), True
+            c1 = fastpyxl.utils.cell.column_index_from_string(c1_s)
+            c2 = fastpyxl.utils.cell.column_index_from_string(c2_s)
+            return ExcelRange(sheet, 1, min(c1, c2), EXCEL_MAX_ROW, max(c1, c2)), True
+
+    # Whole-row shorthand (`1:1`, `Sheet!2:4`, `'My Sheet'!$2:$4`).
+    for pattern, kind in (
+        (_RANGE_WHOLE_ROW_QUOTED_RE, "quoted"),
+        (_RANGE_WHOLE_ROW_UNQUOTED_RE, "unquoted"),
+        (_RANGE_WHOLE_ROW_LOCAL_RE, "local"),
+    ):
+        m = pattern.fullmatch(tok)
+        if m:
+            if kind == "quoted":
+                sheet = _sheet_from_quoted_group(m)
+            elif kind == "unquoted":
+                sheet = m.group("sheet")
+            else:
+                sheet = current_sheet
+            r1, r2 = int(m.group("r1")), int(m.group("r2"))
+            if is_criteria:
+                if ensure_sheet_bounds is not None:
+                    ensure_sheet_bounds(sheet)
+                if sheet_bounds is None or sheet not in sheet_bounds:
+                    return None
+                return resolve_whole_row_span(sheet, r1, r2, sheet_bounds), True
+            if sheet_bounds is not None and sheet in sheet_bounds:
+                return resolve_whole_row_span(sheet, r1, r2, sheet_bounds), True
+            return ExcelRange(sheet, min(r1, r2), 1, max(r1, r2), EXCEL_MAX_COL), True
+
+    return None
+
+
+def criteria_resized_ranges(
+    formula: str,
+    *,
+    current_sheet: str,
+    sheet_bounds: SheetBounds | None = None,
+    ensure_sheet_bounds: Callable[[str], None] | None = None,
+    named_ranges: dict[str, tuple[str, str]] | None = None,
+    named_range_ranges: dict[str, tuple[str, str, str]] | None = None,
+) -> list[tuple[tuple[int, int], ExcelRange]]:
+    """Return `(span, effective_range)` overrides for resized `SUMIF`/`AVERAGEIF` args.
+
+    Only 3-argument `SUMIF` / `AVERAGEIF` calls whose 1st and 3rd arguments are
+    static worksheet references are inspected. Calls whose effective target
+    matches the syntactic 3rd argument (and needs no boundary clipping) emit no
+    overrides so existing extraction and provenance stay unchanged.
+    """
+    nr = named_ranges or {}
+    out: list[tuple[tuple[int, int], ExcelRange]] = []
+    for _fn, inner, (_call_start, call_end) in _find_function_calls_with_spans(
+        formula, _CRITERIA_RESIZE_FN_NAMES, include_nested=True
+    ):
+        inner_end = call_end - 1
+        inner_start = inner_end - len(inner)
+        arg_spans = _top_level_arg_spans(formula, inner_start, inner_end)
+        if arg_spans is None or len(arg_spans) != 3:
+            continue
+        arg0_span, _arg1_span, arg2_span = arg_spans
+        crit_parsed = _parse_static_criteria_ref_geometry(
+            formula[arg0_span[0] : arg0_span[1]],
+            current_sheet=current_sheet,
+            is_criteria=True,
+            sheet_bounds=sheet_bounds,
+            ensure_sheet_bounds=ensure_sheet_bounds,
+            named_ranges=nr,
+            named_range_ranges=named_range_ranges,
+        )
+        if crit_parsed is None:
+            continue
+        target_parsed = _parse_static_criteria_ref_geometry(
+            formula[arg2_span[0] : arg2_span[1]],
+            current_sheet=current_sheet,
+            is_criteria=False,
+            sheet_bounds=sheet_bounds,
+            ensure_sheet_bounds=ensure_sheet_bounds,
+            named_ranges=nr,
+            named_range_ranges=named_range_ranges,
+        )
+        if target_parsed is None:
+            continue
+        crit_geom, _crit_whole = crit_parsed
+        target_geom, target_whole = target_parsed
+        try:
+            eff_crit, eff_target = resize_criteria_target_range(crit_geom, target_geom)
+        except ValueError:
+            continue
+        if eff_crit != crit_geom:
+            out.append((arg0_span, eff_crit))
+        if eff_target != target_geom or target_whole:
+            out.append((arg2_span, eff_target))
     return out
 
 

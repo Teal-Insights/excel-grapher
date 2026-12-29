@@ -20,6 +20,7 @@ from excel_grapher.core.address_keys import (
 from excel_grapher.core.addressing import (
     index_excel_range,
     indirect_text_to_range,
+    resize_criteria_target_range,
     split_sheet_qualified_address,
 )
 from excel_grapher.core.excel_function_meta import (
@@ -639,6 +640,8 @@ class FormulaEvaluator:
                 return self._eval_columns(node.args)
             if name == "INDEX":
                 return self._eval_index(node.args)
+            if name in {"SUMIF", "AVERAGEIF"}:
+                return self._eval_criteria_if(node.args, func_name=name)
             if name == "TRUE":
                 return True
             if name == "FALSE":
@@ -1016,6 +1019,51 @@ class FormulaEvaluator:
         if isinstance(ref, XlError):
             return ref
         return xl_columns(ref)
+
+    def _eval_criteria_if(self, args: Sequence[AstNode], *, func_name: str) -> FormulaValue:
+        """Evaluate `SUMIF` or `AVERAGEIF` with Excel top-left-anchor target resizing.
+
+        Static worksheet references in arg 0 and arg 2 resize the target from its
+        top-left cell to arg 0's `(nrows, ncols)` shape (clipped to Excel sheet
+        bounds). Dynamic reference expressions (e.g. `OFFSET`/`INDIRECT`/`INDEX`)
+        work when shapes match and fall through to fail closed when mismatched,
+        matching static extraction.
+        """
+        if len(args) not in (2, 3):
+            return XlError.VALUE
+
+        prev_preserve = self._preserve_1x1_ranges
+        self._preserve_1x1_ranges = False
+        try:
+            criteria = self._resolve_function_arg(self._evaluate_ast(args[1]), func_name, 1)
+        finally:
+            self._preserve_1x1_ranges = prev_preserve
+        if isinstance(criteria, XlError):
+            return criteria
+
+        crit_ref = self._range_from_ref_node(args[0])
+        if isinstance(crit_ref, XlError):
+            return crit_ref
+
+        fn = FUNCTIONS[func_name]
+        if len(args) == 2 or isinstance(args[2], EmptyArgNode):
+            return fn(cast(CellValue, self._as_lazy_range(crit_ref)), cast(CellValue, criteria))
+
+        target_ref = self._range_from_ref_node(args[2])
+        if isinstance(target_ref, XlError):
+            return target_ref
+
+        static_refs = (CellRefNode, RangeNode, WholeColumnNode, WholeRowNode)
+        if isinstance(args[0], static_refs) and isinstance(args[2], static_refs):
+            eff_crit, eff_target = resize_criteria_target_range(crit_ref, target_ref)
+        else:
+            eff_crit, eff_target = crit_ref, target_ref
+
+        return fn(
+            cast(CellValue, self._as_lazy_range(eff_crit)),
+            cast(CellValue, criteria),
+            cast(CellValue, self._as_lazy_range(eff_target)),
+        )
 
     def _eval_index(self, args: Sequence[AstNode]) -> FormulaValue:
         """Evaluate INDEX for reference bases and computed value arrays.

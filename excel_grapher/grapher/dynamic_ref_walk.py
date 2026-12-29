@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterable
 
+import fastpyxl.utils.cell
+
 from excel_grapher.core.address_keys import CellKey, parse_address
 from excel_grapher.core.cell_types import CellType, CellTypeEnvDict
 from excel_grapher.core.formula_ast import AstNode, parse_preserving_axes_optional
@@ -18,6 +20,7 @@ from excel_grapher.core.formula_normalization import NamedRangeReplacementState
 from .parser import (
     FormulaNormalizer,
     _find_function_calls_with_spans,
+    criteria_resized_ranges,
     expand_range,
     format_key,
     mask_ref_only_function_calls,
@@ -81,6 +84,24 @@ class DynamicRefWalkContext:
         masked = mask_ref_only_function_calls(masked)
         norm = self._normalizer.normalize(masked, sheet_of_cell)
         out: set[str] = set()
+        resized_criteria = criteria_resized_ranges(
+            norm,
+            current_sheet=sheet_of_cell,
+            named_ranges=self._named_ranges,
+            named_range_ranges=self._named_range_ranges,
+        )
+        if resized_criteria:
+            norm = mask_spans(norm, [span for span, _rng in resized_criteria])
+            for _span, eff_rng in resized_criteria:
+                for dep_sheet, dep_a1 in expand_range(
+                    sheet=eff_rng.sheet,
+                    start_col=fastpyxl.utils.cell.get_column_letter(eff_rng.start_col),
+                    start_row=eff_rng.start_row,
+                    end_col=fastpyxl.utils.cell.get_column_letter(eff_rng.end_col),
+                    end_row=eff_rng.end_row,
+                    max_cells=self._max_range_cells,
+                ):
+                    out.add(format_key(dep_sheet, dep_a1))
         for ref in parse_standalone_cell_refs(norm):
             sh = ref.sheet if ref.sheet is not None else sheet_of_cell
             out.add(format_key(sh, f"{ref.column}{ref.row}"))

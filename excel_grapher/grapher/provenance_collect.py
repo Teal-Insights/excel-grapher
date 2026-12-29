@@ -30,6 +30,7 @@ from .parser import (
     FormulaNormalizer,
     _find_function_calls_with_spans,
     _split_function_args,
+    criteria_resized_ranges,
     expand_range,
     expand_range_ref,
     format_key,
@@ -364,6 +365,26 @@ def _flat_provenance_one_string(
         bounds = (
             sheet_bounds if sheet_bounds is not None else _sheet_bounds_from_workbook(wb_formulas)
         )
+        resized_criteria = criteria_resized_ranges(
+            masked,
+            current_sheet=current_sheet,
+            sheet_bounds=bounds,
+            named_ranges=named_ranges,
+            named_range_ranges=named_range_ranges,
+        )
+        if resized_criteria:
+            masked = mask_spans(masked, [span for span, _rng in resized_criteria])
+            for _span, eff_rng in resized_criteria:
+                for dep_sheet, dep_a1 in expand_range(
+                    sheet=eff_rng.sheet,
+                    start_col=fastpyxl.utils.cell.get_column_letter(eff_rng.start_col),
+                    start_row=eff_rng.start_row,
+                    end_col=fastpyxl.utils.cell.get_column_letter(eff_rng.end_col),
+                    end_row=eff_rng.end_row,
+                    max_cells=max_range_cells,
+                ):
+                    k = format_key(dep_sheet, dep_a1)
+                    _merge_into(acc, k, EdgeProvenance(causes=DependencyCause.static_range))
         for start, end, _span in parse_range_refs_with_spans(masked):
             for dep_sheet, dep_a1 in expand_range_ref(
                 start=start,

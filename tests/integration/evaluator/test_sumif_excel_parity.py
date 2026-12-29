@@ -63,3 +63,42 @@ def test_sumif_excel_parity_errors_and_non_numbers(tmp_path: Path) -> None:
         targets=("S!C1", "S!C2", "S!C3", "S!C4", "S!C5", "S!C6"),
         workbook_stem="sumif_errors",
     )
+
+
+@pytest.mark.slow
+def test_sumif_excel_parity_top_left_anchor_resizing(tmp_path: Path) -> None:
+    """SUMIF resizes mismatched sum_range from top-left and clips at sheet edges (#1113)."""
+    assert_evaluator_matches_live_excel(
+        tmp_path=tmp_path,
+        sheet="S",
+        cells=(
+            LiveExcelCell("A1", value=1),
+            LiveExcelCell("A2", value=2),
+            LiveExcelCell("A3", value=3),
+            LiveExcelCell("A4", value=4),
+            LiveExcelCell("B1", value=10),
+            LiveExcelCell("B2", value=20),
+            LiveExcelCell("B3", value=30),
+            LiveExcelCell("B4", value=40),
+            LiveExcelCell("B5", formula="=1/0"),
+            LiveExcelCell("C1", formula="=1/0"),
+            LiveExcelCell("B1048575", value=100),
+            LiveExcelCell("B1048576", value=200),
+            LiveExcelCell("E1", value=1),
+            LiveExcelCell("F1", value=2),
+            LiveExcelCell("G1", value=3),
+            LiveExcelCell("H1", value=4),
+            LiveExcelCell("XFC1", value=50),
+            LiveExcelCell("XFD1", value=60),
+            LiveExcelCell("J1", formula='=SUMIF(A1:A4,">1",B1)'),
+            LiveExcelCell("J2", formula='=SUMIF(A1:A4,">1",B1:B2)'),
+            LiveExcelCell("J3", formula='=SUMIF(A1:A2,">0",B1:B5)'),
+            LiveExcelCell("J4", formula='=SUMIF(A1:A4,">0",B1:C1)'),
+            LiveExcelCell("J5", formula='=SUMIF(A1:A4,">0",B1048575)'),
+            LiveExcelCell("J6", formula='=SUMIF(A1:A4,">2",B1048575)'),
+            LiveExcelCell("J7", formula='=SUMIF(E1:H1,">0",XFC1)'),
+            LiveExcelCell("J8", formula='=SUMIF(A1:A4,">1",B:B)'),
+        ),
+        targets=("S!J1", "S!J2", "S!J3", "S!J4", "S!J5", "S!J6", "S!J7", "S!J8"),
+        workbook_stem="sumif_resize",
+    )
