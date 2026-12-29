@@ -1,0 +1,82 @@
+"""Exact and nearest matching in lookups follow Excel's type-aware rules.
+
+Expectations were probed against live Excel: exact matches never cross types
+(`1` does not match `"1"`), blank cells never match while a blank lookup value
+acts as `0`, text lookups honour `*` / `?` / `~` wildcards, and XLOOKUP's
+next-smaller / next-larger modes order values as number < text < logical.
+"""
+
+from __future__ import annotations
+
+from excel_grapher.core import XlError
+from excel_grapher.core.lookup_funcs import (
+    hlookup_cells,
+    match_cells,
+    vlookup_cells,
+    xlookup_cells,
+)
+from excel_grapher.core.math_funcs import rank_number
+
+_MIXED = [[0.0], [None], [True], ["1"], [1.0], ["abc"], [2.0]]
+
+
+def test_exact_match_does_not_cross_types() -> None:
+    assert match_cells(1.0, _MIXED, 0) == 5
+    assert match_cells("1", _MIXED, 0) == 4
+    assert match_cells(True, _MIXED, 0) == 3
+    assert match_cells(False, _MIXED, 0) == XlError.NA
+
+
+def test_blank_cells_never_match_but_blank_lookup_is_zero() -> None:
+    assert match_cells(0.0, _MIXED[1:], 0) == XlError.NA
+    assert match_cells(None, _MIXED, 0) == 1
+    assert match_cells("", _MIXED, 0) == XlError.NA
+
+
+def test_exact_match_text_wildcards_and_case() -> None:
+    assert match_cells("a*", _MIXED, 0) == 6
+    assert match_cells("ABC", _MIXED, 0) == 6
+    assert match_cells("b?n*", [["Pear"], ["Banana"]], 0) == 2
+    assert match_cells("~*", [["a"], ["*"]], 0) == 2
+    assert match_cells("~*", [["a"], ["b"]], 0) == XlError.NA
+
+
+def test_match_type_uses_only_its_sign() -> None:
+    assert match_cells(1.0, _MIXED, 2) == match_cells(1.0, _MIXED, 1)
+
+
+def test_match_on_two_dimensional_array_is_na() -> None:
+    assert match_cells(30.0, [[10.0, "a"], [30.0, "b"]], 0) == XlError.NA
+
+
+def test_vlookup_and_hlookup_exact_use_wildcards_and_types() -> None:
+    table = [["Pear", 100.0], ["Banana", 300.0]]
+    assert vlookup_cells("b*", table, 2, False) == 300.0
+    assert vlookup_cells("?ear", table, 2, False) == 100.0
+    numbers = [[10.0, 20.0], ["alpha", "beta"]]
+    assert hlookup_cells("20", numbers, 2, False) == XlError.NA
+    assert hlookup_cells(20.0, numbers, 2, False) == "beta"
+
+
+def test_xlookup_next_smaller_and_larger_order_across_types() -> None:
+    keys = [["1"], [1.0], ["abc"], [2.0]]
+    assert xlookup_cells(1.5, keys, keys, None, -1) == 1.0
+    assert xlookup_cells(1.5, keys, keys, None, 1) == 2.0
+    assert xlookup_cells(5.0, [[1.0], ["abc"], [2.0]], [[1.0], ["abc"], [2.0]], "nf", 1) == "abc"
+    assert xlookup_cells(0.5, [[1.0], [2.0]], [["a"], ["b"]], None, -1) == XlError.NA
+
+
+def test_xlookup_wildcard_mode_and_search_modes() -> None:
+    keys = [["Pear"], ["Apple"], ["Banana"], ["apple"]]
+    vals = [[100.0], [200.0], [300.0], [400.0]]
+    assert xlookup_cells("b*", keys, vals, None, 2) == 300.0
+    assert xlookup_cells("b*", keys, vals) == XlError.NA
+    assert xlookup_cells("apple", keys, vals, None, 0, -1) == 400.0
+    sorted_keys = [[10.0], [20.0], [30.0]]
+    assert xlookup_cells(20.0, sorted_keys, vals[:3], None, 0, 2) == 200.0
+    assert xlookup_cells(20.0, sorted_keys, vals[:3], None, 0, 3) == XlError.VALUE
+
+
+def test_rank_of_number_missing_from_ref_is_na() -> None:
+    assert rank_number(4.0, [[3.0], [7.0]]) == XlError.NA
+    assert rank_number(3.0, [[3.0], [7.0]]) == 2

@@ -6,7 +6,7 @@ import math
 import numbers
 from collections.abc import Iterator
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
-from typing import TypeVar, cast
+from typing import cast
 
 from .coercions import (
     excel_casefold,
@@ -14,17 +14,18 @@ from .coercions import (
     to_bool,
     to_number,
     to_string,
+    try_coerce_string_to_float,
     wildcard_regex,
 )
 from .grid import Grid
 from .types import CellValue, XlError
 
-T = TypeVar("T", str, float)
-
 __all__ = [
     "abs_number",
     "average_cells",
     "averageif_cells",
+    "count_cells",
+    "counta_cells",
     "countif_cells",
     "exp_number",
     "large_kth",
@@ -122,6 +123,43 @@ def max_cells(*args: CellValue) -> float | XlError:
     return current
 
 
+def count_cells(*args: CellValue) -> int:
+    """Count numbers (Excel `COUNT`).
+
+    Range/array arguments count only numeric cells. Direct arguments also count
+    booleans and numeric text (`COUNT(1, "2", TRUE)` is 3). Errors and omitted
+    arguments are never counted, and never propagate.
+    """
+    count = 0
+    for arg in args:
+        grid = Grid.wrap(arg)
+        if grid is not None:
+            count += sum(
+                1
+                for cell in grid.iter_raw()
+                if isinstance(cell, numbers.Real) and not isinstance(cell, bool)
+            )
+        elif arg is not None and not isinstance(arg, XlError):
+            count += not isinstance(to_number(arg), XlError)
+    return count
+
+
+def counta_cells(*args: CellValue) -> int:
+    """Count non-empty values (Excel `COUNTA`).
+
+    Errors and empty text (`""`) count; only blank cells and omitted arguments
+    do not.
+    """
+    count = 0
+    for arg in args:
+        grid = Grid.wrap(arg)
+        if grid is not None:
+            count += sum(1 for cell in grid.iter_raw() if cell is not None)
+        elif arg is not None:
+            count += 1
+    return count
+
+
 def _round_decimal(number: float, digits: int, rounding: str) -> float:
     """Round `number` to `digits` places after Excel 15-significant-digit normalization."""
     normalized = Decimal(format(number, ".15g"))
@@ -168,18 +206,23 @@ def rounddown_number(number: CellValue, num_digits: CellValue) -> float | XlErro
 
 
 def npv_cells(rate: CellValue, *values: CellValue) -> float | XlError:
-    """Return net present value for a rate and cash flows."""
+    """Return net present value for a rate and cash flows (Excel `NPV`).
+
+    Cash flows follow `SUM` argument semantics: text, booleans and blanks inside
+    references are skipped (they do not occupy a period); direct arguments coerce.
+    """
     r = to_number(rate)
     if isinstance(r, XlError):
         return r
+    if r == -1:
+        return XlError.DIV
     result = 0.0
     count = 0
-    for v in flatten(*values):
-        n = to_number(v)
+    for n in _iter_aggregate_numbers(*values):
         if isinstance(n, XlError):
             return n
         count += 1
-        result += float(n) / ((1 + r) ** count)
+        result += n / ((1 + r) ** count)
     if count == 0:
         return XlError.VALUE
     return result
@@ -207,39 +250,81 @@ def _parse_countif_criteria(criteria: str) -> tuple[str | None, str]:
     return (None, s)
 
 
-def _criteria_compare(op: str, left: T, right: T) -> bool:
-    """Compare two values of the same type."""
-    if op == "=":
-        return left == right
-    if op == "<>":
-        return left != right
-    if op == ">":
-        return left > right
-    if op == "<":
-        return left < right
-    if op == ">=":
-        return left >= right
-    if op == "<=":
-        return left <= right
+def _criteria_operand(text: str) -> float | bool | str:
+    """Type a criteria operand: a number, a logical (`TRUE`/`FALSE`), else text."""
+    number = try_coerce_string_to_float(text)
+    if number is not None:
+        return number
+    upper = text.upper()
+    if upper in ("TRUE", "FALSE"):
+        return upper == "TRUE"
+    return text
+
+
+def _criteria_equals(cell_value: CellValue, target: float | bool | str) -> bool:
+    """Equality criterion: numbers also match numeric text; text honours wildcards."""
+    if isinstance(target, str):
+        if not isinstance(cell_value, str):
+            return False
+        if any(ch in target for ch in "*?~"):
+            return wildcard_regex(target, anchored=True).match(cell_value) is not None
+        return excel_casefold(cell_value) == excel_casefold(target)
+    if isinstance(target, bool):
+        return isinstance(cell_value, bool) and cell_value == target
+    if isinstance(cell_value, bool) or cell_value is None:
+        return False
+    if isinstance(cell_value, numbers.Real):
+        return float(cell_value) == target
+    if isinstance(cell_value, str):
+        return try_coerce_string_to_float(cell_value) == target
     return False
 
 
+def _criteria_orders(cell_value: CellValue, op: str, target: float | bool | str) -> bool:
+    """Ordering criterion (`<`, `>`, `<=`, `>=`); never compares across types."""
+    if isinstance(target, str):
+        if not isinstance(cell_value, str):
+            return False
+        left_text, right_text = excel_casefold(cell_value), excel_casefold(target)
+        cmp = (left_text > right_text) - (left_text < right_text)
+    elif isinstance(target, bool):
+        if not isinstance(cell_value, bool):
+            return False
+        cmp = int(cell_value) - int(target)
+    else:
+        if isinstance(cell_value, bool) or not isinstance(cell_value, numbers.Real):
+            return False
+        left_number, right_number = float(cell_value), float(target)
+        cmp = (left_number > right_number) - (left_number < right_number)
+    if op == ">":
+        return cmp > 0
+    if op == "<":
+        return cmp < 0
+    if op == ">=":
+        return cmp >= 0
+    return cmp <= 0
+
+
 def _value_matches_criteria(cell_value: CellValue, criteria: CellValue) -> bool:
+    """Excel COUNTIF/AVERAGEIF/SUMIF/SUMIFS criteria matching.
+
+    Equality coerces numeric text (`10` matches `"10"`); ordering never crosses
+    types; `"<>x"` is the complement of `"=x"` (so it matches blanks and text);
+    `"="` matches only blank cells while `""` also matches empty text. Error
+    cells match only an explicit matching error criterion (or `"<>..."`).
+    """
     if isinstance(criteria, XlError):
         return cell_value is criteria
     if not isinstance(criteria, str):
-        target = criteria
         if isinstance(cell_value, XlError):
             return False
-        if target is None:
+        if criteria is None:
             return cell_value is None
-        if isinstance(target, bool):
-            b = to_bool(cell_value)
-            return (not isinstance(b, XlError)) and b == target
-        if isinstance(target, (int, float)) and not isinstance(target, bool):
-            vn = to_number(cell_value)
-            return (not isinstance(vn, XlError)) and vn == float(target)
-        return excel_casefold(to_string(cell_value)) == excel_casefold(to_string(target))
+        if isinstance(criteria, bool):
+            return _criteria_equals(cell_value, criteria)
+        if isinstance(criteria, numbers.Real):
+            return _criteria_equals(cell_value, float(criteria))
+        return _criteria_equals(cell_value, to_string(criteria))
 
     op, rhs = _parse_countif_criteria(criteria)
     if isinstance(cell_value, XlError):
@@ -250,27 +335,15 @@ def _value_matches_criteria(cell_value: CellValue, criteria: CellValue) -> bool:
             return rhs_err is not cell_value
         return False
 
-    if op is None:
-        if any(ch in rhs for ch in ("*", "?", "~")):
-            if not isinstance(cell_value, str):
-                return False
-            rx = wildcard_regex(rhs, anchored=True)
-            return rx.match(cell_value) is not None
-        return excel_casefold(to_string(cell_value)) == excel_casefold(rhs)
-
-    try:
-        rhs_num = float(rhs) if rhs != "" else 0.0
-    except ValueError:
-        rhs_num = None
-
-    if rhs_num is not None:
-        vn = to_number(cell_value)
-        if isinstance(vn, XlError):
-            # Text that is not a number never equals a numeric criteria value.
-            return op == "<>"
-        return _criteria_compare(op, vn, rhs_num)
-
-    return _criteria_compare(op, excel_casefold(to_string(cell_value)), excel_casefold(rhs))
+    if op is None or op == "=":
+        if rhs == "":
+            return cell_value is None or (op is None and cell_value == "")
+        return _criteria_equals(cell_value, _criteria_operand(rhs))
+    if op == "<>":
+        if rhs == "":
+            return cell_value is not None
+        return not _criteria_equals(cell_value, _criteria_operand(rhs))
+    return _criteria_orders(cell_value, op, _criteria_operand(rhs))
 
 
 def _iter_arg_cells(value: CellValue) -> Iterator[CellValue]:
@@ -515,6 +588,8 @@ def rank_number(number: CellValue, ref: CellValue, order: CellValue = 0) -> int 
             continue
         if isinstance(v, numbers.Real) and not isinstance(v, bool):
             nums.append(float(v))
+    if nn not in nums:
+        return XlError.NA
     if ascending:
         return 1 + sum(1 for v in nums if v < nn)
     return 1 + sum(1 for v in nums if v > nn)

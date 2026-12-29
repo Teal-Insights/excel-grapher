@@ -45,10 +45,11 @@ def test_match_parity_with_single_cell() -> None:
 
 
 def test_match_parity_with_error_single_cell() -> None:
+    """A one-cell lookup array is a reference: Excel skips its error cell (`#N/A`)."""
     graph = _make_graph(
         _make_node("S!A1", None, XlError.VALUE),
         _make_node("S!B1", "=MATCH(TRUE, S!A1, 0)", None),
     )
 
     results = evaluate_targets(graph, ["S!B1"])
-    assert results["S!B1"] == XlError.VALUE
+    assert results["S!B1"] == XlError.NA

@@ -39,7 +39,7 @@ def _make_graph(*nodes: Node) -> DependencyGraph:
 
 
 def test_value_parity() -> None:
-    """VALUE parses numbers, currency, ISO dates, blanks, and error/invalid text."""
+    """VALUE parses numbers, currency, ISO dates, and error/invalid/empty text."""
     expected_date_serial = datetime_to_excel_serial(datetime(2018, 3, 15))
     graph = _make_graph(
         _make_node("S!A1", '=VALUE("42")', None),
@@ -59,5 +59,5 @@ def test_value_parity() -> None:
     assert results["S!A4"] == 1234.56
     assert results["S!A5"] == XlError.VALUE
     assert results["S!A6"] == XlError.REF
-    assert results["S!A7"] == 0.0
+    assert results["S!A7"] == XlError.VALUE
     assert results["S!A8"] == pytest.approx(expected_date_serial)

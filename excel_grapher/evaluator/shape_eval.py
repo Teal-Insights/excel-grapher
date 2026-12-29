@@ -149,7 +149,10 @@ def _compile_function(
     if name in _AST_SPECIAL_FUNCS:
         return _compile_special_function(name, args, compile_node)
 
-    arg_fns = [compile_node(cast(SkeletonNode, arg)) for arg in args]
+    arg_fns = [
+        _compile_function_arg(name, index, cast(SkeletonNode, arg), compile_node)
+        for index, arg in enumerate(args)
+    ]
     from excel_grapher.evaluator.evaluator import _SKIP_ERROR_PRECHECK
 
     skip_precheck = name in _SKIP_ERROR_PRECHECK
@@ -170,10 +173,6 @@ def _compile_function(
                 values.append(arg_fn(evaluator, params))
         finally:
             evaluator._preserve_1x1_ranges = prev_preserve
-        values = [
-            evaluator._resolve_function_arg(value, name, index)
-            for index, value in enumerate(values)
-        ]
         if not skip_precheck:
             err = get_error(*values)
             if err is not None:
@@ -181,6 +180,29 @@ def _compile_function(
         return fn(*values)
 
     return eval_generic
+
+
+def _compile_function_arg(
+    name: str,
+    index: int,
+    arg: SkeletonNode,
+    compile_node: Callable[[SkeletonNode], ShapeEvalFn],
+) -> ShapeEvalFn:
+    """Compile one generic-function argument, resolved as `FormulaEvaluator` does."""
+    if isinstance(arg, AddressHoleNode):
+        hole_index = arg.index
+
+        def eval_hole_arg(evaluator: Any, params: tuple[AddressLeaf, ...]) -> FormulaValue:
+            return evaluator._evaluate_function_arg(params[hole_index], name, index)
+
+        return eval_hole_arg
+
+    arg_fn = compile_node(arg)
+
+    def eval_arg(evaluator: Any, params: tuple[AddressLeaf, ...]) -> FormulaValue:
+        return evaluator._resolve_function_arg(arg_fn(evaluator, params), name, index)
+
+    return eval_arg
 
 
 def _compile_special_function(

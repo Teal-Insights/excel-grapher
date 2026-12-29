@@ -102,6 +102,9 @@ def compare_cached_to_evaluator(
             return None
         return ParityMismatchKind.NUMERIC_DRIFT
 
+    # `True == 1` in Python; Excel distinguishes booleans from numbers.
+    if isinstance(cached, bool) != isinstance(evaluator_result, bool):
+        return ParityMismatchKind.TYPE_MISMATCH
     if cached == evaluator_result:
         return None
     return ParityMismatchKind.TYPE_MISMATCH

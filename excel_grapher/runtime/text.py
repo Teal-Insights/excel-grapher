@@ -63,7 +63,7 @@ def xl_text(value: CellValue, format_text: CellValue) -> str | XlError:
 def xl_numbervalue(
     text: CellValue,
     decimal_separator: CellValue = ".",
-    group_separator: CellValue = ",",
+    group_separator: CellValue = None,
 ) -> float | XlError:
     """Convert text to a number with explicit decimal and group separators."""
     return numbervalue_parse(text, decimal_separator, group_separator)

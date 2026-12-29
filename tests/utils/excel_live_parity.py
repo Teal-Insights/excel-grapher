@@ -51,11 +51,16 @@ def _workbook_kind_to_live(kind: ParityMismatchKind) -> LiveExcelParityMismatchK
 
 @dataclass(frozen=True, slots=True)
 class LiveExcelCell:
-    """One worksheet cell to populate before live recalculation."""
+    """One worksheet cell to populate before live recalculation.
+
+    Set `array` to enter `formula` as a single-cell array (CSE) formula, so Excel
+    evaluates range operands element-wise instead of by implicit intersection.
+    """
 
     address: str
     formula: str | None = None
     value: str | float | int | bool | None = None
+    array: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,11 +99,14 @@ def write_live_excel_workbook(
     cells: tuple[LiveExcelCell, ...],
 ) -> None:
     """Write a one-sheet workbook with literals and formulas for live recalculation."""
-    wb = xlsxwriter.Workbook(path)
+    # Future functions (IFNA, XLOOKUP, NUMBERVALUE, ...) need an `_xlfn.` prefix on disk.
+    wb = xlsxwriter.Workbook(path, {"use_future_functions": True})
     ws = wb.add_worksheet(sheet)
     for cell in cells:
         row, col = _a1_to_row_col(cell.address)
-        if cell.formula is not None:
+        if cell.formula is not None and cell.array:
+            ws.write_array_formula(row, col, row, col, cell.formula)
+        elif cell.formula is not None:
             ws.write_formula(row, col, cell.formula)
         elif cell.value is not None:
             if isinstance(cell.value, str):
@@ -206,7 +214,8 @@ def compare_evaluator_to_live_excel(
                     return mismatches
                 continue
 
-            if computed is None and node.value is None:
+            # Excel saves an empty-string formula result as an empty cached value.
+            if computed in (None, "") and node.value in (None, ""):
                 continue
 
             kind = compare_cached_to_evaluator(
@@ -237,13 +246,18 @@ def assert_evaluator_matches_live_excel(
     tmp_path: Path,
     sheet: str,
     cells: tuple[LiveExcelCell, ...],
-    targets: tuple[str, ...],
+    targets: tuple[str, ...] | None = None,
     rtol: float = 1e-5,
     atol: float = 1e-9,
     workbook_stem: str = "live_parity",
     fail_fast: bool = True,
 ) -> DependencyGraph:
-    """Write a workbook, recalculate through Excel, and assert evaluator parity."""
+    """Write a workbook, recalculate through Excel, and assert evaluator parity.
+
+    When `targets` is omitted, every formula cell in `cells` is compared.
+    """
+    if targets is None:
+        targets = tuple(f"{sheet}!{cell.address}" for cell in cells if cell.formula is not None)
     input_path = tmp_path / f"{workbook_stem}.xlsx"
     output_path = tmp_path / f"{workbook_stem}_recalc.xlsx"
     write_live_excel_workbook(input_path, sheet=sheet, cells=cells)

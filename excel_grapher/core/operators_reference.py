@@ -13,29 +13,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from .coercions import excel_casefold, to_number, to_string
+from .coercions import excel_compare_key, to_number, to_string
+from .sumproduct import sumproduct_operand
 from .types import CellValue, FormulaValue, XlError
 
 _BLANK_KEY_FOR_RANK: tuple[float, str, bool] = (0.0, "", False)
-
-
-def _compare_rank_key(value: FormulaValue) -> tuple[int, float | str | bool]:
-    """Return `(type_rank, key)` using Excel's number < text < logical order.
-
-    Non-blank comparison never coerces across types. Callers handle blank
-    (`None`) operands before calling this helper so blanks coerce to match the
-    other operand's type (`0.0` for numbers, `""` for text, `False` for
-    booleans).
-    """
-    if value is None:
-        return 0, 0.0
-    if isinstance(value, bool):
-        return 2, value
-    if isinstance(value, int | float):
-        return 0, float(value)
-    if isinstance(value, str):
-        return 1, excel_casefold(value)
-    return 1, excel_casefold(to_string(value))
 
 
 def _apply_cmp(op: str, cmp: int) -> bool:
@@ -70,14 +52,14 @@ def compare_scalars(op: str, left: FormulaValue, right: FormulaValue) -> bool | 
     if left is None and right is None:
         return _apply_cmp(op, 0)
     if left is None:
-        right_rank, right_key = _compare_rank_key(right)
+        right_rank, right_key = excel_compare_key(right)
         left_rank, left_key = right_rank, _BLANK_KEY_FOR_RANK[right_rank]
     elif right is None:
-        left_rank, left_key = _compare_rank_key(left)
+        left_rank, left_key = excel_compare_key(left)
         right_rank, right_key = left_rank, _BLANK_KEY_FOR_RANK[left_rank]
     else:
-        left_rank, left_key = _compare_rank_key(left)
-        right_rank, right_key = _compare_rank_key(right)
+        left_rank, left_key = excel_compare_key(left)
+        right_rank, right_key = excel_compare_key(right)
 
     if left_rank != right_rank:
         cmp = -1 if left_rank < right_rank else 1
@@ -187,8 +169,7 @@ def reference_concat_array(
 def reference_sumproduct_arrays(arrays: list[Any]) -> float | XlError:
     """Element-wise product reduction (C-order, fail-fast on ``XlError``).
 
-    Non-numeric text is treated as 0 (Excel SUMPRODUCT). `XlError` is a
-    `StrEnum`, so error sentinels are checked before the text branch.
+    Elements coerce via `sumproduct_operand` (text and booleans are 0).
     """
     import numpy as np
 
@@ -199,15 +180,9 @@ def reference_sumproduct_arrays(arrays: list[Any]) -> float | XlError:
     for indices in np.ndindex(shape):
         product = 1.0
         for arr in arrays:
-            cell = arr[indices]
-            if isinstance(cell, XlError):
-                return cell
-            if isinstance(cell, str):
-                number = 0.0
-            else:
-                number = to_number(cell)
-                if isinstance(number, XlError):
-                    return number
+            number = sumproduct_operand(arr[indices])
+            if isinstance(number, XlError):
+                return number
             product *= number
         result += product
     return result

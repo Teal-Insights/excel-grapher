@@ -108,3 +108,36 @@ def test_averageif_excel_parity_top_left_anchor_resizing(tmp_path: Path) -> None
         targets=("S!J1", "S!J2", "S!J3", "S!J4", "S!J5", "S!J6", "S!J7", "S!J8"),
         workbook_stem="averageif_resize",
     )
+
+
+@pytest.mark.slow
+def test_averageif_excel_parity_extended_criteria_forms(tmp_path: Path) -> None:
+    """AVERAGEIF handles wildcards, blank criterion '=', and case-insensitive text."""
+    assert_evaluator_matches_live_excel(
+        tmp_path=tmp_path,
+        sheet="S",
+        cells=(
+            LiveExcelCell("A1", value=1),
+            LiveExcelCell("A2", value=5),
+            LiveExcelCell("A3", value="apple"),
+            LiveExcelCell("A4", value=10),
+            LiveExcelCell("A6", value="avocado"),
+            LiveExcelCell("B1", value=100),
+            LiveExcelCell("B2", value=200),
+            LiveExcelCell("B3", value=300),
+            LiveExcelCell("B4", value=400),
+            LiveExcelCell("B5", value=500),
+            LiveExcelCell("B6", value=600),
+            LiveExcelCell("D1", formula='=AVERAGEIF(A1:A6,">2")'),
+            LiveExcelCell("D2", formula='=AVERAGEIF(A1:A6,">2",B1:B6)'),
+            LiveExcelCell("D3", formula='=AVERAGEIF(A1:A6,"a*",B1:B6)'),
+            LiveExcelCell("D4", formula='=AVERAGEIF(A1:A6,"apple",B1:B6)'),
+            LiveExcelCell("D5", formula="=AVERAGEIF(A1:A6,5,B1:B6)"),
+            LiveExcelCell("D6", formula='=AVERAGEIF(A1:A6,"<>5",B1:B6)'),
+            LiveExcelCell("D7", formula='=AVERAGEIF(A1:A6,">100")'),
+            LiveExcelCell("D8", formula='=AVERAGEIF(A1:A6,"=",B1:B6)'),
+            LiveExcelCell("D9", formula='=AVERAGEIF(A1:A6,"APPLE",B1:B6)'),
+        ),
+        workbook_stem="averageif_criteria_forms",
+        fail_fast=False,
+    )

@@ -19,52 +19,30 @@ def test_logical_and_over_lazy_range() -> None:
     assert logical_and(cast(CellValue, rng)) is True
 
 
-def test_logical_and_short_circuits_on_false_without_trailing_cells() -> None:
-    calls: list[str] = []
-
-    def resolve(address: str) -> CellValue:
-        calls.append(address)
-        return {"S!A1": True, "S!A2": False, "S!A3": True}[address]
-
-    rng = Range("S", 1, 1, 3, 1, resolve)
-    assert logical_and(cast(CellValue, rng)) is False
-    assert calls == ["S!A1", "S!A2"]
+def test_logical_and_false_does_not_hide_a_later_error() -> None:
+    """Excel AND checks every cell: an error after a FALSE still wins."""
+    rng = Range("S", 1, 1, 3, 1, lambda a: {"S!A1": True, "S!A2": False, "S!A3": XlError.DIV}[a])
+    assert logical_and(cast(CellValue, rng)) == XlError.DIV
 
 
-def test_logical_or_short_circuits_on_true_without_trailing_cells() -> None:
-    calls: list[str] = []
-
-    def resolve(address: str) -> CellValue:
-        calls.append(address)
-        return {"S!A1": False, "S!A2": True, "S!A3": False}[address]
-
-    rng = Range("S", 1, 1, 3, 1, resolve)
-    assert logical_or(cast(CellValue, rng)) is True
-    assert calls == ["S!A1", "S!A2"]
+def test_logical_or_true_does_not_hide_a_later_error() -> None:
+    """Excel OR checks every cell: an error after a TRUE still wins."""
+    rng = Range("S", 1, 1, 3, 1, lambda a: {"S!A1": False, "S!A2": True, "S!A3": XlError.DIV}[a])
+    assert logical_or(cast(CellValue, rng)) == XlError.DIV
 
 
 def test_logical_and_propagates_first_error_in_range() -> None:
-    calls: list[str] = []
-
-    def resolve(address: str) -> CellValue:
-        calls.append(address)
-        return {"S!A1": True, "S!A2": XlError.DIV, "S!A3": False}[address]
-
-    rng = Range("S", 1, 1, 3, 1, resolve)
-    assert logical_and(cast(CellValue, rng)) == XlError.DIV
-    assert calls == ["S!A1", "S!A2"]
+    rng = Range(
+        "S", 1, 1, 3, 1, lambda a: {"S!A1": True, "S!A2": XlError.NA, "S!A3": XlError.DIV}[a]
+    )
+    assert logical_and(cast(CellValue, rng)) == XlError.NA
 
 
-def test_logical_or_propagates_first_error_in_range() -> None:
-    calls: list[str] = []
-
-    def resolve(address: str) -> CellValue:
-        calls.append(address)
-        return {"S!A1": False, "S!A2": XlError.DIV, "S!A3": True}[address]
-
-    rng = Range("S", 1, 1, 3, 1, resolve)
-    assert logical_or(cast(CellValue, rng)) == XlError.DIV
-    assert calls == ["S!A1", "S!A2"]
+def test_logical_or_ignores_text() -> None:
+    """Text that is not a logical is skipped, in ranges and as a direct argument."""
+    rng = Range("S", 1, 1, 2, 1, lambda a: {"S!A1": "x", "S!A2": True}[a])
+    assert logical_or(cast(CellValue, rng)) is True
+    assert logical_or("x", True) is True
 
 
 def test_logical_and_skips_blank_cells() -> None:

@@ -121,8 +121,9 @@ def _modify_and_recalculate_with_xlwings(
             "Install with: pip install xlwings"
         ) from e
 
-    app = xw_any.App(visible=False, add_book=False)
+    app: Any = None
     try:
+        app = xw_any.App(visible=False, add_book=False)
         wb = app.books.open(str(input_path))
 
         for cell_ref, value in cell_modifications.items():
@@ -139,7 +140,8 @@ def _modify_and_recalculate_with_xlwings(
     except Exception as e:
         raise ExcelRecalculationError(f"xlwings Excel recalculation failed: {e}") from e
     finally:
-        app.quit()
+        if app is not None:
+            app.quit()
 
 
 def modify_and_recalculate_workbook(

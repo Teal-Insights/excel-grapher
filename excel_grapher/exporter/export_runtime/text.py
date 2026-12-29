@@ -71,7 +71,7 @@ def xl_text(value: CellValue, format_text: CellValue) -> str:
 def xl_numbervalue(
     text: CellValue,
     decimal_separator: CellValue = ".",
-    group_separator: CellValue = ",",
+    group_separator: CellValue = None,
 ) -> float:
     """Convert text to a number, raising on Excel errors."""
     return raise_if_sentinel_float(numbervalue_parse(text, decimal_separator, group_separator))

@@ -644,7 +644,8 @@ def test_rank() -> None:
     with FormulaEvaluator(graph) as ev:
         result = ev.evaluate(["S!B1", "S!B2", "S!B3"])
         assert result["S!B1"] == 2
-        assert result["S!B2"] == 2
+        # Excel RANK is #N/A when the number is not in the reference.
+        assert result["S!B2"] == XlError.NA
         assert result["S!B3"] == 2
 
 

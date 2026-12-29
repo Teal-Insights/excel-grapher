@@ -25,38 +25,44 @@ def _iter_logical_cells(arg: CellValue) -> Iterator[CellValue]:
 def _consume_logical_cells(
     args: tuple[CellValue, ...],
     *,
-    short_circuit_true: bool,
+    any_true: bool,
 ) -> bool | XlError:
-    """Walk logical cells across arguments with Excel AND/OR semantics."""
+    """Walk logical cells across arguments with Excel AND/OR semantics.
+
+    Excel inspects every cell: the first error wins even after the deciding
+    value (`OR(TRUE, 1/0)` is `#DIV/0!`). Blanks and text that is not a
+    logical are skipped; with no logical values left the result is `#VALUE!`.
+    `any_true` selects OR (any TRUE) rather than AND (all TRUE).
+    """
     found_logical = False
+    decided = False
     for arg in args:
         for cell in _iter_logical_cells(arg):
             if cell is None:
                 continue
             if isinstance(cell, XlError):
                 return cell
-            found_logical = True
             b = to_bool(cell)
             if isinstance(b, XlError):
+                if isinstance(cell, str):
+                    continue
                 return b
-            if short_circuit_true:
-                if b:
-                    return True
-            elif not b:
-                return False
+            found_logical = True
+            if b is any_true:
+                decided = True
     if not found_logical:
         return XlError.VALUE
-    return not short_circuit_true
+    return decided if any_true else not decided
 
 
 def logical_and(*args: CellValue) -> bool | XlError:
     """Return logical AND across scalar and range arguments."""
-    return _consume_logical_cells(args, short_circuit_true=False)
+    return _consume_logical_cells(args, any_true=False)
 
 
 def logical_or(*args: CellValue) -> bool | XlError:
     """Return logical OR across scalar and range arguments."""
-    return _consume_logical_cells(args, short_circuit_true=True)
+    return _consume_logical_cells(args, any_true=True)
 
 
 def logical_not(arg: CellValue) -> bool | XlError:

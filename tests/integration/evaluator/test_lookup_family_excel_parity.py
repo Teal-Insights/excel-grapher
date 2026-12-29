@@ -1,0 +1,138 @@
+"""VLOOKUP, LOOKUP, XLOOKUP and MATCH: evaluator matches live Excel (integration, slow).
+
+Requires xlwings or WSL/COM; skips cleanly when Excel automation is unavailable.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from tests.utils.excel_live_parity import LiveExcelCell as C
+from tests.utils.excel_live_parity import assert_evaluator_matches_live_excel
+
+# Ascending numeric keys in A, labels in B, amounts in C; unsorted text keys in E:F.
+_TABLE = (
+    C("A1", value=10),
+    C("A2", value=20),
+    C("A3", value=30),
+    C("A4", value=40),
+    C("B1", value="alpha"),
+    C("B2", value="beta"),
+    C("B3", value="gamma"),
+    C("B4", value="delta"),
+    C("C1", value=1),
+    C("C2", value=2),
+    C("C3", value=3),
+    C("C4", value=4),
+    C("E1", value="Pear"),
+    C("E2", value="Apple"),
+    C("E3", value="Banana"),
+    C("E4", value="apple"),
+    C("F1", value=100),
+    C("F2", value=200),
+    C("F3", value=300),
+    C("F4", value=400),
+)
+
+
+@pytest.mark.slow
+def test_vlookup_excel_parity(tmp_path: Path) -> None:
+    assert_evaluator_matches_live_excel(
+        tmp_path=tmp_path,
+        sheet="S",
+        cells=(
+            *_TABLE,
+            C("H1", formula="=VLOOKUP(20,A1:C4,2,FALSE)"),
+            C("H2", formula="=VLOOKUP(25,A1:C4,3)"),
+            C("H3", formula="=VLOOKUP(5,A1:C4,2)"),
+            C("H4", formula="=VLOOKUP(99,A1:C4,2)"),
+            C("H5", formula="=VLOOKUP(99,A1:C4,2,FALSE)"),
+            C("H6", formula="=VLOOKUP(20,A1:C4,4,FALSE)"),
+            C("H7", formula="=VLOOKUP(20,A1:C4,0,FALSE)"),
+            C("H8", formula='=VLOOKUP("b*",E1:F4,2,FALSE)'),
+            C("H9", formula='=VLOOKUP("APPLE",E1:F4,2,FALSE)'),
+            C("H10", formula='=VLOOKUP("?ear",E1:F4,2,FALSE)'),
+            C("H11", formula='=VLOOKUP("20",A1:C4,2,FALSE)'),
+            C("H12", formula="=VLOOKUP(20,A1:C4,2.9,FALSE)"),
+            C("H13", formula="=VLOOKUP(20,A1:C4,2,0)"),
+        ),
+        workbook_stem="vlookup",
+        fail_fast=False,
+    )
+
+
+@pytest.mark.slow
+def test_lookup_excel_parity(tmp_path: Path) -> None:
+    assert_evaluator_matches_live_excel(
+        tmp_path=tmp_path,
+        sheet="S",
+        cells=(
+            *_TABLE,
+            C("H1", formula="=LOOKUP(25,A1:A4,B1:B4)"),
+            C("H2", formula="=LOOKUP(30,A1:A4,C1:C4)"),
+            C("H3", formula="=LOOKUP(5,A1:A4,B1:B4)"),
+            C("H4", formula="=LOOKUP(99,A1:A4,B1:B4)"),
+            C("H5", formula="=LOOKUP(25,A1:C4)"),
+            C("H6", formula="=LOOKUP(35,A1:A4)"),
+            C("H7", formula='=LOOKUP("c",B1:B2,C1:C2)'),
+        ),
+        workbook_stem="lookup",
+        fail_fast=False,
+    )
+
+
+@pytest.mark.slow
+def test_xlookup_excel_parity(tmp_path: Path) -> None:
+    assert_evaluator_matches_live_excel(
+        tmp_path=tmp_path,
+        sheet="S",
+        cells=(
+            *_TABLE,
+            C("H1", formula="=XLOOKUP(30,A1:A4,B1:B4)"),
+            C("H2", formula="=XLOOKUP(35,A1:A4,B1:B4)"),
+            C("H3", formula='=XLOOKUP(35,A1:A4,B1:B4,"none")'),
+            C("H4", formula="=XLOOKUP(35,A1:A4,B1:B4,,-1)"),
+            C("H5", formula="=XLOOKUP(35,A1:A4,B1:B4,,1)"),
+            C("H6", formula='=XLOOKUP("apple",E1:E4,F1:F4)'),
+            C("H7", formula='=XLOOKUP("apple",E1:E4,F1:F4,,0,-1)'),
+            C("H8", formula='=XLOOKUP("b*",E1:E4,F1:F4,,2)'),
+            C("H9", formula='=XLOOKUP("b*",E1:E4,F1:F4)'),
+            C("H10", formula="=XLOOKUP(99,A1:A4,B1:B4,,1)"),
+            C("H11", formula="=XLOOKUP(5,A1:A4,B1:B4,,-1)"),
+            C("H12", formula="=XLOOKUP(30,A1:A4,B1:B4,,0,2)"),
+        ),
+        workbook_stem="xlookup",
+        fail_fast=False,
+    )
+
+
+@pytest.mark.slow
+def test_match_excel_parity(tmp_path: Path) -> None:
+    assert_evaluator_matches_live_excel(
+        tmp_path=tmp_path,
+        sheet="S",
+        cells=(
+            *_TABLE,
+            C("G1", value=40),
+            C("G2", value=30),
+            C("G3", value=20),
+            C("G4", value=10),
+            C("H1", formula="=MATCH(30,A1:A4,0)"),
+            C("H2", formula="=MATCH(25,A1:A4)"),
+            C("H3", formula="=MATCH(25,A1:A4,1)"),
+            C("H4", formula="=MATCH(5,A1:A4,1)"),
+            C("H5", formula="=MATCH(25,G1:G4,-1)"),
+            C("H6", formula="=MATCH(50,G1:G4,-1)"),
+            C("H7", formula='=MATCH("apple",E1:E4,0)'),
+            C("H8", formula='=MATCH("b?n*",E1:E4,0)'),
+            C("H9", formula='=MATCH("30",A1:A4,0)'),
+            C("H10", formula="=MATCH(30,A1:C1,0)"),
+            C("H11", formula="=MATCH(30,A1:B4,0)"),
+            C("H12", formula="=MATCH(TRUE,A1:A4>15,0)", array=True),
+            C("H13", formula='=MATCH("~*",E1:E4,0)'),
+        ),
+        workbook_stem="match",
+        fail_fast=False,
+    )
