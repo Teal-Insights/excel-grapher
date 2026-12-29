@@ -1190,7 +1190,7 @@ def parse(
     if preserve_axes and coerced is None:
         raise ValueError("preserve_axes requires an anchor cell")
     s = _Scanner(raw, anchor=coerced, preserve_axes=preserve_axes)
-    node, has_root_binary = _parse_expression_root(s, formula)
+    node, has_root_binary = _parse_expression_inner(s, formula, min_prec=0)
     s.skip_ws()
     if not s.eof():
         raise FormulaParseError(formula, f"Unexpected trailing input at {s.i}")
@@ -1299,34 +1299,10 @@ def parse_formula_text(
     )
 
 
-def _parse_expression_root(s: _Scanner, original: str) -> tuple[AstNode, bool]:
-    """Parse a root expression and report whether a top-level binary op ran."""
+def _parse_expression_inner(s: _Scanner, original: str, min_prec: int) -> tuple[AstNode, bool]:
+    """Pratt parser / precedence climbing, also reporting whether a binary op ran."""
     left = _parse_unary(s, original)
     has_binary = False
-
-    while True:
-        s.skip_ws()
-        op = _peek_operator(s)
-        if op is None:
-            break
-        prec = _PRECEDENCE.get(op)
-        if prec is None:
-            break
-
-        for _ in range(len(op)):
-            s.consume()
-
-        next_min = prec if op in _RIGHT_ASSOC else prec + 1
-        right = _parse_expression(s, original, next_min)
-        left = BinaryOpNode(op, left, right)
-        has_binary = True
-
-    return left, has_binary
-
-
-def _parse_expression(s: _Scanner, original: str, min_prec: int) -> AstNode:
-    """Pratt parser / precedence climbing for expressions."""
-    left = _parse_unary(s, original)
 
     while True:
         s.skip_ws()
@@ -1343,10 +1319,17 @@ def _parse_expression(s: _Scanner, original: str, min_prec: int) -> AstNode:
 
         # Right associativity: use same precedence; left associativity: use prec + 1
         next_min = prec if op in _RIGHT_ASSOC else prec + 1
-        right = _parse_expression(s, original, next_min)
+        right, _ = _parse_expression_inner(s, original, next_min)
         left = BinaryOpNode(op, left, right)
+        has_binary = True
 
-    return left
+    return left, has_binary
+
+
+def _parse_expression(s: _Scanner, original: str, min_prec: int) -> AstNode:
+    """Pratt parser / precedence climbing for expressions."""
+    node, _ = _parse_expression_inner(s, original, min_prec)
+    return node
 
 
 def _peek_operator(s: _Scanner) -> str | None:
