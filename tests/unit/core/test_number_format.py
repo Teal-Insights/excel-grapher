@@ -173,7 +173,7 @@ class TestPercentAndCurrencyFormats:
 
 
 class TestScientificNotation:
-    """Scientific and engineering formats (`E+`, `E-`, `e+`, `e-`)."""
+    """Scientific and engineering formats (`E+`, `E-`)."""
 
     @pytest.mark.parametrize(
         ("value", "fmt", "expected"),
@@ -187,7 +187,6 @@ class TestScientificNotation:
             (-0.0001, "0.00E+00", "-1.00E-04"),
             (1234.5, "0.00E-00", "1.23E03"),
             (0.001234, "0.00E-00", "1.23E-03"),
-            (1234.5, "0.00e+00", "1.23E+03"),
             (9.999, "0.00E+00", "1.00E+01"),
             (1234.5, "00.0E+00", "12.3E+02"),
             (1234.5, "0E+0", "1E+3"),
@@ -239,8 +238,34 @@ class TestDateAndTimeFormats:
             (45306, "ddd, mmm d, yyyy", "Mon, Jan 15, 2024"),
             (45306, "dddd", "Monday"),
             ("2024-01-15", "mmmm d, yyyy", "January 15, 2024"),
-            # Date-only truncates fractional day
+            # System long date and long time tokens ([$-F800], [$-F400])
+            (45306, "[$-F800]", "Monday, January 15, 2024"),
+            (45306, "[$-F800]dddd, mmmm dd, yyyy", "Monday, January 15, 2024"),
+            (0.5, "[$-F400]", "12:00:00 PM"),
+            (0.5, "[$-F400]h:mm:ss AM/PM", "12:00:00 PM"),
+            # Quoted/escaped digits in date formats are literals
+            (45306, 'yy"3"', "243"),
+            (45306, r"yy\3", "243"),
+            # Unified clock: 45306.999 is 23:58:33.6 -> 2024-01-15 23:58:34
             (45306.999, "yyyy-mm-dd", "2024-01-15"),
+            (45306.999, "hh:mm", "23:58"),
+            (45306.999, "hh:mm:ss", "23:58:34"),
+            # Unified clock at near-midnight 2024-01-15 23:59:59.6 -> carries to 2024-01-16 00:00:00
+            (45306 + (23 * 3600 + 59 * 60 + 59.6) / 86400, "yyyy-mm-dd", "2024-01-16"),
+            (45306 + (23 * 3600 + 59 * 60 + 59.6) / 86400, "hh:mm", "00:00"),
+            (45306 + (23 * 3600 + 59 * 60 + 59.6) / 86400, "hh:mm:ss", "00:00:00"),
+            (45306 + (23 * 3600 + 59 * 60 + 59.6) / 86400, "yyyy-mm-dd hh:mm", "2024-01-16 00:00"),
+            (
+                45306 + (23 * 3600 + 59 * 60 + 59.6) / 86400,
+                "yyyy-mm-dd hh:mm:ss",
+                "2024-01-16 00:00:00",
+            ),
+            # Unified clock at 12:30:59.5 -> rounds to nearest second (12:31:00) unless fsec shown
+            ((12 * 3600 + 30 * 60 + 59.5) / 86400, "hh:mm", "12:31"),
+            ((12 * 3600 + 30 * 60 + 59.5) / 86400, "hh:mm:ss", "12:31:00"),
+            ((12 * 3600 + 30 * 60 + 59.5) / 86400, "hh:mm:ss.0", "12:30:59.5"),
+            ((12 * 3600 + 30 * 60 + 59.4) / 86400, "hh:mm", "12:30"),
+            ((12 * 3600 + 30 * 60 + 59.4) / 86400, "hh:mm:ss", "12:30:59"),
             # Time formats and 12/24-hour clock
             (0.0, "hh:mm:ss", "00:00:00"),
             (0.5, "hh:mm:ss", "12:00:00"),
@@ -258,22 +283,20 @@ class TestDateAndTimeFormats:
                 "yyyy-mm-dd hh:mm:ss",
                 "2024-01-15 14:05:09",
             ),
-            # Fractional seconds and carry
+            # Fractional seconds
             (0.5 + 1.25 / 86400, "hh:mm:ss.00", "12:00:01.25"),
             (0.5 + 1.256 / 86400, "hh:mm:ss.00", "12:00:01.26"),
-            (
-                45306 + (23 * 3600 + 59 * 60 + 59.6) / 86400,
-                "yyyy-mm-dd hh:mm:ss",
-                "2024-01-16 00:00:00",
-            ),
             # Elapsed durations
             (1.5, "[h]:mm:ss", "36:00:00"),
             (0.1, "[hh]:mm", "02:24"),
             (1.5, "[m]:ss", "2160:00"),
             (1.5, "[s]", "129600"),
-            # Minutes without seconds truncate seconds (after ms rounding)
+            # Whole seconds below 59.5 do not round the minute up
             ((12 * 3600 + 30 * 60 + 45) / 86400, "hh:mm", "12:30"),
             ((12 * 3600 + 30 * 60) / 86400, "hh:mm", "12:30"),
+            # Built-in time format with trailing `;@` text section
+            (0.5, "h:mm;@", "12:00"),
+            ("abc", 'h:mm;"txt:" @', "txt: abc"),
         ],
     )
     def test_date_and_time(self, value: float | str, fmt: str, expected: str) -> None:
@@ -281,7 +304,10 @@ class TestDateAndTimeFormats:
 
     def test_negative_and_overflow_dates_return_value_error(self) -> None:
         assert text_format(-1, "yyyy-mm-dd") is XlError.VALUE
+        assert text_format(-0.25, "h:mm;@") is XlError.VALUE
+        assert text_format(-1, "[$-F800]") is XlError.VALUE
         assert text_format(2958466, "yyyy-mm-dd") is XlError.VALUE
+        assert text_format(2958465 + 86399.6 / 86400, "yyyy-mm-dd") is XlError.VALUE
 
 
 class TestMultiSectionConditionalAndTextFormats:
@@ -295,6 +321,12 @@ class TestMultiSectionConditionalAndTextFormats:
             (-1234.5, "#,##0.00;(#,##0.00)", "(1,234.50)"),
             (0, "#,##0.00;(#,##0.00)", "0.00"),
             (-0.001, "#,##0.00;(#,##0.00)", "(0.00)"),
+            # Trailing `;@` text section in 2- and 3-section formats
+            (-5, "0.00;@", "-5.00"),
+            ("abc", '0.00;"txt:" @', "txt: abc"),
+            (0, "0.00;(0.00);@", "0.00"),
+            (-5, "0.00;(0.00);@", "(5.00)"),
+            ("abc", '0.00;(0.00);"txt:" @', "txt: abc"),
             # 3 sections: pos ; neg ; zero
             (1234.5, '$#,##0;($#,##0);"-"', "$1,235"),
             (-1234.5, '$#,##0;($#,##0);"-"', "($1,235)"),
@@ -311,8 +343,9 @@ class TestMultiSectionConditionalAndTextFormats:
             (123.5, '"val="@', "val=123.5"),
             # Text passes through when no text section / no `@`
             ("abc", "0;-0;0", "abc"),
-            # Booleans always pass through
+            # Booleans always pass through for valid formats
             (True, '0;0;0;"text:" @', "TRUE"),
+            (True, '0;0;0;"is "@', "TRUE"),
             (False, "@", "FALSE"),
             # Empty format string
             (123, "", ""),
@@ -340,12 +373,21 @@ class TestMultiSectionConditionalAndTextFormats:
             (75, '[>100]"high";[>50]"med";"low"', "med"),
             (10, '[>100]"high";[>50]"med";"low"', "low"),
             (-5, "[>0]0;[<0](0);0", "(5)"),
+            (-5, "[<0]0", "5"),
+            (-5, "[<0](0);0", "(5)"),
+            (-5, "[<=-5](0);0", "(5)"),
+            (-5, "[=-5](0);0", "(5)"),
+            (-5, "[<10]0;0", "-5"),
         ],
     )
     def test_sections_conditions_and_text(
         self, value: float | str | bool, fmt: str, expected: str
     ) -> None:
         assert text_format(value, fmt) == expected
+
+    def test_unmatched_conditional_sections_return_value_error(self) -> None:
+        assert text_format(50, "[>100]0") is XlError.VALUE
+        assert text_format(50, "[>100]0;[>75]0") is XlError.VALUE
 
 
 class TestFractionsAndErrors:
@@ -361,6 +403,9 @@ class TestFractionsAndErrors:
             (1.5, "?/?", "3/2"),
             (0.375, "# ?/8", " 3/8"),
             (1.25, "0 ?/4", "1 1/4"),
+            (1 / 3, "# ?/?", " 1/3"),
+            (0.1, "# ??/??", "  1/10"),
+            (10**12 + 0.5, "# ?/?", "1000000000000 1/2"),
         ],
     )
     def test_fractions(self, value: float, fmt: str, expected: str) -> None:
@@ -376,7 +421,10 @@ class TestFractionsAndErrors:
             "0.0.0",
             "foo",
             "0 k",
+            "0.00e+00",
+            "0.00e-00",
             "yyyy-00",
+            "yy3",
             "hh:mm:ss.0000",
             "0\\",
             "0_",
@@ -385,3 +433,11 @@ class TestFractionsAndErrors:
     )
     def test_invalid_formats_return_value_error(self, bad_fmt: str) -> None:
         assert text_format(123, bad_fmt) is XlError.VALUE
+        assert text_format(True, bad_fmt) is XlError.VALUE
+
+    @pytest.mark.parametrize("non_finite", [float("inf"), float("-inf"), float("nan")])
+    @pytest.mark.parametrize("fmt", ["0.00", "General", "0.00E+00", "# ?/?"])
+    def test_non_finite_numbers_fail_closed_with_num_error(
+        self, non_finite: float, fmt: str
+    ) -> None:
+        assert text_format(non_finite, fmt) is XlError.NUM

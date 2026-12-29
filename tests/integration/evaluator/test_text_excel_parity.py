@@ -34,7 +34,11 @@ _FORMATS = (
     "0.00%",
     "$#,##0.00",
     "0.00E+00",
+    "0.00e+00",
     '#,##0;(#,##0);"-"',
+    "[>100]0",
+    "[<0]0",
+    "[<0](0);0",
 )
 _VALUES = (1234.5678, 2.5, -2.5, 0.125, -0.0001, 1234567.125, 0.0055, 0, 0.4, -0.4, 3.7)
 
@@ -79,6 +83,8 @@ def test_text_excel_parity_non_numeric_inputs(tmp_path: Path) -> None:
             C("B8", formula='=TEXT(A1,"#")'),
             C("B9", formula='=TEXT(A2,"#")'),
             C("B10", formula='=TEXT(A3,"#")'),
+            C("B11", formula='=TEXT(A3,"0;0;0;""is ""@")'),
+            C("B12", formula='=TEXT(-0.25,"h:mm;@")'),
         ),
         workbook_stem="text_non_numeric",
         fail_fast=False,
@@ -87,15 +93,37 @@ def test_text_excel_parity_non_numeric_inputs(tmp_path: Path) -> None:
 
 @pytest.mark.slow
 def test_text_excel_parity_date_time_formats(tmp_path: Path) -> None:
-    date_values = (0, 1, 59, 60, 61, 3.7, 1234.5, 45306, 45306.5, 0.75, 1.5)
+    date_values = (
+        0,
+        1,
+        59,
+        60,
+        61,
+        3.7,
+        1234.5,
+        45306,
+        45306.5,
+        45306 + (23 * 3600 + 59 * 60 + 59.6) / 86400,
+        (12 * 3600 + 30 * 60 + 59.5) / 86400,
+        (12 * 3600 + 30 * 60 + 45) / 86400,
+        0.75,
+        1.5,
+        -0.25,
+    )
     date_formats = (
         "yyyy-mm-dd",
         "m/d/yy",
         "mmm d, yyyy",
         "dddd",
+        "hh:mm",
         "hh:mm:ss",
+        "yyyy-mm-dd hh:mm",
+        "yyyy-mm-dd hh:mm:ss",
         "h:mm AM/PM",
         "[h]:mm:ss",
+        "h:mm;@",
+        "[$-F800]",
+        "[$-F400]",
     )
     values = tuple(C(f"A{row}", value=v) for row, v in enumerate(date_values, start=1))
     formats = tuple(C(f"{get_column_letter(i + 2)}1", value=f) for i, f in enumerate(date_formats))

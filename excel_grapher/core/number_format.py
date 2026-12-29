@@ -135,9 +135,29 @@ class _NfDateSpec:
 
     tokens: tuple[_NfToken, ...]
     has_ampm: bool
-    has_time: bool
-    has_seconds: bool
     fsec_digits: int
+
+
+_NF_SYSDATE_TOKENS: tuple[_NfToken, ...] = (
+    _NfToken("date", "dddd"),
+    _NfToken("lit", ","),
+    _NfToken("lit", " "),
+    _NfToken("date", "mmmm"),
+    _NfToken("lit", " "),
+    _NfToken("date", "d"),
+    _NfToken("lit", ","),
+    _NfToken("lit", " "),
+    _NfToken("date", "yyyy"),
+)
+_NF_SYSTIME_TOKENS: tuple[_NfToken, ...] = (
+    _NfToken("date", "h"),
+    _NfToken("lit", ":"),
+    _NfToken("date", "mm"),
+    _NfToken("lit", ":"),
+    _NfToken("date", "ss"),
+    _NfToken("lit", " "),
+    _NfToken("date", "ampm:AM/PM"),
+)
 
 
 @dataclass(frozen=True)
@@ -236,8 +256,9 @@ def _nf_split_sections(fmt: str) -> list[str] | None:
 def _nf_parse_bracket(inner: str) -> tuple[str, object] | None:
     """Classify the contents of a `[...]` bracket token.
 
-    Returns `("elapsed", code)`, `("lit", text)`, `("cond", _NfCondition)`,
-    `("ignore", None)`, or `None` for invalid bracket syntax.
+    Returns `("elapsed", code)`, `("sysdate", "F800")`, `("systime", "F400")`,
+    `("lit", text)`, `("cond", _NfCondition)`, `("ignore", None)`, or `None`
+    for invalid bracket syntax.
     """
     if not inner:
         return None
@@ -245,7 +266,13 @@ def _nf_parse_bracket(inner: str) -> tuple[str, object] | None:
     if lower[0] in ("h", "m", "s") and all(c == lower[0] for c in lower):
         return ("elapsed", f"e{lower[0]}:{len(lower)}")
     if inner[0] == "$":
-        sym = inner[1:].split("-", 1)[0]
+        sym, sep, locale = inner[1:].partition("-")
+        if not sym and sep:
+            code = locale.upper().lstrip("0")
+            if code == "F800":
+                return ("sysdate", "F800")
+            if code == "F400":
+                return ("systime", "F400")
         return ("lit", sym) if sym else ("ignore", None)
     for op in ("<=", ">=", "<>", "<", ">", "="):
         if inner.startswith(op):
@@ -308,6 +335,9 @@ def _nf_lex_section(sec: str) -> tuple[list[_NfToken], _NfCondition | None] | No
             if kind == "elapsed":
                 assert isinstance(payload, str)
                 tokens.append(_NfToken("date", payload))
+            elif kind in ("sysdate", "systime"):
+                assert isinstance(payload, str)
+                tokens.append(_NfToken(kind, payload))
             elif kind == "lit":
                 assert isinstance(payload, str)
                 tokens.append(_NfToken("lit", payload))
@@ -326,7 +356,7 @@ def _nf_lex_section(sec: str) -> tuple[list[_NfToken], _NfCondition | None] | No
         elif sec[i : i + 3].lower() == "a/p":
             tokens.append(_NfToken("date", f"ampm:{sec[i]}/{sec[i + 2]}"))
             i += 3
-        elif ch in ("E", "e") and i + 1 < n and sec[i + 1] in ("+", "-"):
+        elif ch == "E" and i + 1 < n and sec[i + 1] in ("+", "-"):
             tokens.append(_NfToken("exp", "E" + sec[i + 1]))
             i += 2
         elif ch.lower() in ("y", "m", "d", "h", "s"):
@@ -359,6 +389,9 @@ def _nf_lex_section(sec: str) -> tuple[list[_NfToken], _NfCondition | None] | No
         elif ch in ("0", "#", "?"):
             tokens.append(_NfToken("digit", ch))
             i += 1
+        elif "1" <= ch <= "9":
+            tokens.append(_NfToken("lit_digit", ch))
+            i += 1
         elif ch == ".":
             tokens.append(_NfToken("dot", "."))
             i += 1
@@ -374,7 +407,7 @@ def _nf_lex_section(sec: str) -> tuple[list[_NfToken], _NfCondition | None] | No
         elif ch == "@":
             tokens.append(_NfToken("at", "@"))
             i += 1
-        elif ch in _NF_UNQUOTED_LITERALS or ("1" <= ch <= "9") or ord(ch) > 127:
+        elif ch in _NF_UNQUOTED_LITERALS or ord(ch) > 127:
             tokens.append(_NfToken("lit", ch))
             i += 1
         else:
@@ -411,7 +444,7 @@ def _nf_compile_date_section(
                 continue
             resolved.append(_NfToken("lit", "."))
             i += 1
-        elif tok.kind == "digit":
+        elif tok.kind in ("digit", "lit_digit"):
             return None
         elif tok.kind in ("comma", "slash", "dot", "percent"):
             resolved.append(_NfToken("lit", tok.text))
@@ -440,15 +473,6 @@ def _nf_compile_date_section(
             resolved[idx] = _NfToken("date", "mon" if code == "m" else "mmon")
 
     has_ampm = any(t.kind == "date" and t.text.startswith("ampm:") for t in resolved)
-    has_seconds = any(
-        t.kind == "date" and (t.text in ("s", "ss") or t.text.startswith(("es:", "fsec:")))
-        for t in resolved
-    )
-    has_time = has_seconds or any(
-        t.kind == "date"
-        and (t.text in ("h", "hh", "min", "mmin") or t.text.startswith(("eh:", "em:", "ampm:")))
-        for t in resolved
-    )
     fsec_digits = max(
         (
             int(t.text.split(":")[1])
@@ -463,8 +487,6 @@ def _nf_compile_date_section(
         date_spec=_NfDateSpec(
             tokens=tuple(resolved),
             has_ampm=has_ampm,
-            has_time=has_time,
-            has_seconds=has_seconds,
             fsec_digits=fsec_digits,
         ),
     )
@@ -483,6 +505,8 @@ def _nf_compile_numeric_spec(
             normalized.append(_NfToken("lit", "%"))
         elif tok.kind == "slash":
             normalized.append(_NfToken("lit", "/"))
+        elif tok.kind == "lit_digit":
+            normalized.append(_NfToken("lit", tok.text))
         elif tok.kind == "dot":
             dot_indices.append(len(normalized))
             normalized.append(tok)
@@ -582,19 +606,16 @@ def _nf_try_compile_fraction(
         return None
     num_tokens = before[num_start:num_end]
 
-    # Denominator: contiguous digit placeholders and/or ASCII digits immediately after `/`.
+    # Denominator: contiguous digit placeholders and/or unquoted ASCII digits after `/`.
     denom_end = 0
-    while denom_end < len(after) and (
-        after[denom_end].kind == "digit"
-        or (after[denom_end].kind == "lit" and after[denom_end].text.isdigit())
-    ):
+    while denom_end < len(after) and after[denom_end].kind in ("digit", "lit_digit"):
         denom_end += 1
     if denom_end == 0:
         return None
     denom_raw = after[:denom_end]
     trailing_raw = after[denom_end:]
 
-    has_fixed_digit = any(t.kind == "lit" for t in denom_raw)
+    has_fixed_digit = any(t.kind == "lit_digit" for t in denom_raw)
     if has_fixed_digit:
         denom_str = "".join(t.text for t in denom_raw)
         if not denom_str.isdigit() or int(denom_str) <= 0:
@@ -632,6 +653,8 @@ def _nf_try_compile_fraction(
             elif tok.kind == "percent":
                 percent_count += 1
                 int_tokens.append(_NfToken("lit", "%"))
+            elif tok.kind == "lit_digit":
+                int_tokens.append(_NfToken("lit", tok.text))
             else:
                 int_tokens.append(tok)
         sep_tokens: list[_NfToken] = []
@@ -639,8 +662,8 @@ def _nf_try_compile_fraction(
             if tok.kind == "percent":
                 percent_count += 1
                 sep_tokens.append(_NfToken("lit", "%"))
-            elif tok.kind == "comma":
-                sep_tokens.append(_NfToken("lit", ","))
+            elif tok.kind in ("comma", "lit_digit"):
+                sep_tokens.append(_NfToken("lit", tok.text))
             else:
                 sep_tokens.append(tok)
     else:
@@ -650,8 +673,8 @@ def _nf_try_compile_fraction(
             if tok.kind == "percent":
                 percent_count += 1
                 sep_tokens.append(_NfToken("lit", "%"))
-            elif tok.kind == "comma":
-                sep_tokens.append(_NfToken("lit", ","))
+            elif tok.kind in ("comma", "lit_digit"):
+                sep_tokens.append(_NfToken("lit", tok.text))
             else:
                 sep_tokens.append(tok)
 
@@ -660,8 +683,8 @@ def _nf_try_compile_fraction(
         if tok.kind == "percent":
             percent_count += 1
             trailing_tokens.append(_NfToken("lit", "%"))
-        elif tok.kind == "comma":
-            trailing_tokens.append(_NfToken("lit", ","))
+        elif tok.kind in ("comma", "lit_digit"):
+            trailing_tokens.append(_NfToken("lit", tok.text))
         else:
             trailing_tokens.append(tok)
 
@@ -693,6 +716,23 @@ def _nf_compile_section(sec: str) -> _NfSection | None:
     if not tokens:
         return _NfSection(kind="empty", condition=condition)
 
+    has_sys = any(t.kind in ("sysdate", "systime") for t in tokens)
+    if has_sys:
+        has_explicit = any(t.kind in ("date", "digit", "general", "at", "exp") for t in tokens)
+        expanded: list[_NfToken] = []
+        for tok in tokens:
+            if tok.kind == "sysdate":
+                if not has_explicit:
+                    expanded.extend(_NF_SYSDATE_TOKENS)
+            elif tok.kind == "systime":
+                if not has_explicit:
+                    expanded.extend(_NF_SYSTIME_TOKENS)
+            else:
+                expanded.append(tok)
+        tokens = expanded
+        if not tokens:
+            return _NfSection(kind="empty", condition=condition)
+
     has_date = any(t.kind == "date" for t in tokens)
     has_digit = any(t.kind == "digit" for t in tokens)
     has_general = any(t.kind == "general" for t in tokens)
@@ -706,7 +746,9 @@ def _nf_compile_section(sec: str) -> _NfSection | None:
         if has_digit or has_exp or has_at:
             return None
         gen_tokens = tuple(
-            _NfToken("lit", t.text) if t.kind in ("comma", "slash", "dot", "percent") else t
+            _NfToken("lit", t.text)
+            if t.kind in ("comma", "slash", "dot", "percent", "lit_digit")
+            else t
             for t in tokens
         )
         return _NfSection(kind="general", condition=condition, tokens=gen_tokens)
@@ -715,7 +757,9 @@ def _nf_compile_section(sec: str) -> _NfSection | None:
         if has_digit or has_exp:
             return None
         text_tokens = tuple(
-            _NfToken("lit", t.text) if t.kind in ("comma", "slash", "dot", "percent") else t
+            _NfToken("lit", t.text)
+            if t.kind in ("comma", "slash", "dot", "percent", "lit_digit")
+            else t
             for t in tokens
         )
         return _NfSection(kind="text", condition=condition, tokens=text_tokens)
@@ -943,18 +987,17 @@ def _nf_format_fraction(abs_val: Decimal, spec: _NfFractionSpec) -> tuple[str, b
     """Format non-negative *abs_val* using a fraction layout."""
     scale_exp = 2 * spec.percent_count - 3 * spec.scale_commas
     scaled = abs_val.scaleb(scale_exp) if scale_exp else abs_val
-    val_float = float(scaled)
 
     if spec.has_int_part:
-        int_part = int(math.floor(val_float))
-        rem = val_float - int_part
+        int_part = int(scaled.to_integral_value(rounding="ROUND_FLOOR"))
+        rem = scaled - Decimal(int_part)
     else:
         int_part = 0
-        rem = val_float
+        rem = scaled
 
     if spec.fixed_denom is not None:
         denom = spec.fixed_denom
-        num = int(Decimal(str(rem * denom)).quantize(Decimal(1), rounding="ROUND_HALF_UP"))
+        num = int(_nf_quantize_decimal(rem * Decimal(denom), 0))
         if spec.has_int_part and num >= denom:
             int_part += num // denom
             num %= denom
@@ -983,7 +1026,8 @@ def _nf_format_fraction(abs_val: Decimal, spec: _NfFractionSpec) -> tuple[str, b
         if has_q:
             num_blank = "".join(" " if t.text == "?" else "" for t in spec.num_tokens)
             denom_blank = "".join(
-                " " if (t.kind == "lit" or t.text == "?") else "" for t in spec.denom_tokens
+                " " if (t.kind in ("lit", "lit_digit") or t.text == "?") else ""
+                for t in spec.denom_tokens
             )
             sep_blank = " " * len(sep_text)
             return f"{int_text}{sep_blank}{num_blank} {denom_blank}{trail_text}", is_zero
@@ -1023,34 +1067,23 @@ def _nf_serial_to_ymd_weekday(serial_days: int) -> tuple[int, int, int, int]:
 
 
 def _nf_format_date(value: float, spec: _NfDateSpec) -> str | XlError:
-    """Format an Excel serial number using a compiled date/time section."""
+    """Format an Excel serial number using a compiled date/time section.
+
+    Rounds total seconds once to `spec.fsec_digits` (nearest second when no
+    fractional seconds are displayed) before splitting date and time fields,
+    keeping `yyyy-mm-dd`, `hh:mm`, and `hh:mm:ss` on one consistent clock.
+    """
     if not math.isfinite(value) or value < 0.0 or value >= _NF_MAX_DATE_SERIAL:
         return XlError.VALUE
 
     dec_serial = Decimal(f"{value:.15g}")
-    if not spec.has_time:
-        serial_days = int(dec_serial.to_integral_value(rounding="ROUND_FLOOR"))
-        rem_sec = 0
-        fsec_str = ""
-        total_int_sec = serial_days * 86400
-    else:
-        total_sec_dec = dec_serial * Decimal(86400)
-        if spec.has_seconds:
-            rounded_sec = _nf_quantize_decimal(total_sec_dec, spec.fsec_digits)
-        else:
-            # Round to milliseconds to eliminate IEEE-754 noise (e.g. 44999.99999999999 -> 45000)
-            # while still truncating whole seconds when `s` is not displayed.
-            rounded_sec = _nf_quantize_decimal(total_sec_dec, 3)
-
-        total_int_sec = int(rounded_sec.to_integral_value(rounding="ROUND_FLOOR"))
-        serial_days, rem_sec = divmod(total_int_sec, 86400)
-        if spec.fsec_digits > 0:
-            _, fsec_str = _nf_split_decimal(rounded_sec, spec.fsec_digits)
-        else:
-            fsec_str = ""
-
+    total_sec_dec = dec_serial * Decimal(86400)
+    rounded_sec = _nf_quantize_decimal(total_sec_dec, spec.fsec_digits)
+    total_int_sec = int(rounded_sec.to_integral_value(rounding="ROUND_FLOOR"))
+    serial_days, rem_sec = divmod(total_int_sec, 86400)
     if serial_days >= int(_NF_MAX_DATE_SERIAL):
         return XlError.VALUE
+    fsec_str = _nf_split_decimal(rounded_sec, spec.fsec_digits)[1] if spec.fsec_digits > 0 else ""
 
     year, month, day, weekday = _nf_serial_to_ymd_weekday(serial_days)
     hour24, rem = divmod(rem_sec, 3600)
@@ -1118,6 +1151,24 @@ def _nf_format_date(value: float, spec: _NfDateSpec) -> str | XlError:
     return "".join(out)
 
 
+def _nf_split_numeric_and_text_sections(
+    sections: tuple[_NfSection, ...],
+) -> tuple[tuple[_NfSection, ...], _NfSection | None]:
+    """Split compiled sections into `(numeric_sections, text_section)`.
+
+    In 2- and 3-section formats, a trailing unconditional `@` section (such as
+    `h:mm;@` or `0.00;@`) acts as the text section rather than a numeric slot.
+    """
+    count = len(sections)
+    if count == 4:
+        return sections[:3], sections[3]
+    if count in (2, 3) and sections[-1].kind == "text" and sections[-1].condition is None:
+        return sections[:-1], sections[-1]
+    if count == 1 and sections[0].kind == "text":
+        return sections, sections[0]
+    return sections, None
+
+
 def _nf_select_numeric_section(
     sections: tuple[_NfSection, ...], value: float
 ) -> tuple[_NfSection, bool] | None:
@@ -1134,21 +1185,17 @@ def _nf_select_numeric_section(
             if value < 0:
                 return sections[1], False
             return sections[0], False
-        # 3 or 4 sections: pos ; neg ; zero [; text]
+        # 3 sections: pos ; neg ; zero
         if value > 0:
             return sections[0], False
         if value < 0:
             return sections[1], False
         return sections[2], False
 
-    # Conditional sections: evaluate in order across numeric slots (up to first 3 sections).
-    numeric_slots = sections[:3] if len(sections) == 4 else sections
-    for idx, sec in enumerate(numeric_slots):
+    for sec in sections:
         if sec.condition is not None:
             if _nf_condition_matches(sec.condition, value):
-                suppress_minus = (
-                    idx == 1 and value < 0 and _nf_condition_is_strictly_negative(sec.condition)
-                )
+                suppress_minus = value < 0 and _nf_condition_is_strictly_negative(sec.condition)
                 return sec, (value < 0 and not suppress_minus)
         else:
             # First unconditional section acts as the fallback ("else") branch.
@@ -1179,9 +1226,6 @@ def _nf_format_section_for_number(
     if sec.kind == "literal":
         body = "".join(t.text for t in sec.tokens)
         return f"-{body}" if auto_minus and value != 0 else body
-
-    if not math.isfinite(value):
-        return format_general_number(value)
 
     abs_dec = Decimal(f"{abs(value):.15g}")
     if sec.kind == "fixed":
@@ -1219,30 +1263,38 @@ def _nf_format_section_for_text(sec: _NfSection, text: str) -> str:
     return text
 
 
-def format_excel_text(value: float | str, format_text: str) -> str | XlError:
-    """Format a coerced number or non-numeric text value with an Excel format string.
+def format_excel_text(value: float | str | bool, format_text: str) -> str | XlError:
+    """Format a coerced number, boolean, or non-numeric text value with an Excel format string.
 
     Args:
-        value: A numeric value (`float`) or non-numeric string (`str`).
+        value: A numeric value (`float`), boolean (`bool`), or non-numeric string (`str`).
         format_text: Excel custom number format code string.
 
     Returns:
-        Formatted string, or `XlError.VALUE` if `format_text` is syntactically
-        invalid or if a date format is applied to an out-of-range serial number.
+        Formatted string, `XlError.NUM` for non-finite floats, or `XlError.VALUE`
+        if `format_text` is syntactically invalid, no conditional section matches,
+        or a date format is applied to an out-of-range serial number.
     """
     sections = _nf_parse_format(format_text)
     if sections is None:
         return XlError.VALUE
 
+    if isinstance(value, bool):
+        return "TRUE" if value else "FALSE"
+
+    numeric_sections, text_section = _nf_split_numeric_and_text_sections(sections)
+
     if isinstance(value, str):
-        if len(sections) == 4:
-            return _nf_format_section_for_text(sections[3], value)
-        if len(sections) == 1 and sections[0].kind == "text":
-            return _nf_format_section_for_text(sections[0], value)
+        if text_section is not None:
+            return _nf_format_section_for_text(text_section, value)
         return value
 
-    selected = _nf_select_numeric_section(sections, float(value))
+    num = float(value)
+    if not math.isfinite(num):
+        return XlError.NUM
+
+    selected = _nf_select_numeric_section(numeric_sections, num)
     if selected is None:
-        return ""
+        return XlError.VALUE
     sec, auto_minus = selected
-    return _nf_format_section_for_number(sec, float(value), auto_minus=auto_minus)
+    return _nf_format_section_for_number(sec, num, auto_minus=auto_minus)

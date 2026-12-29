@@ -108,7 +108,7 @@ def text_format(value: CellValue, format_text: CellValue) -> str | XlError:
         return fmt_scalar
     fmt = to_string(cast(CellValue, fmt_scalar))
     if isinstance(scalar, bool):
-        return to_string(scalar)
+        return format_excel_text(scalar, fmt)
     n = to_number(cast(CellValue, scalar))
     if isinstance(n, XlError):
         return format_excel_text(to_string(cast(CellValue, scalar)), fmt)

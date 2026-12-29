@@ -111,6 +111,7 @@ def test_text_format_codes_parity() -> None:
         _make_node("S!A4", None, -1234.5),
         _make_node("S!A5", None, 45306),
         _make_node("S!A6", None, "abc"),
+        _make_node("S!A7", None, 45306 + (23 * 3600 + 59 * 60 + 59.6) / 86400),
         _make_node("S!B1", '=TEXT(S!A1, "##")', None),
         _make_node("S!B2", '=TEXT(S!A2, "##")', None),
         _make_node("S!B3", '=TEXT(S!A3, "##")', None),
@@ -127,9 +128,15 @@ def test_text_format_codes_parity() -> None:
         _make_node("S!B14", '=TEXT(S!A1, "#%")', None),
         _make_node("S!B15", '=TEXT(S!A6, "0;0;0;""hi ""@")', None),
         _make_node("S!B16", '=TEXT(-1, "yyyy-mm-dd")', None),
+        _make_node("S!B17", '=TEXT(S!A7, "yyyy-mm-dd")', None),
+        _make_node("S!B18", '=TEXT(S!A7, "hh:mm")', None),
+        _make_node("S!B19", '=TEXT(-0.25, "h:mm;@")', None),
+        _make_node("S!B20", '=TEXT(50, "[>100]0")', None),
+        _make_node("S!B21", '=TEXT(-5, "[<0]0")', None),
+        _make_node("S!B22", '=TEXT(S!A5, "[$-F800]")', None),
     )
 
-    targets = [f"S!B{i}" for i in range(1, 17)]
+    targets = [f"S!B{i}" for i in range(1, 23)]
     results = evaluate_targets(graph, targets)
     assert results == {
         "S!B1": "",
@@ -148,4 +155,10 @@ def test_text_format_codes_parity() -> None:
         "S!B14": "%",
         "S!B15": "hi abc",
         "S!B16": XlError.VALUE,
+        "S!B17": "2024-01-16",
+        "S!B18": "00:00",
+        "S!B19": XlError.VALUE,
+        "S!B20": XlError.VALUE,
+        "S!B21": "5",
+        "S!B22": "Monday, January 15, 2024",
     }
