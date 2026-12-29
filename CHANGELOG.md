@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.6.4 (2026-12-29)
+
+### Bug Fixes
+
+- **evaluator**: Bound Python call-stack depth on deep formula chains
+  ([`154331c`](https://github.com/Teal-Insights/excel-grapher/commit/154331c4c6cd121c0c72812ba79778ff70c81575))
+
+- **evaluator**: Guard nested formulas and preserve callbacks and warnings on unwind
+  ([`17a2286`](https://github.com/Teal-Insights/excel-grapher/commit/17a22867527ca050ec793b703a3b7d03fc5f4177))
+
+- **evaluator**: Isolate _call_stack_set and _warning_index in nested trampolines
+  ([`2203861`](https://github.com/Teal-Insights/excel-grapher/commit/220386142202ade9e1824c51ecffeb56e614cacb))
+
+
 ## v25.6.3 (2026-12-29)
 
 ### Bug Fixes
