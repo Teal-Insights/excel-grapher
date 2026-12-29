@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.6.0 (2026-12-29)
+
+### Bug Fixes
+
+- **core**: Align AVERAGEIF shape check and numeric filtering with Excel
+  ([`ffdee69`](https://github.com/Teal-Insights/excel-grapher/commit/ffdee69d417025989a28ceb507ba56de7e227090))
+
+### Continuous Integration
+
+- **release**: Serialize release workflow runs with concurrency group
+  ([`47c8453`](https://github.com/Teal-Insights/excel-grapher/commit/47c8453a76b26e3370e062b901a3550ebe0a2f02))
+
+### Features
+
+- **core**: Support Excel top-left-anchor resizing for SUMIF and AVERAGEIF
+  ([`d20d371`](https://github.com/Teal-Insights/excel-grapher/commit/d20d3716f33faecf820082c4d3195f80784eaa9d))
+
+
 ## v25.5.1 (2026-12-28)
 
 ### Bug Fixes
