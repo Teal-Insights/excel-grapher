@@ -54,6 +54,10 @@ def test_xl_lookup_cell_restores_stringified_numbers_not_overrides() -> None:
     assert excel.xl_lookup_cell(1, 1) == 1
     assert excel.xl_lookup_cell("2", 1) == "2"
     assert excel.xl_lookup_cell("Ghana", "Ghana") == "Ghana"
+    assert excel.xl_lookup_cell(1.0, True) is True
+    assert excel.xl_lookup_cell(0.0, False) is False
+    assert excel.xl_lookup_cell(2.0, True) == 2.0
+    assert excel.xl_lookup_cell(True, 1) is True
 
 
 def test_xl_typed_range_restores_stringified_cells_not_overrides() -> None:

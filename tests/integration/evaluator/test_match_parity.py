@@ -97,6 +97,87 @@ def test_match_parity_error_precedence_over_match_type() -> None:
     assert results["S!B4"] == XlError.DIV
 
 
+def test_match_parity_approximate_ignores_mismatched_types() -> None:
+    """Approximate MATCH compares only cells of the same Excel type (issue #1158)."""
+    graph = _make_graph(
+        _make_node("S!A1", None, 1.0),
+        _make_node("S!A2", None, "x"),
+        _make_node("S!A3", None, 2.0),
+        _make_node("S!D1", None, 2.0),
+        _make_node("S!D2", None, "x"),
+        _make_node("S!D3", None, 1.0),
+        _make_node("S!B1", "=MATCH(1, S!A1:S!A3, 1)", None),
+        _make_node("S!B2", "=MATCH(1.5, S!A1:S!A3, 1)", None),
+        _make_node("S!B3", "=MATCH(2, S!A1:S!A3, 1)", None),
+        _make_node("S!B4", '=MATCH("z", S!A1:S!A3, 1)', None),
+        _make_node("S!B5", "=MATCH(1.5, S!D1:S!D3, -1)", None),
+        _make_node("S!B6", "=MATCH(1, S!D1:S!D3, -1)", None),
+    )
+
+    results = evaluate_targets(graph, ["S!B1", "S!B2", "S!B3", "S!B4", "S!B5", "S!B6"])
+    assert results["S!B1"] == 1
+    assert results["S!B2"] == 1
+    assert results["S!B3"] == 3
+    assert results["S!B4"] == 2
+    assert results["S!B5"] == 1
+    assert results["S!B6"] == 3
+
+
+def test_match_parity_approximate_kb_blanks_bools_and_errors() -> None:
+    """Approximate MATCH isolates KB 213476 mixed types, blanks, bools, and errors."""
+    graph = _make_graph(
+        # KB 213476 layout: {1, 2, 3, "b", "c"}
+        _make_node("S!A1", None, 1.0),
+        _make_node("S!A2", None, 2.0),
+        _make_node("S!A3", None, 3.0),
+        _make_node("S!A4", None, "b"),
+        _make_node("S!A5", None, "c"),
+        # Numeric strings: {"1", "2"}
+        _make_node("S!C1", None, "1"),
+        _make_node("S!C2", None, "2"),
+        # Boolean + numbers: {1, TRUE, 2}
+        _make_node("S!D1", None, 1.0),
+        _make_node("S!D2", None, True),
+        _make_node("S!D3", None, 2.0),
+        # Interior / trailing blanks: ascending {1, None, 2, None}, descending {2, None, 1}
+        _make_node("S!E1", None, 1.0),
+        _make_node("S!E2", None, None),
+        _make_node("S!E3", None, 2.0),
+        _make_node("S!E4", None, None),
+        _make_node("S!F1", None, 2.0),
+        _make_node("S!F2", None, None),
+        _make_node("S!F3", None, 1.0),
+        # Error cell in lookup array: {1, #DIV/0!, 2}
+        _make_node("S!G1", None, 1.0),
+        _make_node("S!G2", None, XlError.DIV),
+        _make_node("S!G3", None, 2.0),
+        # Targets
+        _make_node("S!B1", '=MATCH("a", S!A1:S!A5, 1)', None),
+        _make_node("S!B2", "=MATCH(99999, S!A1:S!A5, 1)", None),
+        _make_node("S!B3", "=MATCH(1, S!C1:S!C2, 1)", None),
+        _make_node("S!B4", "=MATCH(1, S!D2, 1)", None),
+        _make_node("S!B5", "=MATCH(1.5, S!D1:S!D3, 1)", None),
+        _make_node("S!B6", "=MATCH(1.5, S!E1:S!E4, 1)", None),
+        _make_node("S!B7", "=MATCH(5, S!E1:S!E4, 1)", None),
+        _make_node("S!B8", "=MATCH(1, S!F1:S!F3, -1)", None),
+        _make_node("S!B9", "=MATCH(1.5, S!G1:S!G3, 1)", None),
+        _make_node("S!B10", '=MATCH("z", S!G1:S!G3, 1)', None),
+    )
+
+    targets = [f"S!B{i}" for i in range(1, 11)]
+    results = evaluate_targets(graph, targets)
+    assert results["S!B1"] == XlError.NA
+    assert results["S!B2"] == 3
+    assert results["S!B3"] == XlError.NA
+    assert results["S!B4"] == XlError.NA
+    assert results["S!B5"] == 1
+    assert results["S!B6"] == 1
+    assert results["S!B7"] == 3
+    assert results["S!B8"] == 3
+    assert results["S!B9"] == 1
+    assert results["S!B10"] == XlError.NA
+
+
 def test_match_parity_approximate_skips_error_cells() -> None:
     """Approximate MATCH (1, default, -1) skips error cells in lookup_array (#1157)."""
     graph = _make_graph(

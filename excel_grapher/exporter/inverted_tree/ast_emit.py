@@ -1416,11 +1416,12 @@ def _natives_tuple(addresses: Sequence[CanonicalAddress], ctx: EmitContext) -> s
 def _view_preserves_excel_types(
     owner: BoundSeries, addresses: Sequence[CanonicalAddress], ctx: EmitContext
 ) -> bool:
-    """False when a series view would stringify numeric workbook cells."""
+    """False when a series view would coerce workbook cells across Excel types."""
     if owner.direction not in {"constant", "input"} or ctx.graph is None:
         return True
     string_dtype = owner.dtype in {"string", "str"}
     int_dtype = owner.dtype in {"int", "integer"}
+    numeric_dtype = owner.dtype in {"float", "int", "integer"}
     for address in addresses:
         node = ctx.graph.get_node(address)
         if node is None or node.has_formula or node.value is None:
@@ -1428,6 +1429,8 @@ def _view_preserves_excel_types(
         if string_dtype and not isinstance(node.value, str):
             return False
         if int_dtype and isinstance(node.value, str):
+            return False
+        if numeric_dtype and isinstance(node.value, bool):
             return False
     return True
 

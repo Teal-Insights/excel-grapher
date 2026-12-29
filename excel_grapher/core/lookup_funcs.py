@@ -15,7 +15,6 @@ from typing import cast
 
 from excel_grapher.core.coercions import (
     as_scalar,
-    excel_casefold,
     excel_compare_key,
     to_number,
     wildcard_regex,
@@ -178,18 +177,34 @@ def _values_match(a: object, b: object) -> bool:
     return _exact_match(a, b, wildcards=True)
 
 
-def _compare_values(a: object, b: object) -> int:
-    a = _as_scalar(a)
-    b = _as_scalar(b)
-    an = to_number(a)
-    bn = to_number(b)
-    if not isinstance(an, XlError) and not isinstance(bn, XlError):
-        return -1 if an < bn else 1 if an > bn else 0
-    if isinstance(a, str) and isinstance(b, str):
-        af = excel_casefold(a)
-        bf = excel_casefold(b)
-        return -1 if af < bf else 1 if af > bf else 0
-    return 0
+def _key_before(
+    left: tuple[int, float | str | bool], right: tuple[int, float | str | bool]
+) -> bool:
+    """Whether `left` sorts before `right` in Excel's number < text < logical order."""
+    if left[0] != right[0]:
+        return left[0] < right[0]
+    return cast(float, left[1]) < cast(float, right[1])
+
+
+def _compare_values(cell: object, lookup: object) -> int | None:
+    """Compare a lookup cell against `lookup` when both share an Excel type.
+
+    Returns `-1`, `0`, or `1` when `cell` and `lookup` belong to the same
+    Excel value type (number, text, or logical), or `None` when `cell` is
+    blank, either side is an error, or their types differ. A blank `lookup`
+    value compares as numeric `0` (matching `_exact_match`).
+    """
+    cell = _as_scalar(cell)
+    lookup = _as_scalar(lookup)
+    if cell is None or isinstance(cell, XlError) or isinstance(lookup, XlError):
+        return None
+    cell_key = excel_compare_key(cast(CellValue, cell))
+    lookup_key = excel_compare_key(cast(CellValue, lookup))
+    if cell_key[0] != lookup_key[0]:
+        return None
+    if cell_key == lookup_key:
+        return 0
+    return -1 if _key_before(cell_key, lookup_key) else 1
 
 
 def _approximate_match_index(
@@ -200,14 +215,15 @@ def _approximate_match_index(
 ) -> int | None:
     """Return the 0-based index of the last matching cell in a sorted scan.
 
-    Error cells in the lookup vector are skipped, matching Excel's approximate
-    `LOOKUP`, `MATCH` (`match_type` `1` / `-1`), `VLOOKUP`, and `HLOOKUP`.
+    Blank, error, and mismatched-type cells in the lookup vector are skipped,
+    matching Excel's approximate `LOOKUP`, `MATCH` (`match_type` `1` / `-1`),
+    `VLOOKUP`, and `HLOOKUP`.
     """
     last_match: int | None = None
     for i, cell in enumerate(cells):
-        if isinstance(cell, XlError):
-            continue
         cmp = _compare_values(cell, lookup_value)
+        if cmp is None:
+            continue
         if (cmp >= 0) if descending else (cmp <= 0):
             last_match = i
         else:
@@ -235,9 +251,12 @@ def lookup_cells(
 ) -> Scalar:
     """Excel LOOKUP over a lazy grid or nested-list array.
 
-    Error values in the lookup vector are skipped (Excel), so idioms such as
-    `LOOKUP(2, 1/(rng<>0), rng)` return the last non-error match.
+    Error values and mismatched-type cells in the lookup vector are skipped
+    (Excel), so idioms such as `LOOKUP(2, 1/(rng<>0), rng)` return the last
+    matching numeric entry.
     """
+    if isinstance(lookup_value, XlError):
+        return lookup_value
     grid = _coerce_grid(lookup_vector_or_array)
     if grid is None:
         return XlError.VALUE
@@ -381,15 +400,6 @@ def hlookup_cells(
     if last_match_idx is None:
         return XlError.NA
     return grid.at(row_index - 1, last_match_idx)
-
-
-def _key_before(
-    left: tuple[int, float | str | bool], right: tuple[int, float | str | bool]
-) -> bool:
-    """Whether `left` sorts before `right` in Excel's number < text < logical order."""
-    if left[0] != right[0]:
-        return left[0] < right[0]
-    return cast(float, left[1]) < cast(float, right[1])
 
 
 def xlookup_cells(

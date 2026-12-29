@@ -492,13 +492,21 @@ def xl_choose_range(index: object, cells: Range) -> object:
 
 
 def xl_lookup_cell(measure: object, workbook: object) -> object:
-    """Return `measure`, restoring `workbook`'s Excel type after dtype stringify.
+    """Return `measure`, restoring `workbook`'s Excel type after dtype coercion.
 
     INDEX/MATCH tables still read the bound series so `overrides` apply. A
-    string measure that is only `str(workbook)` is the series dtype hiding a
-    number or bool; Excel `INDEX` returns the worksheet type.
+    string measure that is only `str(workbook)`, or a numeric `0`/`1` measure
+    coerced from a workbook bool, is the series dtype hiding a worksheet value;
+    Excel lookups return the worksheet type.
     """
-    if measure == workbook:
+    if (
+        isinstance(workbook, bool)
+        and not isinstance(measure, bool)
+        and isinstance(measure, int | float)
+        and measure == float(workbook)
+    ):
+        return workbook
+    if measure == workbook and isinstance(measure, bool) == isinstance(workbook, bool):
         return measure
     if isinstance(measure, str) and measure == str(workbook):
         return workbook

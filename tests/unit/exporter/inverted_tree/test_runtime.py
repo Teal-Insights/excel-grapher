@@ -31,6 +31,7 @@ from excel_grapher.exporter.inverted_tree.excel import (
     xl_index,
     xl_isnumber,
     xl_le,
+    xl_lookup,
     xl_lt,
     xl_match,
     xl_max,
@@ -346,6 +347,33 @@ def test_xl_vlookup_exact_and_empty_table() -> None:
     with pytest.raises(XlError) as exc:
         xl_vlookup(1, empty, 3, False)
     assert exc.value.code == "#N/A"
+
+
+def test_xl_approximate_lookups_isolate_types() -> None:
+    """Approximate MATCH/VLOOKUP/HLOOKUP/LOOKUP ignore cells of other types (issue #1158)."""
+    assert xl_match(1.0, (1.0, "x", 2.0), 1) == 1
+    assert xl_match(1.5, (1.0, "x", 2.0), 1) == 1
+    assert xl_match(2.0, (1.0, "x", 2.0), 1) == 3
+    assert xl_match(1.5, (2.0, "x", 1.0), -1) == 1
+
+    vtable = ((1.0, None, "a"), ("x", None, "text"), (2.0, None, "b"))
+    assert xl_vlookup(1.0, vtable, 3, True) == "a"
+    assert xl_vlookup(1.5, vtable, 3, True) == "a"
+    assert xl_vlookup("z", vtable, 3, True) == "text"
+
+    err_vtable = ((1.0, "a"), ("#DIV/0!", "err"), (2.0, "b"))
+    assert xl_vlookup(1.5, err_vtable, 2, True) == "a"
+    with pytest.raises(XlError) as exc:
+        xl_vlookup("z", err_vtable, 2, True)
+    assert exc.value.code == "#N/A"
+
+    htable = ((1.0, "x", 2.0), ("a", "text", "b"))
+    assert xl_hlookup(1.0, htable, 2, True) == "a"
+    assert xl_hlookup(1.5, htable, 2, True) == "a"
+    assert xl_hlookup("z", htable, 2, True) == "text"
+
+    assert xl_lookup(1.5, (1.0, "x", 2.0), ("a", "text", "b")) == "a"
+    assert xl_lookup("z", (1.0, "x", 2.0), ("a", "text", "b")) == "text"
 
 
 def test_xl_approximate_lookups_skip_error_cells() -> None:
