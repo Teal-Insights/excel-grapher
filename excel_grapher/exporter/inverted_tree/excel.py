@@ -54,6 +54,7 @@ from excel_grapher.exporter.export_runtime.info import xl_count as _shared_count
 from excel_grapher.exporter.export_runtime.lookup import xl_hlookup as _shared_hlookup
 from excel_grapher.exporter.export_runtime.lookup import xl_lookup as _shared_lookup
 from excel_grapher.exporter.export_runtime.lookup import xl_xlookup as _shared_xlookup
+from excel_grapher.exporter.export_runtime.math import xl_averageif as _shared_averageif
 from excel_grapher.exporter.export_runtime.math import xl_countif as _shared_countif
 from excel_grapher.exporter.export_runtime.math import xl_large as _shared_large
 from excel_grapher.exporter.export_runtime.math import xl_npv as _shared_npv
@@ -674,6 +675,11 @@ def xl_stdev(*args: object) -> object:
 def xl_count(*args: object) -> object:
     """Count numeric values with the shared COUNT implementation."""
     return _shared_value(_shared_count, *args)
+
+
+def xl_averageif(*args: object) -> object:
+    """Compute AVERAGEIF with the shared criteria implementation."""
+    return _shared_value(_shared_averageif, *args)
 
 
 def xl_countif(*args: object) -> object:

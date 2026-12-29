@@ -48,6 +48,8 @@ _AST_SPECIAL_FUNCS = frozenset(
         "COLUMNS",
         "INDEX",
         "INDIRECT",
+        "SUMIF",
+        "AVERAGEIF",
         "TRUE",
         "FALSE",
     }
@@ -230,6 +232,8 @@ def _compile_special_function(
             return evaluator._eval_column(filled)
         if name == "COLUMNS":
             return evaluator._eval_columns(filled)
+        if name in {"SUMIF", "AVERAGEIF"}:
+            return evaluator._eval_criteria_if(filled, func_name=name)
         raise AssertionError(f"unhandled special function: {name}")
 
     return eval_ref_fn

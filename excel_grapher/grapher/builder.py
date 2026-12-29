@@ -91,6 +91,7 @@ from .parser import (
     FormulaNormalizer,
     _find_function_calls_with_spans,
     _split_function_args,
+    criteria_resized_ranges,
     element_aligned_range_cells,
     expand_range,
     expand_range_ref,
@@ -1460,6 +1461,27 @@ def create_dependency_graph(
             # (range spans masked) so bare endpoints in single-prefix forms are
             # never attributed to the formula's local sheet.
             if expand_ranges:
+                resized_criteria = criteria_resized_ranges(
+                    masked,
+                    current_sheet=current_sheet,
+                    sheet_bounds=sheet_bounds,
+                    ensure_sheet_bounds=_ensure_sheet_bounds,
+                    named_ranges=named_ranges,
+                    named_range_ranges=named_range_ranges,
+                )
+                if resized_criteria:
+                    masked = mask_spans(masked, [span for span, _rng in resized_criteria])
+                    for _span, eff_rng in resized_criteria:
+                        for dep_sheet, dep_a1 in expand_range(
+                            sheet=eff_rng.sheet,
+                            start_col=fastpyxl.utils.cell.get_column_letter(eff_rng.start_col),
+                            start_row=eff_rng.start_row,
+                            end_col=fastpyxl.utils.cell.get_column_letter(eff_rng.end_col),
+                            end_row=eff_rng.end_row,
+                            max_cells=max_range_cells,
+                        ):
+                            deps.append((dep_sheet, dep_a1))
+                            _note_prov(dep_sheet, dep_a1, DependencyCause.static_range)
                 lookup_tables = lookup_table_arg_spans(masked)
                 for start, end, span in parse_range_refs_with_spans(masked):
                     sheet = start.sheet if start.sheet is not None else current_sheet
@@ -2166,6 +2188,24 @@ def list_dynamic_ref_constraint_candidates(
             masked = mask_ref_only_function_calls(masked)
             norm = mask_string_literals(normalizer.normalize(masked, sheet))
             out: set[str] = set()
+            resized_criteria = criteria_resized_ranges(
+                norm,
+                current_sheet=sheet,
+                named_ranges=named_ranges,
+                named_range_ranges=named_range_ranges,
+            )
+            if resized_criteria:
+                norm = mask_spans(norm, [span for span, _rng in resized_criteria])
+                for _span, eff_rng in resized_criteria:
+                    for dep_sheet, dep_a1 in expand_range(
+                        sheet=eff_rng.sheet,
+                        start_col=fastpyxl.utils.cell.get_column_letter(eff_rng.start_col),
+                        start_row=eff_rng.start_row,
+                        end_col=fastpyxl.utils.cell.get_column_letter(eff_rng.end_col),
+                        end_row=eff_rng.end_row,
+                        max_cells=max_range_cells,
+                    ):
+                        out.add(format_key(dep_sheet, dep_a1))
             for ref in parse_standalone_cell_refs(norm):
                 sh = ref.sheet if ref.sheet is not None else sheet
                 out.add(format_key(sh, f"{ref.column}{ref.row}"))

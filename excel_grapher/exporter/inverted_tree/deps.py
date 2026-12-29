@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from fastpyxl.utils.cell import get_column_letter
+from fastpyxl.utils.cell import column_index_from_string, get_column_letter
 
 from excel_grapher.core.address_keys import (
     CanonicalAddress,
@@ -19,7 +19,12 @@ from excel_grapher.core.address_keys import (
     format_key,
     parse_cell_coords,
 )
-from excel_grapher.core.addressing import index_excel_range
+from excel_grapher.core.addressing import (
+    EXCEL_MAX_COL,
+    EXCEL_MAX_ROW,
+    index_excel_range,
+    resize_criteria_target_range,
+)
 from excel_grapher.core.excel_function_meta import is_ref_only_arg
 from excel_grapher.core.excel_function_names import (
     normalize_excel_function_name as _normalize_excel_function_name,
@@ -27,12 +32,15 @@ from excel_grapher.core.excel_function_names import (
 from excel_grapher.core.formula_ast import (
     AbsoluteAxis,
     AstNode,
+    AxisRef,
     BinaryOpNode,
+    CellRef,
     CellRefNode,
     EmptyArgNode,
     FunctionCallNode,
     NumberNode,
     RangeNode,
+    RelativeAxis,
     UnaryOpNode,
     WholeColumnNode,
     WholeRowNode,
@@ -43,6 +51,8 @@ from excel_grapher.core.formula_ast import (
 from excel_grapher.core.range_shorthand import (
     expand_whole_column_span_deps,
     expand_whole_row_span_deps,
+    resolve_whole_column_span,
+    resolve_whole_row_span,
 )
 from excel_grapher.core.types import ExcelRange, XlError
 from excel_grapher.exporter.inverted_tree import excel as inverted_excel
@@ -665,6 +675,153 @@ def iter_ref_addresses(
     raise InvertedTreeExportError(
         f"expected a range, whole-column, or whole-row ref, got {type(node).__name__}"
     )
+
+
+def _shift_axis(axis: AxisRef, delta: int) -> AxisRef:
+    """Shift an `AxisRef` by `delta`, preserving relative vs absolute intent."""
+    if isinstance(axis, AbsoluteAxis):
+        return AbsoluteAxis(axis.index + delta)
+    return RelativeAxis(axis.offset + delta)
+
+
+def _criteria_ref_geometry(
+    node: AstNode,
+    host_cell: CanonicalAddress,
+    graph: DependencyGraph | None,
+    *,
+    func_name: str,
+    is_criteria: bool,
+    error_prefix: str,
+) -> ExcelRange:
+    """Resolve one static `SUMIF`/`AVERAGEIF` worksheet reference to `ExcelRange`."""
+    if isinstance(node, CellRefNode):
+        sheet, row, col = parse_cell_coords(resolve_cell_ref(node, host_cell))
+        return ExcelRange(sheet, row, col, row, col)
+    if isinstance(node, RangeNode):
+        s1, r1, c1 = parse_cell_coords(resolve_cell_ref(node.start_ref, host_cell))
+        s2, r2, c2 = parse_cell_coords(resolve_cell_ref(node.end_ref, host_cell))
+        if s1 != s2:
+            raise InvertedTreeExportError(
+                f"{error_prefix}{func_name} does not support multi-sheet ranges"
+            )
+        return ExcelRange(s1, min(r1, r2), min(c1, c2), max(r1, r2), max(c1, c2))
+    if isinstance(node, WholeColumnNode):
+        sheet, start_col, end_col = resolve_whole_column_ref(node, host_cell)
+        bounds = None if graph is None else graph.sheet_bounds
+        if bounds and sheet in bounds:
+            return resolve_whole_column_span(sheet, start_col, end_col, bounds)
+        if is_criteria:
+            raise InvertedTreeExportError(
+                f"{error_prefix}{func_name} whole-column ref requires workbook sheet_bounds"
+            )
+        c1 = column_index_from_string(start_col.upper())
+        c2 = column_index_from_string(end_col.upper())
+        return ExcelRange(sheet, 1, min(c1, c2), EXCEL_MAX_ROW, max(c1, c2))
+    if isinstance(node, WholeRowNode):
+        sheet, start_row, end_row = resolve_whole_row_ref(node, host_cell)
+        bounds = None if graph is None else graph.sheet_bounds
+        if bounds and sheet in bounds:
+            return resolve_whole_row_span(sheet, start_row, end_row, bounds)
+        if is_criteria:
+            raise InvertedTreeExportError(
+                f"{error_prefix}{func_name} whole-row ref requires workbook sheet_bounds"
+            )
+        return ExcelRange(sheet, min(start_row, end_row), 1, max(start_row, end_row), EXCEL_MAX_COL)
+    raise InvertedTreeExportError(
+        f"{error_prefix}{func_name} range arguments must be worksheet references"
+    )
+
+
+def _resized_criteria_ast_ref(
+    original: AstNode,
+    original_geom: ExcelRange,
+    effective: ExcelRange,
+    host_cell: CanonicalAddress,
+    *,
+    clipped: bool,
+) -> AstNode:
+    """Build a synthetic `CellRefNode`/`RangeNode` for `effective`, preserving axis intent."""
+    if effective == original_geom and not isinstance(original, (WholeColumnNode, WholeRowNode)):
+        return original
+    if not clipped and isinstance(original, CellRefNode):
+        top_row_axis: AxisRef = original.ref.row
+        left_col_axis: AxisRef = original.ref.col
+    elif not clipped and isinstance(original, RangeNode):
+        _s1, r1, c1 = parse_cell_coords(resolve_cell_ref(original.start_ref, host_cell))
+        _s2, r2, c2 = parse_cell_coords(resolve_cell_ref(original.end_ref, host_cell))
+        top_row_axis = original.start_ref.row if r1 <= r2 else original.end_ref.row
+        left_col_axis = original.start_ref.col if c1 <= c2 else original.end_ref.col
+    else:
+        top_row_axis = AbsoluteAxis(effective.start_row)
+        left_col_axis = AbsoluteAxis(effective.start_col)
+
+    nrows = effective.end_row - effective.start_row + 1
+    ncols = effective.end_col - effective.start_col + 1
+    start_ref = CellRef(sheet=effective.sheet, col=left_col_axis, row=top_row_axis)
+    if nrows == 1 and ncols == 1:
+        return CellRefNode(start_ref)
+    end_ref = CellRef(
+        sheet=effective.sheet,
+        col=_shift_axis(left_col_axis, ncols - 1),
+        row=_shift_axis(top_row_axis, nrows - 1),
+    )
+    return RangeNode(start_ref=start_ref, end_ref=end_ref)
+
+
+def resolve_criteria_if_ranges(
+    node: FunctionCallNode,
+    host_cell: CanonicalAddress,
+    graph: DependencyGraph | None,
+    *,
+    func_name: str,
+    host_series_id: str | None = None,
+) -> tuple[AstNode, AstNode | None]:
+    """Resolve effective `(criteria_ref, target_ref)` AST nodes for `SUMIF` / `AVERAGEIF`.
+
+    Applies Excel's top-left-anchor target resizing via `resize_criteria_target_range`
+    without mutating `node`. Both `deps.py` and `ast_emit.py` share this helper so
+    dependency collection, binding validation, and code generation always agree on
+    the effective resized rectangle.
+    """
+    error_prefix = "" if host_series_id is None else f"series {host_series_id!r}: "
+    if len(node.args) not in (2, 3):
+        raise InvertedTreeExportError(
+            f"{error_prefix}{func_name} takes 2 or 3 arguments, got {len(node.args)}"
+        )
+    crit_node = node.args[0]
+    crit_geom = _criteria_ref_geometry(
+        crit_node,
+        host_cell,
+        graph,
+        func_name=func_name,
+        is_criteria=True,
+        error_prefix=error_prefix,
+    )
+    if len(node.args) == 2 or isinstance(node.args[2], EmptyArgNode):
+        return crit_node, None
+
+    target_node = node.args[2]
+    target_geom = _criteria_ref_geometry(
+        target_node,
+        host_cell,
+        graph,
+        func_name=func_name,
+        is_criteria=False,
+        error_prefix=error_prefix,
+    )
+    try:
+        eff_crit, eff_target = resize_criteria_target_range(crit_geom, target_geom)
+    except ValueError as exc:
+        raise InvertedTreeExportError(f"{error_prefix}{func_name}: {exc}") from exc
+
+    clipped = eff_crit != crit_geom
+    eff_crit_node = _resized_criteria_ast_ref(
+        crit_node, crit_geom, eff_crit, host_cell, clipped=clipped
+    )
+    eff_target_node = _resized_criteria_ast_ref(
+        target_node, target_geom, eff_target, host_cell, clipped=clipped
+    )
+    return eff_crit_node, eff_target_node
 
 
 def _ref_only_argument_is_address_shaped(node: AstNode) -> bool:
@@ -1946,10 +2103,35 @@ class _DepCollector:
         if name == "MATCH":
             self._visit_match(node, host_cell=host_cell, host_index=host_index)
             return
+        if name in {"SUMIF", "AVERAGEIF"}:
+            self._visit_criteria_if(
+                node, host_cell=host_cell, host_index=host_index, func_name=name
+            )
+            return
         for index, arg in enumerate(node.args):
             if is_ref_only_arg(name, index) and _ref_only_argument_is_address_shaped(arg):
                 continue
             self.visit(arg, host_cell=host_cell, host_index=host_index)
+
+    def _visit_criteria_if(
+        self,
+        node: FunctionCallNode,
+        *,
+        host_cell: CanonicalAddress,
+        host_index: int,
+        func_name: str,
+    ) -> None:
+        eff_crit, eff_target = resolve_criteria_if_ranges(
+            node,
+            host_cell,
+            self.graph,
+            func_name=func_name,
+            host_series_id=self.host.series_id,
+        )
+        self.visit(eff_crit, host_cell=host_cell, host_index=host_index)
+        self.visit(node.args[1], host_cell=host_cell, host_index=host_index)
+        if eff_target is not None:
+            self.visit(eff_target, host_cell=host_cell, host_index=host_index)
 
     def _visit_offset(
         self,

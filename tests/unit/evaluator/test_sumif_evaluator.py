@@ -99,7 +99,32 @@ def test_error_in_matched_sum_cell_propagates(shaped: bool) -> None:
 
 
 @shaped_ids
-def test_mismatched_sum_range_fails_closed(shaped: bool) -> None:
-    graph = _graph([1, 2, 2], [10, 20, 5], "=SUMIF(S!A1:A3,2,S!B1:B2)", shaped=shaped)
+@pytest.mark.parametrize(
+    ("formula", "expected"),
+    [
+        ("=SUMIF(S!A1:A3,2,S!B1)", 25.0),
+        ("=SUMIF(S!A1:A3,2,S!B1:B2)", 25.0),
+        ("=SUMIF(S!A1:A3,2,S!B1:D1)", 25.0),
+        ("=SUMIF(S!A1:A2,2,S!B1:B3)", 20.0),
+    ],
+    ids=["anchor_only", "truncated", "transposed", "oversized"],
+)
+def test_mismatched_static_sum_range_resizes_from_top_left(
+    shaped: bool, formula: str, expected: float
+) -> None:
+    graph = _graph([1, 2, 2], [10, 20, 5], formula, shaped=shaped)
+    assert _eval(graph) == expected
+
+
+@shaped_ids
+def test_mismatched_dynamic_sum_range_fails_closed(shaped: bool) -> None:
+    """Dynamic 3rd arg whose shape differs from criteria range still fails closed."""
+    graph = _graph([1, 2, 2], [10, 20, 5], "=SUMIF(S!A1:A3,2,OFFSET(S!B1,0,0))", shaped=shaped)
     with pytest.raises(NotImplementedError, match="SUMIF sum_range shape"):
         _eval(graph)
+
+
+@shaped_ids
+def test_same_shape_dynamic_sum_range_works(shaped: bool) -> None:
+    graph = _graph([1, 2, 2], [10, 20, 5], "=SUMIF(S!A1:A3,2,OFFSET(S!B1:B3,0,0))", shaped=shaped)
+    assert _eval(graph) == 25.0

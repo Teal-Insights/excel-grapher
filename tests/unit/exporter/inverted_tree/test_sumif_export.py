@@ -75,10 +75,141 @@ def test_blank_range_cells_keep_rows_paired(tmp_path: Path) -> None:
     assert result == pytest.approx(20.0)
 
 
-@pytest.mark.parametrize("sum_range", ["C1:C3", "C1:F1"], ids=["shorter", "transposed"])
-def test_mismatched_sum_range_fails_closed_at_generation(tmp_path: Path, sum_range: str) -> None:
-    with pytest.raises(InvertedTreeExportError, match="SUMIF sum_range shape"):
-        _compute(tmp_path, _CELLS, f"=SUMIF(A1:A4,2,{sum_range})")
+@pytest.mark.parametrize(
+    ("formula", "expected"),
+    [
+        ("=SUMIF(A1:A4,2,C1)", 25.0),
+        ("=SUMIF(A1:A4,2,C1:C2)", 25.0),
+        ("=SUMIF(A1:A4,2,C1:F1)", 25.0),
+        ("=SUMIF(A1:A2,2,C1:C4)", 20.0),
+        ("=SUMIF(A1:A4,2,C:C)", 25.0),
+    ],
+    ids=["anchor_only", "truncated", "transposed", "oversized", "whole_col_target"],
+)
+def test_resized_sum_range_export(tmp_path: Path, formula: str, expected: float) -> None:
+    """Mismatched static `sum_range` resizes from its top-left cell to `range`'s shape."""
+    assert _compute(tmp_path, _CELLS, formula) == pytest.approx(expected)
+
+
+def test_resized_anchor_covers_bound_series_view(tmp_path: Path) -> None:
+    """Single-cell anchor `C2` resized to `B2:B5` lowers as `view(...)` over bound `vals`."""
+    workbook = write_workbook(
+        tmp_path / "sumif_resize_view.xlsx",
+        {
+            "Engine": {
+                "A2": 2020,
+                "A3": 2021,
+                "A4": 2022,
+                "A5": 2023,
+                "B2": 1,
+                "B3": 2,
+                "B4": 2,
+                "B5": 3,
+                "C2": 10,
+                "C3": 20,
+                "C4": 5,
+                "C5": 7,
+                "D2": "=SUMIF(B2:B5,2,C2)",
+            }
+        },
+    )
+    document = bindings_document(
+        series_entry(
+            "keys", "Engine!B2:B5", layout="series", direction="constant", label_column="A"
+        ),
+        series_entry("vals", "Engine!C2:C5", layout="series", direction="input", label_column="A"),
+        series_entry("result", "Engine!D2", direction="output"),
+    )
+    modules = generate_inverted(workbook, document)
+    assert "view(" in modules["internals.py"]
+    package = load_package(modules, tmp_path)
+    assert invoke_public_compute(
+        package, package.compute_result, {"vals": package.data.VALS}
+    ) == pytest.approx(25.0)
+    assert invoke_public_compute(
+        package,
+        package.compute_result,
+        {"vals": package.data.VALS.with_nested((100.0, 200.0, 50.0, 70.0))},
+    ) == pytest.approx(250.0)
+
+
+def test_resized_anchor_bound_separately_from_tail_and_unbound_tail_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """Anchor `C1` bound separately from `C2:C4` works; missing binding in `C2:C4` fails closed."""
+    workbook = write_workbook(
+        tmp_path / "sumif_split_anchor.xlsx",
+        {
+            "Engine": {
+                "A1": 1,
+                "A2": 2,
+                "A3": 2,
+                "C1": 10,
+                "C2": 20,
+                "C3": 5,
+                "E2": 2021,
+                "E3": 2022,
+                "B9": "=SUMIF(A1:A3,2,C1)",
+            }
+        },
+    )
+    split_doc = bindings_document(
+        series_entry("a1", "Engine!A1", direction="constant"),
+        series_entry("a2", "Engine!A2", direction="constant"),
+        series_entry("a3", "Engine!A3", direction="constant"),
+        series_entry("c1", "Engine!C1", direction="constant"),
+        series_entry(
+            "c_tail", "Engine!C2:C3", layout="series", direction="constant", label_column="E"
+        ),
+        series_entry("result", "Engine!B9", direction="output"),
+    )
+    package = load_package(generate_inverted(workbook, split_doc), tmp_path)
+    assert invoke_public_compute(package, package.compute_result, {}) == pytest.approx(25.0)
+
+    unbound_doc = bindings_document(
+        series_entry("a1", "Engine!A1", direction="constant"),
+        series_entry("a2", "Engine!A2", direction="constant"),
+        series_entry("a3", "Engine!A3", direction="constant"),
+        series_entry("c1", "Engine!C1", direction="constant"),
+        series_entry("result", "Engine!B9", direction="output"),
+    )
+    with pytest.raises(InvertedTreeExportError):
+        generate_inverted(workbook, unbound_doc)
+
+
+def test_oversized_and_transposed_unused_tail_need_not_be_bound(tmp_path: Path) -> None:
+    """Cells outside the resized target footprint (e.g. `C3`, `D1`) are neither bound nor read."""
+    workbook = write_workbook(
+        tmp_path / "sumif_unused_tail.xlsx",
+        {
+            "Engine": {
+                "A1": 1,
+                "A2": 2,
+                "C1": 10,
+                "C2": 20,
+                "C3": "=1/0",
+                "D1": "=1/0",
+                "B9": "=SUMIF(A1:A2,2,C1:C3)",
+                "B10": "=SUMIF(A1:A2,2,C1:D1)",
+            }
+        },
+    )
+    document = bindings_document(
+        series_entry("a1", "Engine!A1", direction="constant"),
+        series_entry("a2", "Engine!A2", direction="constant"),
+        series_entry("c1", "Engine!C1", direction="constant"),
+        series_entry("c2", "Engine!C2", direction="constant"),
+        series_entry("res_over", "Engine!B9", direction="output"),
+        series_entry("res_trans", "Engine!B10", direction="output"),
+    )
+    package = load_package(generate_inverted(workbook, document), tmp_path)
+    assert invoke_public_compute(package, package.compute_res_over, {}) == pytest.approx(20.0)
+    assert invoke_public_compute(package, package.compute_res_trans, {}) == pytest.approx(20.0)
+
+
+def test_dynamic_sum_range_fails_closed_at_generation(tmp_path: Path) -> None:
+    with pytest.raises(InvertedTreeExportError, match="SUMIF range arguments"):
+        _compute(tmp_path, _CELLS, "=SUMIF(A1:A4,2,OFFSET(C1,0,0))")
 
 
 def test_runtime_helper_ignores_errors_in_unmatched_rows() -> None:
