@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.6.3 (2026-12-29)
+
+### Bug Fixes
+
+- **core**: Snap top-level +/- cancellation residue to 0.0 (KB 78113)
+  ([`55267f9`](https://github.com/Teal-Insights/excel-grapher/commit/55267f997fad1c87c5ead308fbbfbd7b2692e9ce))
+
+### Refactoring
+
+- **core**: Share Pratt loop between root and nested expression parsing
+  ([`977416c`](https://github.com/Teal-Insights/excel-grapher/commit/977416c50240059f86af328009d352826a7a55fc))
+
+
 ## v25.6.2 (2026-12-29)
 
 ### Bug Fixes
