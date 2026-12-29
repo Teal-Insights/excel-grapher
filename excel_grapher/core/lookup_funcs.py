@@ -10,6 +10,7 @@ narrows at use sites.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import cast
 
 from excel_grapher.core.coercions import (
@@ -191,6 +192,29 @@ def _compare_values(a: object, b: object) -> int:
     return 0
 
 
+def _approximate_match_index(
+    cells: Iterable[Scalar],
+    lookup_value: object,
+    *,
+    descending: bool = False,
+) -> int | None:
+    """Return the 0-based index of the last matching cell in a sorted scan.
+
+    Error cells in the lookup vector are skipped, matching Excel's approximate
+    `LOOKUP`, `MATCH` (`match_type` `1` / `-1`), `VLOOKUP`, and `HLOOKUP`.
+    """
+    last_match: int | None = None
+    for i, cell in enumerate(cells):
+        if isinstance(cell, XlError):
+            continue
+        cmp = _compare_values(cell, lookup_value)
+        if (cmp >= 0) if descending else (cmp <= 0):
+            last_match = i
+        else:
+            break
+    return last_match
+
+
 def _vector_of(grid: Grid) -> Grid | None:
     if grid.nrows == 1 or grid.ncols == 1:
         return grid
@@ -246,17 +270,10 @@ def lookup_cells(
         lookup_flat = grid
         result_flat = result_grid
 
-    # Excel LOOKUP skips error values in the lookup vector (the
-    # LOOKUP(2, 1/(rng<>0), rng) idiom depends on this).
-    last_match_idx = None
-    for i in range(lookup_flat.size):
-        cell = lookup_flat.at_flat(i)
-        if isinstance(cell, XlError):
-            continue
-        if _compare_values(cell, lookup_value) <= 0:
-            last_match_idx = i
-        else:
-            break
+    last_match_idx = _approximate_match_index(
+        (lookup_flat.at_flat(i) for i in range(lookup_flat.size)),
+        lookup_value,
+    )
     if last_match_idx is None:
         return XlError.NA
     return result_flat.at_flat(last_match_idx)
@@ -288,21 +305,12 @@ def match_cells(
             if _exact_match(lookup_value, grid.at_flat(i), wildcards=True):
                 return i + 1
         return XlError.NA
-    if match_type_int > 0:
-        last_match = None
-        for i in range(grid.size):
-            if _compare_values(grid.at_flat(i), lookup_value) <= 0:
-                last_match = i + 1
-            else:
-                break
-        return XlError.NA if last_match is None else last_match
-    last_match = None
-    for i in range(grid.size):
-        if _compare_values(grid.at_flat(i), lookup_value) >= 0:
-            last_match = i + 1
-        else:
-            break
-    return XlError.NA if last_match is None else last_match
+    last_match_idx = _approximate_match_index(
+        (grid.at_flat(i) for i in range(grid.size)),
+        lookup_value,
+        descending=match_type_int < 0,
+    )
+    return XlError.NA if last_match_idx is None else last_match_idx + 1
 
 
 def vlookup_cells(
@@ -331,12 +339,10 @@ def vlookup_cells(
             if _exact_match(lookup_value, grid.at(i, 0), wildcards=True):
                 return grid.at(i, col_index - 1)
         return XlError.NA
-    last_match_idx = None
-    for i in range(grid.nrows):
-        if _compare_values(grid.at(i, 0), lookup_value) <= 0:
-            last_match_idx = i
-        else:
-            break
+    last_match_idx = _approximate_match_index(
+        (grid.at(i, 0) for i in range(grid.nrows)),
+        lookup_value,
+    )
     if last_match_idx is None:
         return XlError.NA
     return grid.at(last_match_idx, col_index - 1)
@@ -368,12 +374,10 @@ def hlookup_cells(
             if _exact_match(lookup_value, grid.at(0, i), wildcards=True):
                 return grid.at(row_index - 1, i)
         return XlError.NA
-    last_match_idx = None
-    for i in range(grid.ncols):
-        if _compare_values(grid.at(0, i), lookup_value) <= 0:
-            last_match_idx = i
-        else:
-            break
+    last_match_idx = _approximate_match_index(
+        (grid.at(0, i) for i in range(grid.ncols)),
+        lookup_value,
+    )
     if last_match_idx is None:
         return XlError.NA
     return grid.at(row_index - 1, last_match_idx)
