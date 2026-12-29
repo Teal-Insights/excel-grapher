@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.7.0 (2026-12-29)
+
+### Bug Fixes
+
+- **core**: Coerce dates in to_number and return #VALUE! on YEAR/MONTH/DAY arity errors
+  ([`a496894`](https://github.com/Teal-Insights/excel-grapher/commit/a4968945c52a65988c5ba477759cc360df41efc6))
+
+- **core**: Unify TEXT date rounding and tighten format edge cases
+  ([`5f7347b`](https://github.com/Teal-Insights/excel-grapher/commit/5f7347b29fb37910f5065b6c725cbf26c9ed12f0))
+
+### Features
+
+- **core**: Parse Excel custom format codes in TEXT
+  ([`a25f41c`](https://github.com/Teal-Insights/excel-grapher/commit/a25f41c43b069b442c2eb2acde311736f00f51fd))
+
+
 ## v25.6.5 (2026-12-29)
 
 ### Bug Fixes
