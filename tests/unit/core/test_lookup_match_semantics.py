@@ -134,6 +134,31 @@ def test_approximate_vlookup_hlookup_and_lookup_isolate_types() -> None:
     assert lookup_cells(XlError.DIV, [[1.0], [2.0]], [["a"], ["b"]]) == XlError.DIV
 
 
+def test_approximate_lookups_skip_error_cells() -> None:
+    """Approximate MATCH/VLOOKUP/HLOOKUP/LOOKUP skip error cells (issue #1157)."""
+    assert match_cells(1.0, [[1.0], [XlError.DIV], [2.0]], 1) == 1
+    assert match_cells(1.5, [[1.0], [XlError.DIV], [2.0]], 1) == 1
+    assert match_cells(2.0, [[1.0], [XlError.DIV], [2.0]], 1) == 3
+    assert match_cells("z", [[1.0], [XlError.DIV], [2.0]], 1) == XlError.NA
+    assert match_cells(1.5, [[2.0], [XlError.DIV], [1.0]], -1) == 1
+    assert match_cells(1.0, [[2.0], [XlError.DIV], [1.0]], -1) == 3
+
+    vtable = [[1.0, "a"], [XlError.DIV, "err"], [2.0, "b"]]
+    assert vlookup_cells(1.0, vtable, 2, True) == "a"
+    assert vlookup_cells(1.5, vtable, 2, True) == "a"
+    assert vlookup_cells(2.0, vtable, 2, True) == "b"
+    assert vlookup_cells("z", vtable, 2, True) == XlError.NA
+
+    htable = [[1.0, XlError.DIV, 2.0], ["a", "err", "b"]]
+    assert hlookup_cells(1.0, htable, 2, True) == "a"
+    assert hlookup_cells(1.5, htable, 2, True) == "a"
+    assert hlookup_cells(2.0, htable, 2, True) == "b"
+    assert hlookup_cells("z", htable, 2, True) == XlError.NA
+
+    assert lookup_cells(1.5, [[1.0], [XlError.DIV], [2.0]], [["a"], ["err"], ["b"]]) == "a"
+    assert lookup_cells("z", [[1.0], [XlError.DIV], [2.0]], [["a"], ["err"], ["b"]]) == XlError.NA
+
+
 def test_xlookup_next_smaller_and_larger_order_across_types() -> None:
     keys = [["1"], [1.0], ["abc"], [2.0]]
     assert xlookup_cells(1.5, keys, keys, None, -1) == 1.0
