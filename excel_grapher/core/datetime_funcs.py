@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import math
-from datetime import date, time, timedelta
+from datetime import date, timedelta
 from typing import cast
 
-from .coercions import as_scalar, to_number
+from .coercions import to_number
 from .types import CellValue, XlError
 
 __all__ = [
@@ -22,7 +22,7 @@ _EXCEL_MAX_SERIAL = 2_958_465
 
 
 def _serial_to_ymd(serial_number: object) -> tuple[int, int, int] | XlError:
-    """Resolve an Excel serial number, `date`, `datetime`, or `time` to `(year, month, day)`.
+    """Resolve an Excel date serial (or date/datetime/time via `to_number`) to `(year, month, day)`.
 
     Matches Excel's 1900 date system:
     - `0 <= serial < 1` (including blank `None`, `False`, and `datetime.time`) maps to `(1900, 1, 0)`.
@@ -32,16 +32,7 @@ def _serial_to_ymd(serial_number: object) -> tuple[int, int, int] | XlError:
     - Negative, non-finite, or `> 2958465` serials return `XlError.NUM`.
     - Non-numeric / non-date strings and multi-cell ranges return `XlError.VALUE`.
     """
-    scalar = as_scalar(serial_number)
-    if isinstance(scalar, XlError):
-        return scalar
-    if isinstance(scalar, date):
-        if scalar.year < 1900 or scalar.year > 9999:
-            return XlError.NUM
-        return (scalar.year, scalar.month, scalar.day)
-    if isinstance(scalar, time):
-        return (1900, 1, 0)
-    serial = to_number(cast(CellValue, scalar))
+    serial = to_number(cast(CellValue, serial_number))
     if isinstance(serial, XlError):
         return serial
     if not math.isfinite(serial) or serial < 0.0:
@@ -60,25 +51,29 @@ def _serial_to_ymd(serial_number: object) -> tuple[int, int, int] | XlError:
     return (resolved.year, resolved.month, resolved.day)
 
 
-def year_of_date(serial_number: object) -> int | XlError:
+def _extract_date_part(args: tuple[object, ...], index: int) -> int | XlError:
+    """Validate single-argument arity and return the requested `(year, month, day)` component."""
+    for arg in args:
+        if isinstance(arg, XlError):
+            return arg
+    if len(args) != 1:
+        return XlError.VALUE
+    ymd = _serial_to_ymd(args[0])
+    if isinstance(ymd, XlError):
+        return ymd
+    return ymd[index]
+
+
+def year_of_date(*args: object) -> int | XlError:
     """Return the year (1900..9999) of an Excel date (Excel `YEAR`)."""
-    ymd = _serial_to_ymd(serial_number)
-    if isinstance(ymd, XlError):
-        return ymd
-    return ymd[0]
+    return _extract_date_part(args, 0)
 
 
-def month_of_date(serial_number: object) -> int | XlError:
+def month_of_date(*args: object) -> int | XlError:
     """Return the month (1..12) of an Excel date (Excel `MONTH`)."""
-    ymd = _serial_to_ymd(serial_number)
-    if isinstance(ymd, XlError):
-        return ymd
-    return ymd[1]
+    return _extract_date_part(args, 1)
 
 
-def day_of_date(serial_number: object) -> int | XlError:
+def day_of_date(*args: object) -> int | XlError:
     """Return the day of the month (0..31) of an Excel date (Excel `DAY`)."""
-    ymd = _serial_to_ymd(serial_number)
-    if isinstance(ymd, XlError):
-        return ymd
-    return ymd[2]
+    return _extract_date_part(args, 2)

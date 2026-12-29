@@ -8,6 +8,7 @@ from typing import Any
 from excel_grapher.series_bindings.types import Scalar
 
 _EXCEL_EPOCH = datetime(1899, 12, 30)
+_EXCEL_PRE_LOTUS_EPOCH = datetime(1899, 12, 31)
 _BOOL_TRUE = frozenset({"true", "1", "yes"})
 _BOOL_FALSE = frozenset({"false", "0", "no"})
 # Bound at import time so inlined codegen keeps working when later blocks import the
@@ -39,7 +40,11 @@ def _parse_iso_datetime(text: str) -> datetime:
 
 
 def _excel_serial_to_datetime(serial: float) -> datetime:
-    """Convert an Excel day-fraction serial to a naive datetime."""
+    """Convert an Excel 1900-system day-fraction serial to a naive datetime."""
+    if 60.0 <= serial < 61.0:
+        raise ValueError(f"Excel serial {serial!r} falls on non-existent 1900-02-29")
+    if 1.0 <= serial < 60.0:
+        return _EXCEL_PRE_LOTUS_EPOCH + timedelta(days=serial)
     return _EXCEL_EPOCH + timedelta(days=serial)
 
 

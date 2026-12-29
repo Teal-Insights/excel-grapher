@@ -54,6 +54,13 @@ def _compute(
         (-1, "float", "=IFERROR(YEAR(A1),0)", 0),
         ("abc", "string", "=YEAR(A1)", "#VALUE!"),
         ("2028-08-15", "string", "=YEAR(A1)", 2028),
+        (datetime(2028, 8, 15), "datetime", "=YEAR(A1+0)", 2028),
+        (datetime(2028, 8, 15), "datetime", "=A1+1", 46981),
+        (datetime(2028, 8, 15), "datetime", "=YEAR(A1)+A1", 49008),
+        (datetime(2028, 8, 15), "datetime", "=YEAR()", "#VALUE!"),
+        (datetime(2028, 8, 15), "datetime", "=YEAR(A1,A1)", "#VALUE!"),
+        (datetime(2028, 8, 15), "datetime", "=MONTH()", "#VALUE!"),
+        (datetime(2028, 8, 15), "datetime", "=DAY(A1,A1)", "#VALUE!"),
     ],
 )
 def test_year_month_day_export(

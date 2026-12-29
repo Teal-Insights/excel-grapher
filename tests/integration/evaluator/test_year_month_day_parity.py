@@ -55,6 +55,11 @@ def test_year_month_day_parity() -> None:
         _make_node("S!B13", "=YEAR(S!A5)", None),
         _make_node("S!B14", "=MONTH(S!A6)", None),
         _make_node("S!B15", "=DAY(#REF!)", None),
+        _make_node("S!B16", "=YEAR(S!D1+0)", None),
+        _make_node("S!B17", "=S!D1+1", None),
+        _make_node("S!B18", "=YEAR(S!D1)+S!D1", None),
+        _make_node("S!B19", "=YEAR()", None),
+        _make_node("S!B20", "=YEAR(S!D1,S!D1)", None),
     )
     for row, src in (
         (1, "S!D1"),
@@ -71,10 +76,14 @@ def test_year_month_day_parity() -> None:
         (12, "S!A4"),
         (13, "S!A5"),
         (14, "S!A6"),
+        (16, "S!D1"),
+        (17, "S!D1"),
+        (18, "S!D1"),
+        (20, "S!D1"),
     ):
         graph.add_edge(f"S!B{row}", src)
 
-    targets = [f"S!B{i}" for i in range(1, 16)]
+    targets = [f"S!B{i}" for i in range(1, 21)]
     results = evaluate_targets(graph, targets)
     assert results["S!B1"] == 11
     assert results["S!B2"] == 8
@@ -91,3 +100,8 @@ def test_year_month_day_parity() -> None:
     assert results["S!B13"] == XlError.NUM
     assert results["S!B14"] == XlError.VALUE
     assert results["S!B15"] == XlError.REF
+    assert results["S!B16"] == 2028
+    assert results["S!B17"] == 46981.0
+    assert results["S!B18"] == 49008.0
+    assert results["S!B19"] == XlError.VALUE
+    assert results["S!B20"] == XlError.VALUE

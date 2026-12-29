@@ -120,3 +120,9 @@ def test_export_year_month_day_runtime_handles_dates_serials_and_errors() -> Non
     with pytest.raises(xl_error_exception) as exc_info:
         ns["xl_month"]("bad")
     assert cast(Any, exc_info.value).code == ns["XlError"].VALUE
+    with pytest.raises(xl_error_exception) as exc_info:
+        ns["xl_year"]()
+    assert cast(Any, exc_info.value).code == ns["XlError"].VALUE
+    with pytest.raises(xl_error_exception) as exc_info:
+        ns["xl_day"](46980, 46980)
+    assert cast(Any, exc_info.value).code == ns["XlError"].VALUE

@@ -88,6 +88,25 @@ def test_coerce_scalar_datetime_from_excel_serial(expected: datetime) -> None:
     assert coerce_scalar(_excel_serial_for(expected), "datetime") == expected
 
 
+@pytest.mark.parametrize(
+    "serial, expected",
+    [
+        (1, datetime(1900, 1, 1)),
+        (32, datetime(1900, 2, 1)),
+        (59, datetime(1900, 2, 28)),
+        (59.5, datetime(1900, 2, 28, 12, 0)),
+        (61, datetime(1900, 3, 1)),
+    ],
+)
+def test_coerce_scalar_datetime_early_1900_lotus_serials(serial: float, expected: datetime) -> None:
+    assert coerce_scalar(serial, "datetime") == expected
+
+
+def test_coerce_scalar_datetime_rejects_lotus_feb_29_1900() -> None:
+    with pytest.raises(ValueError, match="1900-02-29"):
+        coerce_scalar(60, "datetime")
+
+
 def test_coerce_scalar_datetime_rejects_timezone_aware() -> None:
     aware = datetime(2024, 1, 1, tzinfo=UTC)
     with pytest.raises(ValueError, match="Timezone-aware"):

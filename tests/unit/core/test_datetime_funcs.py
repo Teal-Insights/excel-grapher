@@ -4,7 +4,11 @@ from datetime import UTC, date, datetime, time
 
 import pytest
 
-from excel_grapher.core.coercions import datetime_to_excel_serial
+from excel_grapher.core.coercions import (
+    datetime_to_excel_serial,
+    excel_compare_key,
+    to_number,
+)
 from excel_grapher.core.datetime_funcs import day_of_date, month_of_date, year_of_date
 from excel_grapher.core.grid import Range
 from excel_grapher.core.types import ExcelRange, XlError
@@ -93,6 +97,7 @@ def test_string_coercion(text: str, expected: tuple[int, int, int]) -> None:
         (float("-inf"), XlError.NUM),
         (float("nan"), XlError.NUM),
         (date(1899, 12, 31), XlError.NUM),
+        (datetime(1899, 12, 31, 23, 59, 59), XlError.NUM),
         (datetime(1850, 6, 15), XlError.NUM),
         ("abc", XlError.VALUE),
         ("", XlError.VALUE),
@@ -113,6 +118,12 @@ def test_errors_and_invalid_inputs(value: object, expected_error: XlError) -> No
     assert day_of_date(value) == expected_error
 
 
+def test_wrong_arity_returns_value_error() -> None:
+    for fn in (year_of_date, month_of_date, day_of_date):
+        assert fn() == XlError.VALUE
+        assert fn(46980, 46980) == XlError.VALUE
+
+
 def test_return_types_are_plain_int() -> None:
     assert type(year_of_date(46980.5)) is int
     assert type(month_of_date(46980.5)) is int
@@ -122,6 +133,8 @@ def test_return_types_are_plain_int() -> None:
 @pytest.mark.parametrize(
     "dt, expected_serial",
     [
+        (datetime(1899, 12, 31), -1.0),
+        (datetime(1899, 12, 31, 12, 0), -0.5),
         (datetime(1900, 1, 1), 1.0),
         (datetime(1900, 1, 15), 15.0),
         (datetime(1900, 2, 28), 59.0),
@@ -131,12 +144,24 @@ def test_return_types_are_plain_int() -> None:
 )
 def test_datetime_to_excel_serial_lotus_1900(dt: datetime, expected_serial: float) -> None:
     assert datetime_to_excel_serial(dt) == expected_serial
-    assert (
-        year_of_date(expected_serial),
-        month_of_date(expected_serial),
-        day_of_date(expected_serial),
-    ) == (
-        dt.year,
-        dt.month,
-        dt.day,
-    )
+    assert to_number(dt) == expected_serial
+    if dt.year >= 1900:
+        assert (
+            year_of_date(expected_serial),
+            month_of_date(expected_serial),
+            day_of_date(expected_serial),
+        ) == (
+            dt.year,
+            dt.month,
+            dt.day,
+        )
+
+
+def test_to_number_and_compare_key_for_date_datetime_time() -> None:
+    assert to_number(datetime(2028, 8, 15, 12, 0)) == 46980.5
+    assert to_number(date(2028, 8, 15)) == 46980.0
+    assert to_number(time(12, 0)) == 0.5
+    assert to_number(time(0, 0)) == 0.0
+    assert excel_compare_key(datetime(2028, 8, 15)) == (0, 46980.0)
+    assert excel_compare_key(date(1900, 1, 1)) == (0, 1.0)
+    assert excel_compare_key(time(12, 0)) == (0, 0.5)

@@ -13,16 +13,16 @@ __all__ = [
 ]
 
 
-def xl_year(serial_number: object) -> int:
+def xl_year(*args: object) -> int:
     """Return the year of an Excel date serial or `date`/`datetime`, raising on Excel errors."""
-    return raise_if_sentinel_int(year_of_date(serial_number))
+    return raise_if_sentinel_int(year_of_date(*args))
 
 
-def xl_month(serial_number: object) -> int:
+def xl_month(*args: object) -> int:
     """Return the month of an Excel date serial or `date`/`datetime`, raising on Excel errors."""
-    return raise_if_sentinel_int(month_of_date(serial_number))
+    return raise_if_sentinel_int(month_of_date(*args))
 
 
-def xl_day(serial_number: object) -> int:
-    """Return the day of an Excel date serial or `date`/`datetime`, raising on Excel errors."""
-    return raise_if_sentinel_int(day_of_date(serial_number))
+def xl_day(*args: object) -> int:
+    """Return the day of the month of an Excel date serial or `date`/`datetime`, raising on Excel errors."""
+    return raise_if_sentinel_int(day_of_date(*args))

@@ -1,4 +1,4 @@
-"""Excel date/time functions for the export runtime."""
+"""Excel date/time functions for the evaluator runtime."""
 
 from __future__ import annotations
 
@@ -17,16 +17,16 @@ def xl_today() -> float:
     return datetime_to_excel_serial(today)
 
 
-def xl_year(serial_number: object) -> int | XlError:
+def xl_year(*args: object) -> int | XlError:
     """Return the year of an Excel date serial or `date`/`datetime`."""
-    return year_of_date(serial_number)
+    return year_of_date(*args)
 
 
-def xl_month(serial_number: object) -> int | XlError:
+def xl_month(*args: object) -> int | XlError:
     """Return the month of an Excel date serial or `date`/`datetime`."""
-    return month_of_date(serial_number)
+    return month_of_date(*args)
 
 
-def xl_day(serial_number: object) -> int | XlError:
+def xl_day(*args: object) -> int | XlError:
     """Return the day of the month of an Excel date serial or `date`/`datetime`."""
-    return day_of_date(serial_number)
+    return day_of_date(*args)
