@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.6.1 (2026-12-29)
+
+### Bug Fixes
+
+- **core**: Match live Excel semantics across worksheet functions
+  ([`420a6b4`](https://github.com/Teal-Insights/excel-grapher/commit/420a6b4179a00e8c2f8ded70c46d3f472b91caaa))
+
+### Testing
+
+- **utils**: Wrap xlwings App launch failures in ExcelRecalculationError
+  ([`be4ecc8`](https://github.com/Teal-Insights/excel-grapher/commit/be4ecc8299679e320f9b400de3115e7ebc3861c6))
+
+
 ## v25.6.0 (2026-12-29)
 
 ### Bug Fixes
