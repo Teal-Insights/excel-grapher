@@ -1,9 +1,12 @@
-"""Exact and nearest matching in lookups follow Excel's type-aware rules.
+"""Exact, approximate, and nearest matching in lookups follow Excel's type-aware rules.
 
-Expectations were probed against live Excel: exact matches never cross types
-(`1` does not match `"1"`), blank cells never match while a blank lookup value
-acts as `0`, text lookups honour `*` / `?` / `~` wildcards, and XLOOKUP's
-next-smaller / next-larger modes order values as number < text < logical.
+Expectations reflect Excel's type isolation (exact-match rules were probed
+against live Excel; approximate rules follow KB 213476 and live-Excel parity
+cases): exact and approximate `MATCH`/`VLOOKUP`/`HLOOKUP`/`LOOKUP` never cross
+types (`1` never matches `"1"` or `TRUE`), blank and error cells in lookup
+ranges are skipped while a blank lookup value acts as `0`, exact text lookups
+honour `*` / `?` / `~` wildcards, and `XLOOKUP`'s next-smaller / next-larger
+modes order values as number < text < logical.
 """
 
 from __future__ import annotations

@@ -25,10 +25,12 @@ from excel_grapher.exporter.inverted_tree.excel import (
     xl_exp,
     xl_ge,
     xl_gt,
+    xl_hlookup,
     xl_if,
     xl_index,
     xl_isnumber,
     xl_le,
+    xl_lookup,
     xl_lt,
     xl_match,
     xl_max,
@@ -348,8 +350,6 @@ def test_xl_vlookup_exact_and_empty_table() -> None:
 
 def test_xl_approximate_lookups_isolate_types() -> None:
     """Approximate MATCH/VLOOKUP/HLOOKUP/LOOKUP ignore cells of other types (issue #1158)."""
-    from excel_grapher.exporter.inverted_tree.excel import xl_hlookup, xl_lookup
-
     assert xl_match(1.0, (1.0, "x", 2.0), 1) == 1
     assert xl_match(1.5, (1.0, "x", 2.0), 1) == 1
     assert xl_match(2.0, (1.0, "x", 2.0), 1) == 3
@@ -359,6 +359,12 @@ def test_xl_approximate_lookups_isolate_types() -> None:
     assert xl_vlookup(1.0, vtable, 3, True) == "a"
     assert xl_vlookup(1.5, vtable, 3, True) == "a"
     assert xl_vlookup("z", vtable, 3, True) == "text"
+
+    err_vtable = ((1.0, "a"), ("#DIV/0!", "err"), (2.0, "b"))
+    assert xl_vlookup(1.5, err_vtable, 2, True) == "a"
+    with pytest.raises(XlError) as exc:
+        xl_vlookup("z", err_vtable, 2, True)
+    assert exc.value.code == "#N/A"
 
     htable = ((1.0, "x", 2.0), ("a", "text", "b"))
     assert xl_hlookup(1.0, htable, 2, True) == "a"

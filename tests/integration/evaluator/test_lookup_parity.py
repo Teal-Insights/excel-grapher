@@ -169,3 +169,47 @@ def test_approximate_vlookup_hlookup_lookup_ignore_mismatched_types_parity() -> 
     assert results["S!D8"] == "text"
     assert results["S!D9"] == "a"
     assert results["S!D10"] == "text"
+
+
+def test_approximate_lookups_blanks_and_errors_parity() -> None:
+    """Trailing blanks, error keys, and LOOKUP lookup_value errors stay in parity."""
+    graph = _make_graph(
+        # Trailing blank vertical table: A1:B4
+        _make_node("S!A1", None, 1.0),
+        _make_node("S!A2", None, 2.0),
+        _make_node("S!A3", None, 3.0),
+        _make_node("S!A4", None, None),
+        _make_node("S!B1", None, 10.0),
+        _make_node("S!B2", None, 20.0),
+        _make_node("S!B3", None, 30.0),
+        _make_node("S!B4", None, 40.0),
+        # Error-key vertical table: C1:D3
+        _make_node("S!C1", None, 1.0),
+        _make_node("S!C2", None, XlError.DIV),
+        _make_node("S!C3", None, 2.0),
+        _make_node("S!D1", None, "a"),
+        _make_node("S!D2", None, "err"),
+        _make_node("S!D3", None, "b"),
+        # Error-key horizontal table: E1:G2
+        _make_node("S!E1", None, 1.0),
+        _make_node("S!F1", None, XlError.DIV),
+        _make_node("S!G1", None, 2.0),
+        _make_node("S!E2", None, "a"),
+        _make_node("S!F2", None, "err"),
+        _make_node("S!G2", None, "b"),
+        # Targets
+        _make_node("S!H1", "=VLOOKUP(5, S!A1:S!B4, 2, TRUE)", None),
+        _make_node("S!H2", "=VLOOKUP(1.5, S!C1:S!D3, 2, TRUE)", None),
+        _make_node("S!H3", '=VLOOKUP("z", S!C1:S!D3, 2, TRUE)', None),
+        _make_node("S!H4", "=HLOOKUP(1.5, S!E1:S!G2, 2, TRUE)", None),
+        _make_node("S!H5", '=HLOOKUP("z", S!E1:S!G2, 2, TRUE)', None),
+        _make_node("S!H6", "=LOOKUP(1/0, S!A1:S!A3, S!B1:S!B3)", None),
+    )
+
+    results = evaluate_targets(graph, ["S!H1", "S!H2", "S!H3", "S!H4", "S!H5", "S!H6"])
+    assert results["S!H1"] == 30.0
+    assert results["S!H2"] == "a"
+    assert results["S!H3"] == XlError.NA
+    assert results["S!H4"] == "a"
+    assert results["S!H5"] == XlError.NA
+    assert results["S!H6"] == XlError.DIV

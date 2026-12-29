@@ -489,13 +489,21 @@ def xl_choose_range(index: object, cells: Range) -> object:
 
 
 def xl_lookup_cell(measure: object, workbook: object) -> object:
-    """Return `measure`, restoring `workbook`'s Excel type after dtype stringify.
+    """Return `measure`, restoring `workbook`'s Excel type after dtype coercion.
 
     INDEX/MATCH tables still read the bound series so `overrides` apply. A
-    string measure that is only `str(workbook)` is the series dtype hiding a
-    number or bool; Excel `INDEX` returns the worksheet type.
+    string measure that is only `str(workbook)`, or a numeric `0`/`1` measure
+    coerced from a workbook bool, is the series dtype hiding a worksheet value;
+    Excel lookups return the worksheet type.
     """
-    if measure == workbook:
+    if (
+        isinstance(workbook, bool)
+        and not isinstance(measure, bool)
+        and isinstance(measure, int | float)
+        and measure == float(workbook)
+    ):
+        return workbook
+    if measure == workbook and isinstance(measure, bool) == isinstance(workbook, bool):
         return measure
     if isinstance(measure, str) and measure == str(workbook):
         return workbook
@@ -554,7 +562,7 @@ def xl_index(array: object, row_num: object = None, col_num: object = None) -> o
 def xl_match(lookup: object, lookup_array: object, match_type: object = 0) -> int:
     """Excel `MATCH` via `core.lookup_funcs.match_cells`."""
     _raise_stored_error(lookup)
-    result = match_cells(lookup, _as_core_cells(lookup_array), _as_core_cells(match_type))
+    result = match_cells(lookup, _shared_operand(lookup_array), _as_core_cells(match_type))
     adapted = _adapt_core(result)
     if not isinstance(adapted, int | float):
         raise TypeError(f"MATCH returned {type(adapted).__name__}")
@@ -571,7 +579,9 @@ def xl_vlookup(
     _raise_stored_error(lookup)
     _raise_stored_error(col_index_num)
     _raise_stored_error(range_lookup)
-    return _raise_stored_error(vlookup_cells(lookup, table_array, col_index_num, range_lookup))
+    return _raise_stored_error(
+        vlookup_cells(lookup, _shared_operand(table_array), col_index_num, range_lookup)
+    )
 
 
 def _call_shared(function: Callable[..., object], *args: object) -> object:
