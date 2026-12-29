@@ -92,27 +92,32 @@ def concatenate_cells(*args: CellValue) -> str | XlError:
     return "".join(parts)
 
 
-# Supported fixed `TEXT` formats: (decimal places, thousands grouping, percent).
-_FIXED_TEXT_FORMATS: dict[str, tuple[int, bool, bool]] = {
-    "0": (0, False, False),
-    "0.0": (1, False, False),
-    "0.00": (2, False, False),
-    "0.000": (3, False, False),
-    "#,##0": (0, True, False),
-    "#,##0.00": (2, True, False),
-    "0%": (0, False, True),
-    "0.0%": (1, False, True),
-    "0.00%": (2, False, True),
+# Supported fixed `TEXT` formats: (decimal places, thousands grouping, percent, suppress zero).
+_FIXED_TEXT_FORMATS: dict[str, tuple[int, bool, bool, bool]] = {
+    "#": (0, False, False, True),
+    "0": (0, False, False, False),
+    "0.0": (1, False, False, False),
+    "0.00": (2, False, False, False),
+    "0.000": (3, False, False, False),
+    "#,##0": (0, True, False, False),
+    "#,##0.00": (2, True, False, False),
+    "0%": (0, False, True, False),
+    "0.0%": (1, False, True, False),
+    "0.00%": (2, False, True, False),
 }
 
 
-def _format_fixed(number: float, decimals: int, grouped: bool, percent: bool) -> str:
+def _format_fixed(
+    number: float, decimals: int, grouped: bool, percent: bool, suppress_zero: bool
+) -> str:
     """Round like Excel (halves away from zero on the 15-digit value); no `-0`."""
     value = Decimal(f"{number:.15g}")
     if percent:
         value *= 100
     rounded = value.quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_HALF_UP)
     if rounded == 0:
+        if suppress_zero:
+            return ""
         rounded = abs(rounded)
     text = f"{rounded:,.{decimals}f}" if grouped else f"{rounded:.{decimals}f}"
     return f"{text}%" if percent else text
