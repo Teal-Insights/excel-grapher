@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.6.2 (2026-12-29)
+
+### Bug Fixes
+
+- **core**: Support '#' format in TEXT
+  ([`4995e01`](https://github.com/Teal-Insights/excel-grapher/commit/4995e013c4ea0be177a0180bf51a27f47b42d662))
+
+### Refactoring
+
+- **core**: Name fixed TEXT format fields
+  ([`b9db2b2`](https://github.com/Teal-Insights/excel-grapher/commit/b9db2b28e30a7e3348630555f75aafa854682a4d))
+
+
 ## v25.6.1 (2026-12-29)
 
 ### Bug Fixes
