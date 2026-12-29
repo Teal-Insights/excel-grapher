@@ -299,6 +299,19 @@ def test_xl_match_accepts_scalar_index_results() -> None:
         xl_match("Loan", None, 0)
 
 
+def test_xl_match_propagates_errors_left_to_right() -> None:
+    with pytest.raises(XlError) as exc:
+        xl_match("#DIV/0!", (1.0, 2.0), 0)
+    assert exc.value.code == "#DIV/0!"
+    with pytest.raises(XlError) as exc:
+        xl_match("#DIV/0!", (1.0, 2.0), "#REF!")
+    assert exc.value.code == "#DIV/0!"
+    with pytest.raises(XlError) as exc:
+        xl_match(1.0, (1.0, 2.0), "#REF!")
+    assert exc.value.code == "#REF!"
+    assert xl_match(2.0, ("#DIV/0!", 2.0), 0) == 2
+
+
 def test_xl_index_intersection_blank_and_ref() -> None:
     table = (
         ("Note", None, None, 2020, 2021),

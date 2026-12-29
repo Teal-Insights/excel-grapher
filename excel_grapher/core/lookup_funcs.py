@@ -268,14 +268,14 @@ def match_cells(
     match_type: object = 1,
 ) -> int | XlError:
     """Excel MATCH over a lazy grid or nested-list array."""
-    mt = to_number(cast(CellValue, match_type))
-    if isinstance(mt, XlError):
-        return mt
-    match_type_int = int(mt)
     if isinstance(lookup_value, XlError):
         return lookup_value
     if isinstance(lookup_array, XlError):
         return lookup_array
+    mt = to_number(cast(CellValue, match_type))
+    if isinstance(mt, XlError):
+        return mt
+    match_type_int = int(mt)
     grid = Grid.wrap(lookup_array)
     if grid is None:
         grid_wrapped = Grid.wrap([[lookup_array]])

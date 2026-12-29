@@ -547,10 +547,10 @@ def xl_index(array: object, row_num: object = None, col_num: object = None) -> o
     return _raise_stored_error(index_cells(array, row_num, col_num))
 
 
-def xl_match(lookup: object, lookup_array: object, match_type: int = 0) -> int:
+def xl_match(lookup: object, lookup_array: object, match_type: object = 0) -> int:
     """Excel `MATCH` via `core.lookup_funcs.match_cells`."""
     _raise_stored_error(lookup)
-    result = match_cells(lookup, _as_core_cells(lookup_array), match_type)
+    result = match_cells(lookup, _as_core_cells(lookup_array), _as_core_cells(match_type))
     adapted = _adapt_core(result)
     if not isinstance(adapted, int | float):
         raise TypeError(f"MATCH returned {type(adapted).__name__}")
