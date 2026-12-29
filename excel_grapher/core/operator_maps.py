@@ -53,7 +53,13 @@ def _broadcast_grids(left: object, right: object) -> tuple[Grid, Grid] | None | 
     return scalar_left, right_grid
 
 
-def _apply_arithmetic_cell(op: str, left: Scalar, right: Scalar) -> CellValue:
+def _apply_arithmetic_cell(
+    op: str,
+    left: Scalar,
+    right: Scalar,
+    *,
+    snap_near_zero: bool = False,
+) -> CellValue:
     if isinstance(left, XlError):
         return left
     if isinstance(right, XlError):
@@ -64,10 +70,16 @@ def _apply_arithmetic_cell(op: str, left: Scalar, right: Scalar) -> CellValue:
         return ln
     if isinstance(rn, XlError):
         return rn
-    return apply_arithmetic(op, ln, rn)
+    return apply_arithmetic(op, ln, rn, snap_near_zero=snap_near_zero)
 
 
-def map_arithmetic(op: str, left: object, right: object) -> object:
+def map_arithmetic(
+    op: str,
+    left: object,
+    right: object,
+    *,
+    snap_near_zero: bool = False,
+) -> object:
     """Element-wise arithmetic over scalar or broadcast array operands.
 
     Array results embed per-element ``XlError`` values rather than collapsing
@@ -77,7 +89,9 @@ def map_arithmetic(op: str, left: object, right: object) -> object:
     if isinstance(pair, XlError):
         return pair
     if pair is None:
-        return _apply_arithmetic_cell(op, cast(Scalar, left), cast(Scalar, right))
+        return _apply_arithmetic_cell(
+            op, cast(Scalar, left), cast(Scalar, right), snap_near_zero=snap_near_zero
+        )
 
     arr_left, arr_right = pair
     result: list[list[CellValue]] = []
@@ -86,7 +100,12 @@ def map_arithmetic(op: str, left: object, right: object) -> object:
         for col0 in range(arr_left.ncols):
             # Preserve per-element errors (Excel array arithmetic; LOOKUP idioms).
             out_row.append(
-                _apply_arithmetic_cell(op, arr_left.at(row0, col0), arr_right.at(row0, col0))
+                _apply_arithmetic_cell(
+                    op,
+                    arr_left.at(row0, col0),
+                    arr_right.at(row0, col0),
+                    snap_near_zero=snap_near_zero,
+                )
             )
         result.append(out_row)
     return result

@@ -859,7 +859,13 @@ class _LabelEmitCtx:
             return f"_eval({str(addr)!r})"
         return f"_LITERALS.get({str(addr)!r})"
 
-    def emit_expr(self, node: AstNode, host_cell: CanonicalAddress) -> str:
+    def emit_expr(
+        self,
+        node: AstNode,
+        host_cell: CanonicalAddress,
+        *,
+        is_root: bool = False,
+    ) -> str:
         match node:
             case NumberNode(value):
                 return _label_number_literal(value)
@@ -882,7 +888,7 @@ class _LabelEmitCtx:
             case UnaryOpNode():
                 return self._emit_unary(node, host_cell)
             case BinaryOpNode():
-                return self._emit_binary(node, host_cell)
+                return self._emit_binary(node, host_cell, is_root=is_root)
             case FunctionCallNode():
                 return self._emit_function(node, host_cell)
             case _:
@@ -911,7 +917,13 @@ class _LabelEmitCtx:
             )
         return f"{self.use_excel(helper)}({operand})"
 
-    def _emit_binary(self, node: BinaryOpNode, host_cell: CanonicalAddress) -> str:
+    def _emit_binary(
+        self,
+        node: BinaryOpNode,
+        host_cell: CanonicalAddress,
+        *,
+        is_root: bool = False,
+    ) -> str:
         helper = _BINARY_HELPERS.get(node.op)
         if helper is None:
             raise InvertedTreeExportError(
@@ -919,6 +931,8 @@ class _LabelEmitCtx:
             )
         left = self.emit_expr(node.left, host_cell)
         right = self.emit_expr(node.right, host_cell)
+        if is_root and node.op in ("+", "-") and not node.parenthesized:
+            return f"{self.use_excel(helper)}({left}, {right}, snap_near_zero=True)"
         return f"{self.use_excel(helper)}({left}, {right})"
 
     def _emit_function(self, node: FunctionCallNode, host_cell: CanonicalAddress) -> str:
@@ -980,7 +994,8 @@ def emit_labels_module(plan: LabelPlan, catalog: SeriesCatalog) -> str:
 
     ctx = _LabelEmitCtx(plan, catalog)
     compiled_cells: list[tuple[CanonicalAddress, str]] = [
-        (addr, ctx.emit_expr(plan.cell_formulas[addr], addr)) for addr in plan.cell_order
+        (addr, ctx.emit_expr(plan.cell_formulas[addr], addr, is_root=True))
+        for addr in plan.cell_order
     ]
     compiled_set = {addr for addr, _expr in compiled_cells}
     for axis in plan.axes.values():

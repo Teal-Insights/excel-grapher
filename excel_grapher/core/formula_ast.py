@@ -348,6 +348,7 @@ class BinaryOpNode:
     op: str
     left: AstNode
     right: AstNode
+    parenthesized: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -406,8 +407,10 @@ def bind_axes(node: AstNode, anchor: CellKey | str | None) -> AstNode:
             return WholeRowNode(sheet=sheet, start_row=start_row, end_row=end_row)
         case FunctionCallNode(name, args):
             return FunctionCallNode(name, [bind_axes(arg, anchor) for arg in args])
-        case BinaryOpNode(op, left, right):
-            return BinaryOpNode(op, bind_axes(left, anchor), bind_axes(right, anchor))
+        case BinaryOpNode(op, left, right, parenthesized):
+            return BinaryOpNode(
+                op, bind_axes(left, anchor), bind_axes(right, anchor), parenthesized=parenthesized
+            )
         case UnaryOpNode(op, operand):
             return UnaryOpNode(op, bind_axes(operand, anchor))
         case _:
@@ -577,7 +580,7 @@ def _unparse_expr(
         case UnaryOpNode(op, operand):
             body = _unparse_expr(operand, anchor=anchor, style=style, parent_prec=6, is_right=False)
             return f"{op}{body}"
-        case BinaryOpNode(op, left, right):
+        case BinaryOpNode(op, left, right, parenthesized):
             prec = _PRECEDENCE[op]
             left_s = _unparse_expr(
                 left, anchor=anchor, style=style, parent_prec=prec, is_right=False
@@ -586,8 +589,10 @@ def _unparse_expr(
                 right, anchor=anchor, style=style, parent_prec=prec, is_right=True
             )
             text = f"{left_s}{op}{right_s}"
-            need_parens = prec < parent_prec or (
-                is_right and op not in _RIGHT_ASSOC and prec == parent_prec
+            need_parens = (
+                parenthesized
+                or prec < parent_prec
+                or (is_right and op not in _RIGHT_ASSOC and prec == parent_prec)
             )
             return f"({text})" if need_parens else text
     raise TypeError(f"unsupported AST node: {type(node).__name__}")
@@ -607,7 +612,9 @@ def render_formula(
     tree is canonicalized on parse/render:
 
     - unary `+` is dropped (parse)
-    - redundant parentheses are omitted; only precedence-required ones remain
+    - redundant parentheses are omitted; precedence-required ones and outer
+      parentheses wrapping a root `+`/`-` expression (significant to Excel's
+      KB 78113 close-to-zero snapping) remain
     - number spelling is canonical (`1.0` -> `1`, `1e2` -> `100`)
     - whitespace is compact (`=SUM( A1 )` renders as `=SUM(Sheet1!A1)`)
 
@@ -788,12 +795,12 @@ def rebase_relative_axes(
                 if new_args is None:
                     return cur
                 return FunctionCallNode(name, new_args)
-            case BinaryOpNode(op, left, right):
+            case BinaryOpNode(op, left, right, parenthesized):
                 new_left = walk(left)
                 new_right = walk(right)
                 if new_left is left and new_right is right:
                     return cur
-                return BinaryOpNode(op, new_left, new_right)
+                return BinaryOpNode(op, new_left, new_right, parenthesized=parenthesized)
             case UnaryOpNode(op, operand):
                 new_operand = walk(operand)
                 if new_operand is operand:
@@ -851,12 +858,12 @@ def retarget_resolved_refs(
                 if new_args is None:
                     return cur
                 return FunctionCallNode(name, new_args)
-            case BinaryOpNode(op, left, right):
+            case BinaryOpNode(op, left, right, parenthesized):
                 new_left = walk(left)
                 new_right = walk(right)
                 if new_left is left and new_right is right:
                     return cur
-                return BinaryOpNode(op, new_left, new_right)
+                return BinaryOpNode(op, new_left, new_right, parenthesized=parenthesized)
             case UnaryOpNode(op, operand):
                 new_operand = walk(operand)
                 if new_operand is operand:
@@ -1066,12 +1073,12 @@ def replace_resolved_cell_ref(
                 if new_args is None:
                     return cur
                 return FunctionCallNode(name, new_args)
-            case BinaryOpNode(op, left, right):
+            case BinaryOpNode(op, left, right, parenthesized):
                 new_left = walk(left)
                 new_right = walk(right)
                 if new_left is left and new_right is right:
                     return cur
-                return BinaryOpNode(op, new_left, new_right)
+                return BinaryOpNode(op, new_left, new_right, parenthesized=parenthesized)
             case UnaryOpNode(op, operand):
                 new_operand = walk(operand)
                 if new_operand is operand:
@@ -1183,10 +1190,12 @@ def parse(
     if preserve_axes and coerced is None:
         raise ValueError("preserve_axes requires an anchor cell")
     s = _Scanner(raw, anchor=coerced, preserve_axes=preserve_axes)
-    node = _parse_expression(s, formula, min_prec=0)
+    node, has_root_binary = _parse_expression_root(s, formula)
     s.skip_ws()
     if not s.eof():
         raise FormulaParseError(formula, f"Unexpected trailing input at {s.i}")
+    if not has_root_binary and isinstance(node, BinaryOpNode) and node.op in ("+", "-"):
+        node = BinaryOpNode(node.op, node.left, node.right, parenthesized=True)
     return node
 
 
@@ -1288,6 +1297,31 @@ def parse_formula_text(
         named_range_ranges=named_range_ranges,
         name_state=name_state,
     )
+
+
+def _parse_expression_root(s: _Scanner, original: str) -> tuple[AstNode, bool]:
+    """Parse a root expression and report whether a top-level binary op ran."""
+    left = _parse_unary(s, original)
+    has_binary = False
+
+    while True:
+        s.skip_ws()
+        op = _peek_operator(s)
+        if op is None:
+            break
+        prec = _PRECEDENCE.get(op)
+        if prec is None:
+            break
+
+        for _ in range(len(op)):
+            s.consume()
+
+        next_min = prec if op in _RIGHT_ASSOC else prec + 1
+        right = _parse_expression(s, original, next_min)
+        left = BinaryOpNode(op, left, right)
+        has_binary = True
+
+    return left, has_binary
 
 
 def _parse_expression(s: _Scanner, original: str, min_prec: int) -> AstNode:
