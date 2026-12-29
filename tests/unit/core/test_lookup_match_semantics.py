@@ -49,6 +49,20 @@ def test_match_on_two_dimensional_array_is_na() -> None:
     assert match_cells(30.0, [[10.0, "a"], [30.0, "b"]], 0) == XlError.NA
 
 
+def test_match_propagates_lookup_value_error() -> None:
+    assert match_cells(XlError.DIV, [[1.0], [2.0]], 0) == XlError.DIV
+    assert match_cells(XlError.VALUE, [[1.0], [2.0]], 1) == XlError.VALUE
+    assert match_cells(XlError.REF, [[2.0], [1.0]], -1) == XlError.REF
+    assert match_cells(XlError.NA, [[1.0], [2.0]], 0) == XlError.NA
+    # Left-to-right argument error precedence (Excel / export parity).
+    assert match_cells(XlError.DIV, [[1.0], [2.0]], "bad") == XlError.DIV
+    assert match_cells(XlError.DIV, [[1.0], [2.0]], XlError.REF) == XlError.DIV
+    assert match_cells(1.0, XlError.DIV, "bad") == XlError.DIV
+    # Error cells inside lookup_array are still skipped.
+    assert match_cells(2.0, [[XlError.DIV], [2.0]], 0) == 2
+    assert match_cells(3.0, [[XlError.DIV], [2.0]], 0) == XlError.NA
+
+
 def test_vlookup_and_hlookup_exact_use_wildcards_and_types() -> None:
     table = [["Pear", 100.0], ["Banana", 300.0]]
     assert vlookup_cells("b*", table, 2, False) == 300.0

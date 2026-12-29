@@ -53,3 +53,45 @@ def test_match_parity_with_error_single_cell() -> None:
 
     results = evaluate_targets(graph, ["S!B1"])
     assert results["S!B1"] == XlError.NA
+
+
+def test_match_parity_propagates_lookup_value_error() -> None:
+    """Errors in lookup_value propagate while error cells inside lookup_array are skipped."""
+    graph = _make_graph(
+        _make_node("S!A1", None, 1.0),
+        _make_node("S!A2", None, 2.0),
+        _make_node("S!C1", None, XlError.VALUE),
+        _make_node("S!C2", None, XlError.REF),
+        _make_node("S!E1", None, XlError.DIV),
+        _make_node("S!E2", None, 2.0),
+        _make_node("S!B1", "=MATCH(1/0, S!A1:S!A2, 0)", None),
+        _make_node("S!B2", "=MATCH(S!C1, S!A1:S!A2, 0)", None),
+        _make_node("S!B3", "=MATCH(S!C2, S!A1:S!A2, 1)", None),
+        _make_node("S!B4", "=MATCH(2, S!E1:S!E2, 0)", None),
+    )
+
+    results = evaluate_targets(graph, ["S!B1", "S!B2", "S!B3", "S!B4"])
+    assert results["S!B1"] == XlError.DIV
+    assert results["S!B2"] == XlError.VALUE
+    assert results["S!B3"] == XlError.REF
+    assert results["S!B4"] == 2
+
+
+def test_match_parity_error_precedence_over_match_type() -> None:
+    """lookup_value and lookup_array errors take precedence over match_type errors."""
+    graph = _make_graph(
+        _make_node("S!A1", None, 1.0),
+        _make_node("S!A2", None, 2.0),
+        _make_node("S!C1", None, XlError.DIV),
+        _make_node("S!D1", None, XlError.REF),
+        _make_node("S!B1", '=MATCH(1/0, S!A1:S!A2, "bad")', None),
+        _make_node("S!B2", "=MATCH(S!C1, S!A1:S!A2, S!D1)", None),
+        _make_node("S!B3", "=MATCH(1, S!A1:S!A2, S!D1)", None),
+        _make_node("S!B4", '=MATCH(1, 1/0, "bad")', None),
+    )
+
+    results = evaluate_targets(graph, ["S!B1", "S!B2", "S!B3", "S!B4"])
+    assert results["S!B1"] == XlError.DIV
+    assert results["S!B2"] == XlError.DIV
+    assert results["S!B3"] == XlError.REF
+    assert results["S!B4"] == XlError.DIV
