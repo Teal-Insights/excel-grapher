@@ -25,19 +25,19 @@ _SNAP_TO_ZERO_EXPONENT_GAP = 50
 SIG15_REL_GUARD: float = 2e-14
 
 
-def _snap_close_to_zero(result: float, left: float) -> float:
-    """Snap top-level +/- cancellation residue to exact 0.0 (Excel KB 78113).
+def snap_close_to_zero(result: float, reference: float) -> float:
+    """Snap floating-point cancellation residue to exact 0.0 (Excel KB 78113).
 
-    When the outermost operation of an Excel formula is unparenthesized `+` or
-    `-` and its non-zero result's binary exponent is at least 50 below the
-    left operand's binary exponent, Excel replaces the residue with exact
-    `0.0`.
+    When an eligible addition or subtraction (top-level unparenthesized `+`/`-`
+    or the final numeric addition in `SUM`/`AVERAGE`) leaves a non-zero residue
+    whose binary exponent is at least 50 below the prior operand's binary
+    exponent, Excel replaces the residue with exact `0.0`.
     """
     if result == 0.0:
         return 0.0
-    if left == 0.0 or not math.isfinite(result) or not math.isfinite(left):
+    if reference == 0.0 or not math.isfinite(result) or not math.isfinite(reference):
         return result
-    if math.frexp(left)[1] - math.frexp(result)[1] >= _SNAP_TO_ZERO_EXPONENT_GAP:
+    if math.frexp(reference)[1] - math.frexp(result)[1] >= _SNAP_TO_ZERO_EXPONENT_GAP:
         return 0.0
     return result
 
@@ -128,10 +128,10 @@ def apply_arithmetic(
     """Apply an Excel arithmetic operator to two coerced numbers."""
     if op == "+":
         result = ln + rn
-        return _snap_close_to_zero(result, ln) if snap_near_zero else result
+        return snap_close_to_zero(result, ln) if snap_near_zero else result
     if op == "-":
         result = ln - rn
-        return _snap_close_to_zero(result, ln) if snap_near_zero else result
+        return snap_close_to_zero(result, ln) if snap_near_zero else result
     if op == "*":
         return ln * rn
     if op == "/":
