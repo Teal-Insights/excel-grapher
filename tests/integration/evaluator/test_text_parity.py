@@ -100,3 +100,52 @@ def test_text_hash_format_workbook_repro(tmp_path: Path) -> None:
     graph = create_dependency_graph(path, ["S!B1", "S!B2", "S!B3"])
     results = evaluate_targets(graph, ["S!B1", "S!B2", "S!B3"])
     assert results == {"S!B1": "", "S!B2": "4", "S!B3": ""}
+
+
+def test_text_format_codes_parity() -> None:
+    """Evaluator and generated export agree across custom Excel format codes (#1155)."""
+    graph = _make_graph(
+        _make_node("S!A1", None, 0),
+        _make_node("S!A2", None, 3.7),
+        _make_node("S!A3", None, 1234.5),
+        _make_node("S!A4", None, -1234.5),
+        _make_node("S!A5", None, 45306),
+        _make_node("S!A6", None, "abc"),
+        _make_node("S!B1", '=TEXT(S!A1, "##")', None),
+        _make_node("S!B2", '=TEXT(S!A2, "##")', None),
+        _make_node("S!B3", '=TEXT(S!A3, "##")', None),
+        _make_node("S!B4", '=TEXT(S!A1, "#,###")', None),
+        _make_node("S!B5", '=TEXT(S!A3, "#,###")', None),
+        _make_node("S!B6", '=TEXT(S!A1, "#.##")', None),
+        _make_node("S!B7", '=TEXT(S!A2, "#.##")', None),
+        _make_node("S!B8", '=TEXT(S!A2, "00")', None),
+        _make_node("S!B9", '=TEXT(S!A3, "$#,##0.00")', None),
+        _make_node("S!B10", '=TEXT(S!A4, "$#,##0.00")', None),
+        _make_node("S!B11", '=TEXT(S!A3, "0.00E+00")', None),
+        _make_node("S!B12", '=TEXT(S!A5, "yyyy-mm-dd")', None),
+        _make_node("S!B13", '=TEXT(S!A4, "#,##0;(#,##0);""-""")', None),
+        _make_node("S!B14", '=TEXT(S!A1, "#%")', None),
+        _make_node("S!B15", '=TEXT(S!A6, "0;0;0;""hi ""@")', None),
+        _make_node("S!B16", '=TEXT(-1, "yyyy-mm-dd")', None),
+    )
+
+    targets = [f"S!B{i}" for i in range(1, 17)]
+    results = evaluate_targets(graph, targets)
+    assert results == {
+        "S!B1": "",
+        "S!B2": "4",
+        "S!B3": "1235",
+        "S!B4": "",
+        "S!B5": "1,235",
+        "S!B6": ".",
+        "S!B7": "3.7",
+        "S!B8": "04",
+        "S!B9": "$1,234.50",
+        "S!B10": "-$1,234.50",
+        "S!B11": "1.23E+03",
+        "S!B12": "2024-01-15",
+        "S!B13": "(1,235)",
+        "S!B14": "%",
+        "S!B15": "hi abc",
+        "S!B16": XlError.VALUE,
+    }

@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import math
-from decimal import ROUND_HALF_UP, Decimal
-from typing import NamedTuple, cast
+from typing import cast
 
-from .coercions import as_scalar, format_general_number, to_number, to_string, wildcard_regex
+from .coercions import as_scalar, to_number, to_string, wildcard_regex
+from .number_format import format_excel_text
 from .types import CellValue, XlError
 
 __all__ = [
@@ -92,68 +92,27 @@ def concatenate_cells(*args: CellValue) -> str | XlError:
     return "".join(parts)
 
 
-class _FixedTextFormat(NamedTuple):
-    """Decimal places, thousands grouping, percent, and zero suppression."""
-
-    decimals: int
-    grouped: bool
-    percent: bool
-    suppress_zero: bool
-
-
-_FIXED_TEXT_FORMATS: dict[str, _FixedTextFormat] = {
-    "#": _FixedTextFormat(0, False, False, True),
-    "0": _FixedTextFormat(0, False, False, False),
-    "0.0": _FixedTextFormat(1, False, False, False),
-    "0.00": _FixedTextFormat(2, False, False, False),
-    "0.000": _FixedTextFormat(3, False, False, False),
-    "#,##0": _FixedTextFormat(0, True, False, False),
-    "#,##0.00": _FixedTextFormat(2, True, False, False),
-    "0%": _FixedTextFormat(0, False, True, False),
-    "0.0%": _FixedTextFormat(1, False, True, False),
-    "0.00%": _FixedTextFormat(2, False, True, False),
-}
-
-
-def _format_fixed(number: float, spec: _FixedTextFormat) -> str:
-    """Round like Excel (halves away from zero on the 15-digit value).
-
-    A rounded zero is `""` when `spec.suppress_zero` is set; otherwise it is
-    shown with the requested decimal places. Negative zero is never shown.
-    """
-    value = Decimal(f"{number:.15g}")
-    if spec.percent:
-        value *= 100
-    rounded = value.quantize(Decimal(1).scaleb(-spec.decimals), rounding=ROUND_HALF_UP)
-    if rounded == 0:
-        if spec.suppress_zero:
-            return ""
-        rounded = abs(rounded)
-    text = f"{rounded:,.{spec.decimals}f}" if spec.grouped else f"{rounded:.{spec.decimals}f}"
-    return f"{text}%" if spec.percent else text
-
-
 def text_format(value: CellValue, format_text: CellValue) -> str | XlError:
-    """Format a value as text using a format string (Excel `TEXT`).
+    """Format a value as text using an Excel format code (Excel `TEXT`).
 
-    Text and booleans pass through as text. Unsupported formats fall back to
-    Excel's General number format.
+    Booleans pass through as `"TRUE"`/`"FALSE"`. Numeric values and numeric
+    strings are formatted with `format_excel_text`; non-numeric text uses a
+    4th text section or single-section `@` format when present, and otherwise
+    passes through unchanged.
     """
     scalar = as_scalar(value)
     if isinstance(scalar, XlError):
         return scalar
-    if isinstance(format_text, XlError):
-        return format_text
-    fmt = to_string(format_text)
+    fmt_scalar = as_scalar(format_text)
+    if isinstance(fmt_scalar, XlError):
+        return fmt_scalar
+    fmt = to_string(cast(CellValue, fmt_scalar))
     if isinstance(scalar, bool):
         return to_string(scalar)
     n = to_number(cast(CellValue, scalar))
     if isinstance(n, XlError):
-        return to_string(cast(CellValue, scalar))
-    spec = _FIXED_TEXT_FORMATS.get(fmt)
-    if spec is not None:
-        return _format_fixed(n, spec)
-    return format_general_number(n)
+        return format_excel_text(to_string(cast(CellValue, scalar)), fmt)
+    return format_excel_text(n, fmt)
 
 
 def numbervalue_parse(

@@ -36,6 +36,7 @@ def _core_modules(*, include_operators_fastpath: bool) -> list[tuple[str, Path]]
         ("core.addressing", _CORE_DIR / "addressing.py"),
         ("core.logic_funcs", _CORE_DIR / "logic_funcs.py"),
         ("core.math_funcs", _CORE_DIR / "math_funcs.py"),
+        ("core.number_format", _CORE_DIR / "number_format.py"),
         ("core.text_funcs", _CORE_DIR / "text_funcs.py"),
         ("core.reference_funcs", _CORE_DIR / "reference_funcs.py"),
         ("core.lookup_funcs", _CORE_DIR / "lookup_funcs.py"),
