@@ -538,13 +538,17 @@ class FormulaEvaluator:
         # Keep the outer ancestors visible for cycles but never resume them here.
         was_active = self._trampoline_active
         outer_stack = self._call_stack
+        outer_stack_set = self._call_stack_set
         outer_warned_reads = self._warned_reads
+        outer_warning_index = self._warning_index
         outer_suspended = len(self._suspended_stack)
         self._warned_reads = {}
+        self._warning_index = 0
         if outer_stack:
             self._suspended_stack.extend(outer_stack)
             self._suspended_set.update(outer_stack)
             self._call_stack = []
+            self._call_stack_set = set()
         boundary = len(self._suspended_stack)
         self._trampoline_active = True
         try:
@@ -565,8 +569,10 @@ class FormulaEvaluator:
             while len(self._suspended_stack) > outer_suspended:
                 self._suspended_set.remove(self._suspended_stack.pop())
             self._call_stack = outer_stack
+            self._call_stack_set = outer_stack_set
             self._trampoline_active = was_active
             self._warned_reads = outer_warned_reads
+            self._warning_index = outer_warning_index
 
     def _should_warn_for_read(self) -> bool:
         """Skip only circular reads already reported before this formula restarted."""

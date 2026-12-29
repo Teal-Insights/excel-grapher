@@ -74,12 +74,37 @@ def test_callback_can_evaluate_another_chain_at_depth_limit(trigger: str) -> Non
     results = []
 
     def callback(address: str, _value: object) -> None:
+        assert ev._call_stack_set == set(ev._call_stack)
         if address == trigger:
             results.append(ev.evaluate("S!B3"))
 
     with FormulaEvaluator(graph, max_call_depth=2, on_cell_evaluated=callback) as ev:
         assert ev.evaluate("S!A3") == 3
         assert results == [4]
+
+
+def test_nested_callback_trampoline_isolates_warning_index() -> None:
+    graph = DependencyGraph()
+    graph.add_node(_make_node("S!C1", "=S!C1", None))
+    graph.add_node(_make_node("S!L1", None, 5))
+    graph.add_node(_make_node("S!L2", None, 9))
+    graph.add_node(_make_node("S!A1", "=S!C1+S!L1+S!C1", None))
+    observed_inner_index: list[int] = []
+
+    def callback(address: str, _value: object) -> None:
+        assert ev._call_stack_set == set(ev._call_stack)
+        if address == "S!L1":
+            assert ev.evaluate("S!L2") == 9
+        elif address == "S!L2":
+            observed_inner_index.append(ev._warning_index)
+
+    with FormulaEvaluator(graph, on_cell_evaluated=callback) as ev:
+        with pytest.warns(CircularReferenceWarning):
+            assert ev.evaluate("S!C1") == 0
+        with pytest.warns(CircularReferenceWarning) as caught:
+            assert ev.evaluate("S!A1") == 5
+        assert len(caught) == 2
+        assert observed_inner_index == [0]
 
 
 def test_failed_callback_evaluation_can_retry_while_outer_chain_is_suspended() -> None:
