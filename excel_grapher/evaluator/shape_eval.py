@@ -70,7 +70,7 @@ def compile_formula_shape(skeleton: SkeletonNode) -> ShapeEvalFn:
     reuse the same compiled helpers as the baseline `FormulaEvaluator`.
     """
 
-    def compile_node(node: SkeletonNode) -> ShapeEvalFn:
+    def compile_node(node: SkeletonNode, *, is_root: bool = False) -> ShapeEvalFn:
         match node:
             case AddressHoleNode(_, index):
                 hole_index = index
@@ -113,10 +113,22 @@ def compile_formula_shape(skeleton: SkeletonNode) -> ShapeEvalFn:
                     return None
 
                 return eval_empty
-            case BinaryOpNode(op, left, right):
+            case BinaryOpNode(op, left, right, parenthesized):
                 left_fn = compile_node(cast(SkeletonNode, left))
                 right_fn = compile_node(cast(SkeletonNode, right))
                 operator = op
+                if is_root and op in ("+", "-") and not parenthesized:
+
+                    def eval_binary_top(
+                        evaluator: Any, params: tuple[AddressLeaf, ...]
+                    ) -> FormulaValue:
+                        left_v = evaluator._resolve_binary_operand(left_fn(evaluator, params))
+                        right_v = evaluator._resolve_binary_operand(right_fn(evaluator, params))
+                        return evaluator._apply_binary_op(
+                            operator, left_v, right_v, snap_near_zero=True
+                        )
+
+                    return eval_binary_top
 
                 def eval_binary(evaluator: Any, params: tuple[AddressLeaf, ...]) -> FormulaValue:
                     left_v = evaluator._resolve_binary_operand(left_fn(evaluator, params))
@@ -137,7 +149,7 @@ def compile_formula_shape(skeleton: SkeletonNode) -> ShapeEvalFn:
                 return _compile_function(name, args, compile_node)
         raise TypeError(f"unsupported skeleton node: {type(node).__name__}")
 
-    return compile_node(skeleton)
+    return compile_node(skeleton, is_root=True)
 
 
 def _compile_function(

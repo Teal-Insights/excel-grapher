@@ -208,7 +208,7 @@ def _range_is_single_cell(node: RangeNode, host_cell: CanonicalAddress) -> bool:
     return resolve_cell_ref(start, host_cell) == resolve_cell_ref(end, host_cell)
 
 
-def emit_expr(node: AstNode, ctx: EmitContext) -> str:
+def emit_expr(node: AstNode, ctx: EmitContext, *, is_root: bool = False) -> str:
     """Lower `node` to a Python expression against `ctx` parameters."""
     match node:
         case NumberNode(value):
@@ -234,7 +234,7 @@ def emit_expr(node: AstNode, ctx: EmitContext) -> str:
                 f"series {ctx.host.series_id!r}: bare range in value position"
             )
         case BinaryOpNode():
-            return _emit_binary(node, ctx)
+            return _emit_binary(node, ctx, is_root=is_root)
         case UnaryOpNode():
             return _emit_unary(node, ctx)
         case FunctionCallNode():
@@ -821,7 +821,7 @@ def _emit_value_or_range(node: AstNode, ctx: EmitContext) -> str:
     return emit_expr(node, ctx)
 
 
-def _emit_binary(node: BinaryOpNode, ctx: EmitContext) -> str:
+def _emit_binary(node: BinaryOpNode, ctx: EmitContext, *, is_root: bool = False) -> str:
     op = node.op
     if op == "&":
         emit = _emit_value_or_range if ctx.preserve_1x1_ranges else emit_expr
@@ -832,6 +832,8 @@ def _emit_binary(node: BinaryOpNode, ctx: EmitContext) -> str:
     if helper is not None:
         left = _emit_value_or_range(node.left, ctx)
         right = _emit_value_or_range(node.right, ctx)
+        if is_root and op in ("+", "-") and not node.parenthesized:
+            return f"{ctx.use(helper)}({left}, {right}, snap_near_zero=True)"
         return f"{ctx.use(helper)}({left}, {right})"
     raise InvertedTreeExportError(f"series {ctx.host.series_id!r}: unsupported operator {op!r}")
 

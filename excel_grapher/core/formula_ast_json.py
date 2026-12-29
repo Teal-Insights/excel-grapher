@@ -83,8 +83,16 @@ def ast_to_json(node: AstNode) -> _JsonObject:
             return payload
         case FunctionCallNode(name, args):
             return {"t": "fn", "n": name, "a": [ast_to_json(arg) for arg in args]}
-        case BinaryOpNode(op, left, right):
-            return {"t": "bin", "op": op, "l": ast_to_json(left), "r": ast_to_json(right)}
+        case BinaryOpNode(op, left, right, parenthesized):
+            bin_payload: _JsonObject = {
+                "t": "bin",
+                "op": op,
+                "l": ast_to_json(left),
+                "r": ast_to_json(right),
+            }
+            if parenthesized:
+                bin_payload["p"] = True
+            return bin_payload
         case UnaryOpNode(op, operand):
             return {"t": "un", "op": op, "x": ast_to_json(operand)}
         case EmptyArgNode():
@@ -225,7 +233,15 @@ def ast_from_json(payload: object) -> AstNode:
         op = d.get("op")
         if not isinstance(op, str):
             raise TypeError("bin payload must have string op")
-        return BinaryOpNode(op, ast_from_json(d.get("l")), ast_from_json(d.get("r")))
+        parenthesized = d.get("p", False)
+        if not isinstance(parenthesized, bool):
+            raise TypeError("bin payload 'p' must be a bool")
+        return BinaryOpNode(
+            op,
+            ast_from_json(d.get("l")),
+            ast_from_json(d.get("r")),
+            parenthesized=parenthesized,
+        )
     if tag == "un":
         op = d.get("op")
         if not isinstance(op, str):

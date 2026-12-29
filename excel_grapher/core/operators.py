@@ -88,6 +88,7 @@ def _apply_large_grid_binary(
     right_grid: Grid | None,
     *,
     kind: str,
+    snap_near_zero: bool = False,
 ) -> FormulaValue | None:
     """Materialize large grids once, then run fastpath or reference loops.
 
@@ -135,10 +136,13 @@ def _apply_large_grid_binary(
             return _as_cell_result(fast)
         return _as_cell_result(reference_concat_array(arr_left, arr_right))
     assert op is not None
-    fast = try_fastpath_arithmetic_array(op, arr_left, arr_right)
-    if fast is not None:
-        return _as_cell_result(fast)
-    return _as_cell_result(reference_arithmetic_array(op, arr_left, arr_right))
+    if not snap_near_zero:
+        fast = try_fastpath_arithmetic_array(op, arr_left, arr_right)
+        if fast is not None:
+            return _as_cell_result(fast)
+    return _as_cell_result(
+        reference_arithmetic_array(op, arr_left, arr_right, snap_near_zero=snap_near_zero)
+    )
 
 
 def _compare_scalars(op: str, left: FormulaValue, right: FormulaValue) -> bool | XlError:
@@ -166,6 +170,8 @@ def _xl_arithmetic(
     op: str,
     left: FormulaValue,
     right: FormulaValue,
+    *,
+    snap_near_zero: bool = False,
 ) -> FormulaValue:
     if isinstance(left, XlError):
         return left
@@ -175,10 +181,18 @@ def _xl_arithmetic(
     left_grid = Grid.wrap(left)
     right_grid = Grid.wrap(right)
     if left_grid is not None or right_grid is not None:
-        large = _apply_large_grid_binary(op, left, right, left_grid, right_grid, kind="arithmetic")
+        large = _apply_large_grid_binary(
+            op,
+            left,
+            right,
+            left_grid,
+            right_grid,
+            kind="arithmetic",
+            snap_near_zero=snap_near_zero,
+        )
         if large is not None:
             return large
-        return cast(FormulaValue, map_arithmetic(op, left, right))
+        return cast(FormulaValue, map_arithmetic(op, left, right, snap_near_zero=snap_near_zero))
 
     ln = to_number(left)
     rn = to_number(right)
@@ -186,7 +200,7 @@ def _xl_arithmetic(
         return ln
     if isinstance(rn, XlError):
         return rn
-    return apply_arithmetic(op, ln, rn)
+    return apply_arithmetic(op, ln, rn, snap_near_zero=snap_near_zero)
 
 
 def _concat_scalars(left: CellValue, right: CellValue) -> str:
@@ -248,12 +262,22 @@ def xl_div(left: FormulaValue, right: FormulaValue) -> FormulaValue:
     return _xl_arithmetic("/", left, right)
 
 
-def xl_add(left: FormulaValue, right: FormulaValue) -> FormulaValue:
-    return _xl_arithmetic("+", left, right)
+def xl_add(
+    left: FormulaValue,
+    right: FormulaValue,
+    *,
+    snap_near_zero: bool = False,
+) -> FormulaValue:
+    return _xl_arithmetic("+", left, right, snap_near_zero=snap_near_zero)
 
 
-def xl_sub(left: FormulaValue, right: FormulaValue) -> FormulaValue:
-    return _xl_arithmetic("-", left, right)
+def xl_sub(
+    left: FormulaValue,
+    right: FormulaValue,
+    *,
+    snap_near_zero: bool = False,
+) -> FormulaValue:
+    return _xl_arithmetic("-", left, right, snap_near_zero=snap_near_zero)
 
 
 def xl_mul(left: FormulaValue, right: FormulaValue) -> FormulaValue:

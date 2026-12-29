@@ -123,7 +123,7 @@ def test_inverted_tree_float_helper_append_type_checks(tmp_path: Path) -> None:
     modules = generate_inverted(_add_workbook(tmp_path), _add_bindings())
     internals = modules["internals.py"]
     assert "def formula(time_period: int)" in internals
-    assert "as_measure(xl_add(xs[time_period], ys[time_period]))" in internals
+    assert "as_measure(xl_add(xs[time_period], ys[time_period], snap_near_zero=True))" in internals
 
     pkg = tmp_path / "inv_as_measure"
     pkg.mkdir()

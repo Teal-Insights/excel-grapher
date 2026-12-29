@@ -50,6 +50,7 @@ _ISORT_STDLIB: frozenset[str] = frozenset(
         "enum",
         "functools",
         "inspect",
+        "math",
         "typing",
         "warnings",
     }

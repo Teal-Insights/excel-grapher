@@ -241,9 +241,11 @@ def _as_number(value: object) -> float:
     return float(number)
 
 
-def xl_add(left: object, right: object) -> object:
+def xl_add(left: object, right: object, *, snap_near_zero: bool = False) -> object:
     """Excel `+` via `core.operators.xl_add`."""
-    return _adapt_core(_core_add(_arith_operand(left), _arith_operand(right)))
+    return _adapt_core(
+        _core_add(_arith_operand(left), _arith_operand(right), snap_near_zero=snap_near_zero)
+    )
 
 
 def xl_concat(left: object, right: object) -> object:
@@ -253,9 +255,11 @@ def xl_concat(left: object, right: object) -> object:
     return _adapt_core(_core_concat(_as_formula(left), _as_formula(right)))
 
 
-def xl_sub(left: object, right: object) -> object:
+def xl_sub(left: object, right: object, *, snap_near_zero: bool = False) -> object:
     """Excel `-` via `core.operators.xl_sub`."""
-    return _adapt_core(_core_sub(_arith_operand(left), _arith_operand(right)))
+    return _adapt_core(
+        _core_sub(_arith_operand(left), _arith_operand(right), snap_near_zero=snap_near_zero)
+    )
 
 
 def xl_mul(left: object, right: object) -> object:

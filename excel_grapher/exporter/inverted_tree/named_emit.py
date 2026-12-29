@@ -714,7 +714,7 @@ def _semantic_body(
                 node_formula_ast(graph, cell)
             expression = _hole_expression(series, index, ctx, graph)
         else:
-            expression = emit_expr(node, ctx)
+            expression = emit_expr(node, ctx, is_root=True)
             if _is_bare_numeric_blank_copy(node, ctx, series):
                 expression = "0"
             expression = _as_measure_call(expression, series)

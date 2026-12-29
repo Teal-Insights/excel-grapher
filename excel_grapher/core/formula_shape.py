@@ -119,11 +119,17 @@ def _punch(node: AstNode, params: list[AddressLeaf]) -> tuple[str, SkeletonNode]
             key = f"F({name},[{','.join(parts)}])"
             skeleton = FunctionCallNode(name, cast(list[AstNode], skel_args))
             return key, skeleton
-        case BinaryOpNode(op, left, right):
+        case BinaryOpNode(op, left, right, parenthesized):
             left_key, left_skel = _punch(left, params)
             right_key, right_skel = _punch(right, params)
-            key = f"B({op},{left_key},{right_key})"
-            skeleton = BinaryOpNode(op, cast(AstNode, left_skel), cast(AstNode, right_skel))
+            tag = "BP" if parenthesized else "B"
+            key = f"{tag}({op},{left_key},{right_key})"
+            skeleton = BinaryOpNode(
+                op,
+                cast(AstNode, left_skel),
+                cast(AstNode, right_skel),
+                parenthesized=parenthesized,
+            )
             return key, skeleton
         case UnaryOpNode(op, operand):
             operand_key, operand_skel = _punch(operand, params)
@@ -185,8 +191,13 @@ def _fill(node: SkeletonNode, params: tuple[AddressLeaf, ...], seen: list[int]) 
             return node
         case FunctionCallNode(name, args):
             return FunctionCallNode(name, [_fill(arg, params, seen) for arg in args])
-        case BinaryOpNode(op, left, right):
-            return BinaryOpNode(op, _fill(left, params, seen), _fill(right, params, seen))
+        case BinaryOpNode(op, left, right, parenthesized):
+            return BinaryOpNode(
+                op,
+                _fill(left, params, seen),
+                _fill(right, params, seen),
+                parenthesized=parenthesized,
+            )
         case UnaryOpNode(op, operand):
             return UnaryOpNode(op, _fill(operand, params, seen))
     raise TypeError(f"unsupported skeleton node: {type(node).__name__}")
@@ -386,11 +397,12 @@ def _project_parse_holes(node: AstNode) -> SkeletonNode:
             return FunctionCallNode(
                 name, [cast(AstNode, _project_parse_holes(arg)) for arg in args]
             )
-        case BinaryOpNode(op, left, right):
+        case BinaryOpNode(op, left, right, parenthesized):
             return BinaryOpNode(
                 op,
                 cast(AstNode, _project_parse_holes(left)),
                 cast(AstNode, _project_parse_holes(right)),
+                parenthesized=parenthesized,
             )
         case UnaryOpNode(op, operand):
             return UnaryOpNode(op, cast(AstNode, _project_parse_holes(operand)))

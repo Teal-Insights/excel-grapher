@@ -579,11 +579,17 @@ class FormulaEvaluator:
                 if compiled is not None:
                     return compiled(self, params)
         if formula_ast is not None:
-            return self._evaluate_ast(formula_ast)
+            return self._evaluate_root_ast(formula_ast)
         if formula is None:
             raise MissingNormalizedFormulaError(node_key)
         ast = self._parse_cached(formula)
-        return self._evaluate_ast(ast)
+        return self._evaluate_root_ast(ast)
+
+    def _evaluate_root_ast(self, node: AstNode) -> FormulaValue:
+        """Evaluate a root formula AST, applying KB 78113 snapping to top-level +/-."""
+        if isinstance(node, BinaryOpNode) and node.op in ("+", "-") and not node.parenthesized:
+            return self._eval_binary_op(node, snap_near_zero=True)
+        return self._evaluate_ast(node)
 
     def _evaluate_ast(self, node: AstNode) -> FormulaValue:
         if isinstance(node, EmptyArgNode):
@@ -799,12 +805,24 @@ class FormulaEvaluator:
             return cast(FormulaValue, self._as_lazy_range(value))
         return value
 
-    def _eval_binary_op(self, node: BinaryOpNode) -> FormulaValue:
+    def _eval_binary_op(
+        self,
+        node: BinaryOpNode,
+        *,
+        snap_near_zero: bool = False,
+    ) -> FormulaValue:
         left = self._resolve_binary_operand(self._evaluate_ast(node.left))
         right = self._resolve_binary_operand(self._evaluate_ast(node.right))
-        return self._apply_binary_op(node.op, left, right)
+        return self._apply_binary_op(node.op, left, right, snap_near_zero=snap_near_zero)
 
-    def _apply_binary_op(self, op: str, left: FormulaValue, right: FormulaValue) -> FormulaValue:
+    def _apply_binary_op(
+        self,
+        op: str,
+        left: FormulaValue,
+        right: FormulaValue,
+        *,
+        snap_near_zero: bool = False,
+    ) -> FormulaValue:
         # Propagate errors
         if isinstance(left, XlError):
             return left
@@ -829,9 +847,9 @@ class FormulaEvaluator:
 
         # Arithmetic operators - element-wise when operands include arrays
         if op == "+":
-            return xl_add(left, right)
+            return xl_add(left, right, snap_near_zero=snap_near_zero)
         if op == "-":
-            return xl_sub(left, right)
+            return xl_sub(left, right, snap_near_zero=snap_near_zero)
         if op == "*":
             return xl_mul(left, right)
         if op == "/":

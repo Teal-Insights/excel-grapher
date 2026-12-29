@@ -11,6 +11,7 @@ shared with `operator_maps` / export.
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from .coercions import excel_compare_key, to_number, to_string
@@ -18,6 +19,24 @@ from .sumproduct import sumproduct_operand
 from .types import CellValue, FormulaValue, XlError
 
 _BLANK_KEY_FOR_RANK: tuple[float, str, bool] = (0.0, "", False)
+_SNAP_TO_ZERO_EXPONENT_GAP = 50
+
+
+def _snap_close_to_zero(result: float, left: float) -> float:
+    """Snap top-level +/- cancellation residue to exact 0.0 (Excel KB 78113).
+
+    When the outermost operation of an Excel formula is unparenthesized `+` or
+    `-` and its non-zero result's binary exponent is at least 50 below the
+    left operand's binary exponent, Excel replaces the residue with exact
+    `0.0`.
+    """
+    if result == 0.0:
+        return 0.0
+    if left == 0.0 or not math.isfinite(result) or not math.isfinite(left):
+        return result
+    if math.frexp(left)[1] - math.frexp(result)[1] >= _SNAP_TO_ZERO_EXPONENT_GAP:
+        return 0.0
+    return result
 
 
 def _apply_cmp(op: str, cmp: int) -> bool:
@@ -78,12 +97,20 @@ def concat_scalars(left: CellValue, right: CellValue) -> str:
     return to_string(left) + to_string(right)
 
 
-def apply_arithmetic(op: str, ln: float, rn: float) -> float | XlError:
+def apply_arithmetic(
+    op: str,
+    ln: float,
+    rn: float,
+    *,
+    snap_near_zero: bool = False,
+) -> float | XlError:
     """Apply an Excel arithmetic operator to two coerced numbers."""
     if op == "+":
-        return ln + rn
+        result = ln + rn
+        return _snap_close_to_zero(result, ln) if snap_near_zero else result
     if op == "-":
-        return ln - rn
+        result = ln - rn
+        return _snap_close_to_zero(result, ln) if snap_near_zero else result
     if op == "*":
         return ln * rn
     if op == "/":
@@ -122,6 +149,8 @@ def reference_arithmetic_array(
     op: str,
     arr_left: Any,
     arr_right: Any,
+    *,
+    snap_near_zero: bool = False,
 ) -> Any | XlError:
     """Element-wise arithmetic over broadcast object ndarrays.
 
@@ -149,7 +178,7 @@ def reference_arithmetic_array(
         if isinstance(rn, XlError):
             result[indices] = rn
             continue
-        result[indices] = apply_arithmetic(op, ln, rn)
+        result[indices] = apply_arithmetic(op, ln, rn, snap_near_zero=snap_near_zero)
     return result
 
 
