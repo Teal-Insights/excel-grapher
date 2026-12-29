@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.7.1 (2026-12-29)
+
+### Bug Fixes
+
+- **core**: Skip error cells in approximate lookup scans
+  ([`4e22071`](https://github.com/Teal-Insights/excel-grapher/commit/4e2207105caba06eb661fbfa9105d5129377359f))
+
+
 ## v25.7.0 (2026-12-29)
 
 ### Bug Fixes
