@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.7.2 (2026-12-29)
+
+### Bug Fixes
+
+- **core**: Snap near-zero SUM and AVERAGE cancellation residue to 0.0
+  ([`6c61b96`](https://github.com/Teal-Insights/excel-grapher/commit/6c61b96354f87ce507bce8da384144f32c686ccc))
+
+
 ## v25.7.1 (2026-12-29)
 
 ### Bug Fixes
