@@ -42,8 +42,8 @@ def test_core_averageif_returns_error_sentinel_without_raising() -> None:
     ns: dict[str, Any] = {}
     exec(code, ns)
     core_impl = ns["averageif_cells"]
-    result = core_impl([1, 2], ">5", [10, 20, 30])
-    assert result == ns["XlError"].VALUE
+    result = core_impl([1, 2], ">5", [10, 20])
+    assert result == ns["XlError"].DIV
 
 
 def test_export_averageif_wrapper_raises_for_same_input() -> None:
@@ -53,8 +53,8 @@ def test_export_averageif_wrapper_raises_for_same_input() -> None:
     wrapper = ns["xl_averageif"]
     xl_error_exception = cast("type[BaseException]", ns["XlErrorException"])
     with pytest.raises(xl_error_exception) as exc_info:
-        wrapper([1, 2], ">5", [10, 20, 30])
-    assert cast(Any, exc_info.value).code == ns["XlError"].VALUE
+        wrapper([1, 2], ">5", [10, 20])
+    assert cast(Any, exc_info.value).code == ns["XlError"].DIV
 
 
 def test_export_search_runtime_finds_and_raises_on_no_match() -> None:

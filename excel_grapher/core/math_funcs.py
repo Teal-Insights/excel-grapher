@@ -304,56 +304,54 @@ def averageif_cells(
     criteria: CellValue,
     average_range: CellValue | None = None,
 ) -> float | XlError:
-    """Return the average of cells matching criteria.
+    """Return the average of `average_range` cells whose `range_values` cell matches `criteria`.
 
-    Error cells in the criteria range are skipped (Excel AVERAGEIF semantics).
-    Matched average-range errors still propagate via `to_number`.
+    Follows Excel AVERAGEIF: `average_range` defaults to `range_values`; only
+    numbers are included in the average (text, booleans, and blanks in matched
+    cells are skipped, not coerced); errors in rows that do not match are
+    ignored, while an error in a matched average cell propagates. Returns
+    `#DIV/0!` when no matched cell is numeric. An `XlError` criteria propagates.
+
+    Args:
+        range_values: Cells tested against `criteria`.
+        criteria: Value or criteria string, as for `COUNTIF`.
+        average_range: Cells to average. Must have the same shape as `range_values`.
+
+    Returns:
+        The arithmetic mean of matched numeric cells, `#DIV/0!` if none, or
+        the first error found in a matched average cell.
+
+    Raises:
+        NotImplementedError: If `average_range` has a different shape from
+            `range_values`. Excel resizes it from its top-left cell, which
+            changes the formula's precedents; that is not supported.
     """
     if isinstance(criteria, XlError):
         return criteria
-    avg_source = average_range if average_range is not None else range_values
-    crit_grid = Grid.wrap(range_values)
-    avg_grid = Grid.wrap(avg_source)
-    if crit_grid is not None and avg_grid is not None:
-        if crit_grid.size != avg_grid.size:
-            return XlError.VALUE
-        paired_same_source = avg_source is range_values
-        total = 0.0
-        count = 0
-        for index0 in range(crit_grid.size):
-            if paired_same_source:
-                cell = cast(CellValue, crit_grid.at_flat(index0))
-                if not _value_matches_criteria(cell, criteria):
-                    continue
-                n = to_number(cell)
-            else:
-                crit_val = cast(CellValue, crit_grid.at_flat(index0))
-                if not _value_matches_criteria(crit_val, criteria):
-                    continue
-                n = to_number(cast(CellValue, avg_grid.at_flat(index0)))
-            if isinstance(n, XlError):
-                return n
-            total += float(n)
-            count += 1
-        if count == 0:
-            return XlError.DIV
-        return total / count
-
-    crit_vals = list(_iter_arg_cells(range_values))
-    avg_vals = list(_iter_arg_cells(avg_source))
-    if len(crit_vals) != len(avg_vals):
-        return XlError.VALUE
-    matched: list[float] = []
-    for crit_val, avg_val in zip(crit_vals, avg_vals, strict=True):
+    crit_grid = _as_grid(range_values)
+    avg_grid = crit_grid if average_range is None else _as_grid(average_range)
+    crit_shape = (crit_grid.nrows, crit_grid.ncols)
+    avg_shape = (avg_grid.nrows, avg_grid.ncols)
+    if crit_shape != avg_shape:
+        raise NotImplementedError(
+            f"AVERAGEIF average_range shape {avg_shape} differs from range shape {crit_shape}; "
+            "Excel's average_range resizing is not supported"
+        )
+    total = 0.0
+    count = 0
+    for index0 in range(crit_grid.size):
+        crit_val = cast(CellValue, crit_grid.at_flat(index0))
         if not _value_matches_criteria(crit_val, criteria):
             continue
-        n = to_number(avg_val)
-        if isinstance(n, XlError):
-            return n
-        matched.append(float(n))
-    if not matched:
+        value = crit_val if average_range is None else cast(CellValue, avg_grid.at_flat(index0))
+        if isinstance(value, XlError):
+            return value
+        if isinstance(value, numbers.Real) and not isinstance(value, bool):
+            total += float(value)
+            count += 1
+    if count == 0:
         return XlError.DIV
-    return sum(matched) / len(matched)
+    return total / count
 
 
 def sumif_cells(
