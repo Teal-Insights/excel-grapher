@@ -18,7 +18,7 @@ from .coercions import (
     wildcard_regex,
 )
 from .grid import Grid
-from .operators_reference import compare_numbers
+from .operators_reference import compare_numbers, snap_close_to_zero
 from .types import CellValue, XlError
 
 __all__ = [
@@ -45,11 +45,11 @@ __all__ = [
 
 
 def _iter_aggregate_numbers(*args: CellValue) -> Iterator[float | XlError]:
-    """Yield numbers for SUM/AVERAGE/MIN/MAX/STDEV with Excel arg semantics.
+    """Yield numbers for SUM/AVERAGE/MIN/MAX/NPV/STDEV with Excel arg semantics.
 
     Range/array arguments keep only numeric cells: blanks, text, and booleans
-    are skipped; `XlError` values propagate. Literal scalar arguments still
-    coerce via `to_number` (so `SUM(1, "2", TRUE)` is 4).
+    are skipped; `XlError` values propagate. Direct scalar arguments coerce via
+    `to_number` (so `SUM(1, "2", TRUE)` is 4).
     """
     for arg in args:
         grid = Grid.wrap(arg)
@@ -70,25 +70,52 @@ def _iter_aggregate_numbers(*args: CellValue) -> Iterator[float | XlError]:
         yield float(number)
 
 
-def sum_cells(*args: CellValue) -> float | XlError:
-    """Return the sum of numeric cells."""
-    total = 0.0
-    for value in _iter_aggregate_numbers(*args):
-        if isinstance(value, XlError):
-            return value
-        total += value
-    return total
+def _sum_and_count(*args: CellValue) -> tuple[float, int] | XlError:
+    """Accumulate numeric values for `SUM`/`AVERAGE` with KB 78113 zero snapping.
 
-
-def average_cells(*args: CellValue) -> float | XlError:
-    """Return the average of numeric cells."""
+    Saves `prev = total` before every numeric addend (whether from a range,
+    cell reference, or coerced direct scalar) and snaps the final total against
+    `prev` via `snap_close_to_zero`. A trailing zero addend of any kind (`0`,
+    `FALSE`, `"0"`, an omitted argument, or a `0` cell) leaves `prev` equal to
+    the residue so the residue survives, matching live Excel.
+    """
     total = 0.0
+    prev = 0.0
     count = 0
     for value in _iter_aggregate_numbers(*args):
         if isinstance(value, XlError):
             return value
+        prev = total
         total += value
         count += 1
+    return snap_close_to_zero(total, prev), count
+
+
+def sum_cells(*args: CellValue) -> float | XlError:
+    """Return the sum of numeric cells with Excel KB 78113 zero snapping.
+
+    Range and cell-reference arguments ignore blanks, text, and booleans;
+    direct scalar arguments coerce via `to_number`. If the last numeric
+    addition cancels the running total within Excel's 50-bit KB 78113
+    threshold, the residue snaps to exact `0.0`.
+    """
+    acc = _sum_and_count(*args)
+    if isinstance(acc, XlError):
+        return acc
+    return acc[0]
+
+
+def average_cells(*args: CellValue) -> float | XlError:
+    """Return the arithmetic mean of numeric cells with KB 78113 zero snapping.
+
+    Uses the same last-addition accumulation and close-to-zero snapping as
+    `sum_cells` before dividing by the numeric count. Returns `#DIV/0!` when no
+    numeric values are present.
+    """
+    acc = _sum_and_count(*args)
+    if isinstance(acc, XlError):
+        return acc
+    total, count = acc
     if count == 0:
         return XlError.DIV
     return float(total / count)

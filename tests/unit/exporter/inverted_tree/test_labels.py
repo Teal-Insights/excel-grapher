@@ -1320,3 +1320,101 @@ def test_year_month_day_in_labels_matches_evaluator(tmp_path: Path) -> None:
     assert labels_mod.evaluate_axes({"as_of": datetime(2031, 12, 5)}, (axis_id,))[
         axis_id
     ] == labels_mod.Axis("LBL", ("Y2031", "M12", "D5"), str)
+
+
+def test_single_cell_range_args_match_evaluator_in_labels_module(tmp_path: Path) -> None:
+    """Single-cell references in grid-range positions match evaluator in compiled labels.py."""
+    from excel_grapher.evaluator import FormulaEvaluator
+
+    formulas = {
+        "C1": '="sum_txt_"&SUM(A1)',
+        "D1": '="sum_bool_"&SUM(A2)',
+        "E1": '="cnt_bool_"&COUNT(A2)',
+        "F1": '="cnt_txt_"&COUNT(A1)',
+        "G1": '="vlu_"&VLOOKUP(A1,B1,1,FALSE)',
+        "H1": '="cif_"&COUNTIF(B1,"2")',
+        "I1": '="rng1x1_"&SUM(A1:A1)',
+    }
+    wb = write_workbook(
+        tmp_path / "single_cell_range_labels.xlsx",
+        {
+            "Inputs": {
+                "A1": "2",
+                "A2": True,
+                "B1": "2",
+                **formulas,
+                "C2": 1.0,
+                "D2": 2.0,
+                "E2": 3.0,
+                "F2": 4.0,
+                "G2": 5.0,
+                "H2": 6.0,
+                "I2": 7.0,
+            },
+            "Outputs": {"A1": "=SUM(Inputs!C2:I2)"},
+        },
+        cached_values={
+            "Inputs": {
+                "C1": "sum_txt_0",
+                "D1": "sum_bool_0",
+                "E1": "cnt_bool_0",
+                "F1": "cnt_txt_0",
+                "G1": "vlu_2",
+                "H1": "cif_1",
+                "I1": "rng1x1_0",
+            }
+        },
+    )
+    bindings = bindings_document(
+        series_entry("txt_in", "Inputs!A1", layout="scalar", direction="input", dtype="string"),
+        series_entry("bool_in", "Inputs!A2", layout="scalar", direction="input", dtype="bool"),
+        series_entry("tbl_in", "Inputs!B1", layout="scalar", direction="input", dtype="string"),
+        series_entry(
+            "vals",
+            "Inputs!C2:I2",
+            layout="series",
+            direction="input",
+            header_row=1,
+            key_concept="LBL",
+            key_read="string",
+        ),
+        series_entry("out", "Outputs!A1", layout="scalar", direction="output"),
+    )
+    bindings["concept_scheme"]["concepts"].append({"id": "LBL", "dtype": "string"})
+    catalog, _deps, _graph, plan = _build_plan(wb, bindings, targets=["Outputs!A1"])
+    labels_mod = _load_labels_pkg(
+        tmp_path, "lbl_single_cell_ref", emit_labels_module(plan, catalog)
+    )
+    axis_id = plan.series["vals"].dynamic_axes["LBL"]
+
+    addresses = [f"Inputs!{cell}" for cell in formulas]
+    eval_graph = create_dependency_graph(wb, addresses, load_values=True)
+    ev_res = FormulaEvaluator(eval_graph).evaluate(addresses)
+    expected_keys = (
+        "sum_txt_0",
+        "sum_bool_0",
+        "cnt_bool_0",
+        "cnt_txt_0",
+        "vlu_2",
+        "cif_1",
+        "rng1x1_0",
+    )
+    assert tuple(ev_res[address] for address in addresses) == expected_keys
+    assert labels_mod.evaluate_axes({"txt_in": "2", "bool_in": True, "tbl_in": "2"}, (axis_id,))[
+        axis_id
+    ] == labels_mod.Axis("LBL", expected_keys, str)
+    assert labels_mod.evaluate_axes({"txt_in": "9", "bool_in": False, "tbl_in": "9"}, (axis_id,))[
+        axis_id
+    ] == labels_mod.Axis(
+        "LBL",
+        (
+            "sum_txt_0",
+            "sum_bool_0",
+            "cnt_bool_0",
+            "cnt_txt_0",
+            "vlu_9",
+            "cif_0",
+            "rng1x1_0",
+        ),
+        str,
+    )

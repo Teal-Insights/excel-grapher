@@ -26,6 +26,7 @@ from excel_grapher.core.address_keys import (
     as_canonical,
     parse_cell_coords,
 )
+from excel_grapher.core.excel_function_meta import grid_range_arg_indices
 from excel_grapher.core.formula_ast import (
     AstNode,
     BinaryOpNode,
@@ -964,7 +965,17 @@ class _LabelEmitCtx:
             raise InvertedTreeExportError(
                 f"label cell {host_cell}: unsupported Excel function {name!r}"
             )
-        rendered = ", ".join(self.emit_expr(arg, host_cell) for arg in node.args)
+        range_args = grid_range_arg_indices(name)
+        rendered_args: list[str] = []
+        for index, arg in enumerate(node.args):
+            expr = self.emit_expr(arg, host_cell)
+            if index in range_args and (
+                isinstance(arg, CellRefNode)
+                or (isinstance(arg, RangeNode) and _range_is_single_cell(arg, host_cell))
+            ):
+                expr = f"({expr},)"
+            rendered_args.append(expr)
+        rendered = ", ".join(rendered_args)
         return f"{self.use_excel(helper)}({rendered})"
 
     def _emit_offset(self, node: FunctionCallNode, host_cell: CanonicalAddress) -> str:

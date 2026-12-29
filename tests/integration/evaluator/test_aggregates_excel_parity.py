@@ -84,6 +84,7 @@ def test_aggregates_excel_parity_floating_point_sum(tmp_path: Path) -> None:
             C("A5", value=1),
             C("C3", formula="=SUM(A4:A5)"),
             C("C4", formula="=AVERAGE(A1:A2)"),
+            C("C5", formula="=SUM(A1:A2)=0.3"),
         ),
         workbook_stem="aggregates_float",
         rtol=0,
@@ -93,19 +94,8 @@ def test_aggregates_excel_parity_floating_point_sum(tmp_path: Path) -> None:
 
 
 @pytest.mark.slow
-@pytest.mark.xfail(
-    raises=AssertionError,
-    strict=True,
-    reason="Excel snaps near-zero sums to 0 and compares at ~15 digits; IEEE arithmetic does not",
-)
-@pytest.mark.parametrize(
-    "formula",
-    [
-        pytest.param("=SUM(A1:A3)", id="near-zero-sum"),
-        pytest.param("=SUM(A1:A2)=0.3", id="fifteen-digit-equality"),
-    ],
-)
-def test_aggregates_excel_parity_float_heuristics_gap(tmp_path: Path, formula: str) -> None:
+def test_aggregates_excel_parity_zero_snap(tmp_path: Path) -> None:
+    """SUM and AVERAGE close-to-zero snapping (KB 78113) matches live Excel."""
     assert_evaluator_matches_live_excel(
         tmp_path=tmp_path,
         sheet="S",
@@ -113,9 +103,50 @@ def test_aggregates_excel_parity_float_heuristics_gap(tmp_path: Path, formula: s
             C("A1", value=0.1),
             C("A2", value=0.2),
             C("A3", value=-0.3),
-            C("C1", formula=formula),
+            # A4 left blank intentionally.
+            C("A5", value=33.33333333333332),
+            C("A6", value=-33.333333333333336),
+            C("A7", value=0.0),
+            C("A8", value=1.0),
+            C("A9", value=2.0**-49),
+            C("A10", value=-1.0),
+            C("A11", value=2.0**-50),
+            # Snaps to exact 0.0 (last numeric addition cancels)
+            C("B1", formula="=SUM(A1:A3)"),
+            C("B2", formula="=SUM(A1,A2,A3)"),
+            C("B3", formula="=(SUM(A1:A3))"),
+            C("B4", formula="=SUM(A1:A3)+0"),
+            C("B5", formula="=IF(SUM(A1:A3)=0,0,0.31)"),
+            C("B6", formula="=SUM(0.1,0.2,-0.3)"),
+            C("B7", formula="=SUM(A1:A4)"),
+            C("B8", formula="=SUM(A5:A6)"),
+            C("B9", formula="=SUM(A8,A11,A10)"),
+            C("B10", formula="=AVERAGE(A1:A3)"),
+            C("B11", formula="=AVERAGE(A1,A2,A3)"),
+            C("B12", formula="=(AVERAGE(A1:A3))"),
+            C("B13", formula="=IF(AVERAGE(A1:A3)=0,0,0.31)"),
+            C("B14", formula="=AVERAGE(0.1,0.2,-0.3)"),
+            C("B15", formula="=SUM(A1,A2,-0.3)"),
+            C("B16", formula="=SUM((A1:A3))"),
+            # Preserves raw IEEE-754 residue (trailing zero addend, single expression, threshold, or non-snapping fn)
+            C("C1", formula="=SUM(A1,A2,A3,0)"),
+            C("C2", formula="=SUM(A1:A3,FALSE)"),
+            C("C3", formula="=SUM(A1,A2,A3,FALSE)"),
+            C("C4", formula='=SUM(A1:A3,"0")'),
+            C("C5", formula="=SUM(A1:A3,A7)"),
+            C("C6", formula="=AVERAGE(A1:A3,A7)"),
+            C("C7", formula="=AVERAGE(A1:A3,FALSE)"),
+            C("C8", formula='=AVERAGE(A1:A3,"0")'),
+            C("C9", formula="=SUM(0.1,0.2,-0.3,)"),
+            C("C10", formula="=SUM(A1+A2+A3)"),
+            C("C11", formula="=SUM(A8:A10)"),
+            C("C12", formula="=SUMPRODUCT(A1:A3)"),
+            C("C13", formula='=SUMIF(A1:A3,"<>0")'),
+            C("C14", formula='=SUMIFS(A1:A3,A1:A3,"<>0")'),
+            C("C15", formula='=AVERAGEIF(A1:A3,"<>0")'),
         ),
-        workbook_stem="aggregates_float_gap",
+        workbook_stem="aggregates_zero_snap",
         rtol=0,
         atol=0,
+        fail_fast=False,
     )
