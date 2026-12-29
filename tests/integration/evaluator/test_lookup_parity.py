@@ -123,3 +123,49 @@ def test_lookup_last_nonzero_idiom_parity() -> None:
     )
     results = evaluate_targets(graph, ["S!B1"])
     assert results["S!B1"] == 7
+
+
+def test_approximate_vlookup_hlookup_lookup_ignore_mismatched_types_parity() -> None:
+    """Approximate VLOOKUP, HLOOKUP, and LOOKUP isolate types (issue #1158)."""
+    graph = _make_graph(
+        # Vertical mixed table: A1:C3
+        _make_node("S!A1", None, 1.0),
+        _make_node("S!A2", None, "x"),
+        _make_node("S!A3", None, 2.0),
+        _make_node("S!C1", None, "a"),
+        _make_node("S!C2", None, "text"),
+        _make_node("S!C3", None, "b"),
+        # Horizontal mixed table: E1:G2
+        _make_node("S!E1", None, 1.0),
+        _make_node("S!F1", None, "x"),
+        _make_node("S!G1", None, 2.0),
+        _make_node("S!E2", None, "a"),
+        _make_node("S!F2", None, "text"),
+        _make_node("S!G2", None, "b"),
+        # Targets
+        _make_node("S!D1", "=VLOOKUP(1, S!A1:S!C3, 3, TRUE)", None),
+        _make_node("S!D2", "=VLOOKUP(1.5, S!A1:S!C3, 3, TRUE)", None),
+        _make_node("S!D3", "=VLOOKUP(2, S!A1:S!C3, 3, TRUE)", None),
+        _make_node("S!D4", '=VLOOKUP("z", S!A1:S!C3, 3, TRUE)', None),
+        _make_node("S!D5", "=HLOOKUP(1, S!E1:S!G2, 2, TRUE)", None),
+        _make_node("S!D6", "=HLOOKUP(1.5, S!E1:S!G2, 2, TRUE)", None),
+        _make_node("S!D7", "=HLOOKUP(2, S!E1:S!G2, 2, TRUE)", None),
+        _make_node("S!D8", '=HLOOKUP("z", S!E1:S!G2, 2, TRUE)', None),
+        _make_node("S!D9", "=LOOKUP(1.5, S!A1:S!A3, S!C1:S!C3)", None),
+        _make_node("S!D10", '=LOOKUP("z", S!A1:S!A3, S!C1:S!C3)', None),
+    )
+
+    results = evaluate_targets(
+        graph,
+        ["S!D1", "S!D2", "S!D3", "S!D4", "S!D5", "S!D6", "S!D7", "S!D8", "S!D9", "S!D10"],
+    )
+    assert results["S!D1"] == "a"
+    assert results["S!D2"] == "a"
+    assert results["S!D3"] == "b"
+    assert results["S!D4"] == "text"
+    assert results["S!D5"] == "a"
+    assert results["S!D6"] == "a"
+    assert results["S!D7"] == "b"
+    assert results["S!D8"] == "text"
+    assert results["S!D9"] == "a"
+    assert results["S!D10"] == "text"

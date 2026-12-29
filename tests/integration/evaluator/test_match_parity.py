@@ -95,3 +95,29 @@ def test_match_parity_error_precedence_over_match_type() -> None:
     assert results["S!B2"] == XlError.DIV
     assert results["S!B3"] == XlError.REF
     assert results["S!B4"] == XlError.DIV
+
+
+def test_match_parity_approximate_ignores_mismatched_types() -> None:
+    """Approximate MATCH compares only cells of the same Excel type (issue #1158)."""
+    graph = _make_graph(
+        _make_node("S!A1", None, 1.0),
+        _make_node("S!A2", None, "x"),
+        _make_node("S!A3", None, 2.0),
+        _make_node("S!D1", None, 2.0),
+        _make_node("S!D2", None, "x"),
+        _make_node("S!D3", None, 1.0),
+        _make_node("S!B1", "=MATCH(1, S!A1:S!A3, 1)", None),
+        _make_node("S!B2", "=MATCH(1.5, S!A1:S!A3, 1)", None),
+        _make_node("S!B3", "=MATCH(2, S!A1:S!A3, 1)", None),
+        _make_node("S!B4", '=MATCH("z", S!A1:S!A3, 1)', None),
+        _make_node("S!B5", "=MATCH(1.5, S!D1:S!D3, -1)", None),
+        _make_node("S!B6", "=MATCH(1, S!D1:S!D3, -1)", None),
+    )
+
+    results = evaluate_targets(graph, ["S!B1", "S!B2", "S!B3", "S!B4", "S!B5", "S!B6"])
+    assert results["S!B1"] == 1
+    assert results["S!B2"] == 1
+    assert results["S!B3"] == 3
+    assert results["S!B4"] == 2
+    assert results["S!B5"] == 1
+    assert results["S!B6"] == 3
