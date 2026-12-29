@@ -43,6 +43,9 @@ from excel_grapher.core.text_funcs import value_from_text
 from excel_grapher.core.types import CellValue, FormulaValue
 from excel_grapher.core.types import XlError as CoreXlError
 from excel_grapher.core.types import XlErrorException as SharedXlError
+from excel_grapher.exporter.export_runtime.datetime import xl_day as _shared_day
+from excel_grapher.exporter.export_runtime.datetime import xl_month as _shared_month
+from excel_grapher.exporter.export_runtime.datetime import xl_year as _shared_year
 from excel_grapher.exporter.export_runtime.error_funcs import xl_iferror as _shared_iferror
 from excel_grapher.exporter.export_runtime.error_funcs import xl_ifna as _shared_ifna
 from excel_grapher.exporter.export_runtime.error_funcs import xl_isblank as _shared_isblank
@@ -799,6 +802,21 @@ def xl_lookup(*args: object) -> object:
 def xl_xlookup(*args: object) -> object:
     """Look up corresponding arrays with shared Excel semantics."""
     return _shared_value(_shared_xlookup, *args)
+
+
+def xl_year(*args: object) -> object:
+    """Return the year of an Excel date with the shared Excel implementation."""
+    return _shared_value(_shared_year, *args)
+
+
+def xl_month(*args: object) -> object:
+    """Return the month of an Excel date with the shared Excel implementation."""
+    return _shared_value(_shared_month, *args)
+
+
+def xl_day(*args: object) -> object:
+    """Return the day of an Excel date with the shared Excel implementation."""
+    return _shared_value(_shared_day, *args)
 
 
 def xl_at(values: Sequence[_SelectedT], index: object) -> _SelectedT:

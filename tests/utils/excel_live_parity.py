@@ -7,6 +7,7 @@ Per-function live Excel tests should call `assert_evaluator_matches_live_excel` 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date, datetime
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -59,7 +60,7 @@ class LiveExcelCell:
 
     address: str
     formula: str | None = None
-    value: str | float | int | bool | None = None
+    value: str | float | int | bool | date | datetime | None = None
     array: bool = False
 
 
@@ -102,6 +103,7 @@ def write_live_excel_workbook(
     # Future functions (IFNA, XLOOKUP, NUMBERVALUE, ...) need an `_xlfn.` prefix on disk.
     wb = xlsxwriter.Workbook(path, {"use_future_functions": True})
     ws = wb.add_worksheet(sheet)
+    date_format = wb.add_format({"num_format": "yyyy-mm-dd"})
     for cell in cells:
         row, col = _a1_to_row_col(cell.address)
         if cell.formula is not None and cell.array:
@@ -113,6 +115,8 @@ def write_live_excel_workbook(
                 ws.write_string(row, col, cell.value)
             elif isinstance(cell.value, bool):
                 ws.write_boolean(row, col, cell.value)
+            elif isinstance(cell.value, date):
+                ws.write_datetime(row, col, cell.value, date_format)
             else:
                 ws.write_number(row, col, float(cell.value))
     wb.close()

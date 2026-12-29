@@ -92,6 +92,7 @@ _DIRECT_FUNC_HELPERS: dict[str, str] = {
     "CONCATENATE": "xl_concatenate",
     "COUNT": "xl_count",
     "COUNTIF": "xl_countif",
+    "DAY": "xl_day",
     "EXP": "xl_exp",
     "HLOOKUP": "xl_hlookup",
     "INDEX": "xl_index",
@@ -104,6 +105,7 @@ _DIRECT_FUNC_HELPERS: dict[str, str] = {
     "MAX": "xl_max",
     "MID": "xl_mid",
     "MIN": "xl_min",
+    "MONTH": "xl_month",
     "NORMDIST": "xl_normdist",
     "NOT": "xl_not",
     "NPV": "xl_npv",
@@ -124,6 +126,7 @@ _DIRECT_FUNC_HELPERS: dict[str, str] = {
     "VALUE": "xl_value",
     "VLOOKUP": "xl_vlookup",
     "XLOOKUP": "xl_xlookup",
+    "YEAR": "xl_year",
 }
 _LAZY_ERROR_FUNCS: dict[str, str] = {
     "IFERROR": "xl_iferror",
