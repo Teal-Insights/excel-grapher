@@ -66,6 +66,19 @@ def test_general_number_to_text(number: float, text: str) -> None:
         (-0.0001, "0.00", "0.00"),
         (-0.0001, "0.0%", "0.0%"),
         (1.5, "General", "1.5"),
+        (0.0, "#", ""),
+        (-0.0, "#", ""),
+        (0.4, "#", ""),
+        (-0.4, "#", ""),
+        (-0.0001, "#", ""),
+        (0.5, "#", "1"),
+        (-0.5, "#", "-1"),
+        (2.5, "#", "3"),
+        (-2.5, "#", "-3"),
+        (3.7, "#", "4"),
+        (-3.7, "#", "-4"),
+        (1234.5, "#", "1235"),
+        (0.49999999999999994, "#", "1"),
     ],
 )
 def test_text_format_rounds_like_excel(number: float, fmt: str, text: str) -> None:
@@ -76,6 +89,17 @@ def test_text_format_keeps_booleans_and_text_as_text() -> None:
     assert text_format(True, "0") == "TRUE"
     assert text_format("abc", "0.00") == "abc"
     assert text_format("12.5", "0.00") == "12.50"
+
+
+def test_text_format_hash_blank_text_booleans_and_errors() -> None:
+    assert text_format(None, "#") == ""
+    assert text_format("0", "#") == ""
+    assert text_format("3.7", "#") == "4"
+    assert text_format("", "#") == ""
+    assert text_format("abc", "#") == "abc"
+    assert text_format(True, "#") == "TRUE"
+    assert text_format(False, "#") == "FALSE"
+    assert text_format(XlError.REF, "#") is XlError.REF
 
 
 def test_value_of_empty_text_is_value_error() -> None:

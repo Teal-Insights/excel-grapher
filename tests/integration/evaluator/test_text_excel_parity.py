@@ -12,8 +12,8 @@ import pytest
 from tests.utils.excel_live_parity import LiveExcelCell as C
 from tests.utils.excel_live_parity import assert_evaluator_matches_live_excel
 
-_FORMATS = ("0", "0.0", "0.00", "0.000", "#,##0", "#,##0.00", "0%", "0.0%", "0.00%")
-_VALUES = (1234.5678, 2.5, -2.5, 0.125, -0.0001, 1234567.125, 0.0055)
+_FORMATS = ("#", "0", "0.0", "0.00", "0.000", "#,##0", "#,##0.00", "0%", "0.0%", "0.00%")
+_VALUES = (1234.5678, 2.5, -2.5, 0.125, -0.0001, 1234567.125, 0.0055, 0, 0.4, -0.4, 3.7)
 
 
 @pytest.mark.slow
@@ -49,6 +49,10 @@ def test_text_excel_parity_non_numeric_inputs(tmp_path: Path) -> None:
             C("B4", formula='=TEXT(A4,"0.00")'),
             C("B5", formula='=TEXT(1/0,"0")'),
             C("B6", formula='=TEXT(1.5,"General")'),
+            C("B7", formula='=TEXT(A4,"#")'),
+            C("B8", formula='=TEXT(A1,"#")'),
+            C("B9", formula='=TEXT(A2,"#")'),
+            C("B10", formula='=TEXT(A3,"#")'),
         ),
         workbook_stem="text_non_numeric",
         fail_fast=False,
