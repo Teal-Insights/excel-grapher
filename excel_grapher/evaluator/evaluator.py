@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from copy import copy
 from dataclasses import dataclass
@@ -144,6 +145,16 @@ if TYPE_CHECKING:
 DEFAULT_MAX_CALL_DEPTH = 32
 
 
+def _low_stack_headroom() -> bool:
+    """Reserve half the Python recursion budget for the next formula and its helpers."""
+    try:
+        sys._getframe(sys.getrecursionlimit() // 2)
+    except (ValueError, AttributeError):
+        # Shallower stack, or an interpreter with only the cell-depth guard.
+        return False
+    return True
+
+
 class _UnwindEvaluation(BaseException):
     """Internal control-flow signal to bound Python call-stack depth.
 
@@ -188,11 +199,10 @@ class FormulaEvaluator:
     since the previous scan (or construction). Repeated `evaluate(cell)`
     calls against an unchanged leaf set do not walk unused leaves.
 
-    Deep formula dependency chains are evaluated with a bounded Python call
-    stack of at most `max_call_depth` active cells (`DEFAULT_MAX_CALL_DEPTH`
-    by default), unwinding to an iterative trampoline when a chain goes
-    deeper so long chains do not overflow CPython's recursion limit or
-    WebAssembly/Pyodide stacks.
+    Each dependency walk runs at most `max_call_depth` active formula cells
+    (`DEFAULT_MAX_CALL_DEPTH` by default). On interpreters with frame inspection
+    it unwinds earlier if nested expressions consume half the recursion budget.
+    A single formula and any user callbacks must still fit on the Python stack.
     """
 
     graph: DependencyGraph
@@ -219,15 +229,21 @@ class FormulaEvaluator:
             for shape_key, skeleton in table.shapes.items():
                 self._shape_fns[shape_key] = compile_formula_shape(skeleton)
 
-    def _reset_evaluation_state(self) -> None:
-        """Allocate independent value caches and dependency tracking for one scenario."""
-        self._overrides: dict[str, OverrideValue] = {}
-        self._cache: dict[str, FormulaValue] = {}
+    def _reset_call_state(self) -> None:
+        """Start a fresh dependency walk, including on a shallow scenario copy."""
         self._call_stack: list[str] = []
         self._call_stack_set: set[str] = set()
         self._suspended_stack: list[str] = []
         self._suspended_set: set[str] = set()
         self._trampoline_active: bool = False
+        self._warned_reads: dict[str, int] = {}
+        self._warning_index = 0
+
+    def _reset_evaluation_state(self) -> None:
+        """Allocate independent value caches and dependency tracking for one scenario."""
+        self._overrides: dict[str, OverrideValue] = {}
+        self._cache: dict[str, FormulaValue] = {}
+        self._reset_call_state()
         self._leaf_values: dict[str, FormulaValue] = {}  # For auto-detection
         self._iteration_values: dict[str, FormulaValue] = {}
         # Runtime dependency edges recorded as cells are evaluated. Unlike the
@@ -329,7 +345,7 @@ class FormulaEvaluator:
 
     def _iterative_target_handler(self, addr: str) -> Callable[[EvalContext, str], FormulaValue]:
         def handler(_ctx: EvalContext, _target: str) -> FormulaValue:
-            return self._evaluate_cell(addr)
+            return self._run_cell_trampoline(addr)
 
         return handler
 
@@ -337,11 +353,7 @@ class FormulaEvaluator:
         """Copy baseline caches so a scenario invalidates only overridden cones."""
         self._overrides = {}
         self._cache = dict(self._cache)
-        self._call_stack = []
-        self._call_stack_set = set()
-        self._suspended_stack = []
-        self._suspended_set = set()
-        self._trampoline_active = False
+        self._reset_call_state()
         self._leaf_values = dict(self._leaf_values)
         self._iteration_values = {}
         self._runtime_deps = {key: set(children) for key, children in self._runtime_deps.items()}
@@ -435,7 +447,7 @@ class FormulaEvaluator:
             if single:
                 return cast(FormulaValue, next(iter(result.values())))
             return cast(dict[str, FormulaValue], result)
-        results = {addr: self._evaluate_cell(addr) for addr in target_list}
+        results = {addr: self._run_cell_trampoline(addr) for addr in target_list}
         return next(iter(results.values())) if single else results
 
     def _leaf_values_may_have_changed(self) -> bool:
@@ -522,6 +534,18 @@ class FormulaEvaluator:
 
     def _run_cell_trampoline(self, address: str) -> FormulaValue:
         """Evaluate `address` iteratively so deep chains stay within `max_call_depth`."""
+        # A public evaluate() from a callback must catch its own unwinds.
+        # Keep the outer ancestors visible for cycles but never resume them here.
+        was_active = self._trampoline_active
+        outer_stack = self._call_stack
+        outer_warned_reads = self._warned_reads
+        outer_suspended = len(self._suspended_stack)
+        self._warned_reads = {}
+        if outer_stack:
+            self._suspended_stack.extend(outer_stack)
+            self._suspended_set.update(outer_stack)
+            self._call_stack = []
+        boundary = len(self._suspended_stack)
         self._trampoline_active = True
         try:
             current = address
@@ -533,14 +557,27 @@ class FormulaEvaluator:
                     self._suspended_set.update(unwind.frames)
                     current = unwind.target
                     continue
-                if not self._suspended_stack:
+                if len(self._suspended_stack) == boundary:
                     return value
                 current = self._suspended_stack.pop()
                 self._suspended_set.remove(current)
         finally:
-            self._suspended_stack.clear()
-            self._suspended_set.clear()
-            self._trampoline_active = False
+            while len(self._suspended_stack) > outer_suspended:
+                self._suspended_set.remove(self._suspended_stack.pop())
+            self._call_stack = outer_stack
+            self._trampoline_active = was_active
+            self._warned_reads = outer_warned_reads
+
+    def _should_warn_for_read(self) -> bool:
+        """Skip only circular reads already reported before this formula restarted."""
+        if not self._call_stack:
+            return True
+        parent = self._call_stack[-1]
+        self._warning_index += 1
+        if self._warning_index <= self._warned_reads.get(parent, 0):
+            return False
+        self._warned_reads[parent] = self._warning_index
+        return True
 
     def _evaluate_cell_step(self, address: str) -> FormulaValue:
         norm = normalize_address(address)
@@ -548,19 +585,14 @@ class FormulaEvaluator:
             self._record_runtime_dependency(self._call_stack[-1], norm)
         if norm in self._cache:
             # Lazy invalidation: check if leaf dependencies have changed
-            if self.auto_detect_changes and not self.eager_invalidation:
-                leaves_changed = self._leaf_values_may_have_changed() and (
-                    self._check_and_invalidate_if_leaves_changed(norm)
-                )
-                if leaves_changed:
-                    # Cache was invalidated, need to re-evaluate (fall through)
-                    pass
-                else:
-                    if norm in self._circular_warning_roots:
-                        warn_circular_reference(stacklevel=3)
-                    return self._cache[norm]
-            else:
-                if norm in self._circular_warning_roots:
+            leaves_changed = (
+                self.auto_detect_changes
+                and not self.eager_invalidation
+                and self._leaf_values_may_have_changed()
+                and self._check_and_invalidate_if_leaves_changed(norm)
+            )
+            if not leaves_changed:
+                if norm in self._circular_warning_roots and self._should_warn_for_read():
                     warn_circular_reference(stacklevel=3)
                 return self._cache[norm]
 
@@ -569,7 +601,7 @@ class FormulaEvaluator:
                 return self._iteration_values.get(norm, 0)
             root = self._suspended_stack[0] if self._suspended_stack else self._call_stack[0]
             self._circular_warning_roots.add(root)
-            return xl_circular_reference()
+            return xl_circular_reference() if self._should_warn_for_read() else 0
 
         if self._blank_range_rects and address_in_blank_ranges(norm, self._blank_range_rects):
             self._cache[norm] = None
@@ -600,11 +632,15 @@ class FormulaEvaluator:
                 raise MissingNormalizedFormulaError(norm)
             formula = nf.strip()
 
-        if len(self._call_stack) >= self.max_call_depth:
+        if self._call_stack and (
+            len(self._call_stack) >= self.max_call_depth or _low_stack_headroom()
+        ):
             raise _UnwindEvaluation(norm, tuple(self._call_stack))
 
         self._call_stack.append(norm)
         self._call_stack_set.add(norm)
+        prev_warning_index = self._warning_index
+        self._warning_index = 0
         prev_preserve = self._preserve_1x1_ranges
         self._preserve_1x1_ranges = False
         try:
@@ -619,6 +655,7 @@ class FormulaEvaluator:
                 self.on_cell_evaluated(norm, result)
             return result
         finally:
+            self._warning_index = prev_warning_index
             self._preserve_1x1_ranges = prev_preserve
             popped = self._call_stack.pop()
             self._call_stack_set.discard(popped)

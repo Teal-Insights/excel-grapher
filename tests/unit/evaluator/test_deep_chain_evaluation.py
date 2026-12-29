@@ -54,6 +54,73 @@ def test_deep_chain_workbook_reproduction(tmp_path: Path) -> None:
         assert ev.evaluate("S!A251") == 251
 
 
+def test_nested_if_chain_leaves_room_for_formula_frames() -> None:
+    graph = DependencyGraph()
+    graph.add_node(_make_node("S!A1", None, 1))
+    for i in range(2, 101):
+        expr = "IF(TRUE," * 9 + f"S!A{i - 1}" + ",0)" * 9
+        graph.add_node(_make_node(f"S!A{i}", "=" + expr, None))
+
+    with FormulaEvaluator(graph) as ev:
+        assert ev.evaluate("S!A100") == 1
+
+
+@pytest.mark.parametrize("trigger", ["S!A1", "S!A2"])
+def test_callback_can_evaluate_another_chain_at_depth_limit(trigger: str) -> None:
+    graph = _make_chain_graph(3)
+    graph.add_node(_make_node("S!B1", "=2", None))
+    graph.add_node(_make_node("S!B2", "=S!B1+1", None))
+    graph.add_node(_make_node("S!B3", "=S!B2+1", None))
+    results = []
+
+    def callback(address: str, _value: object) -> None:
+        if address == trigger:
+            results.append(ev.evaluate("S!B3"))
+
+    with FormulaEvaluator(graph, max_call_depth=2, on_cell_evaluated=callback) as ev:
+        assert ev.evaluate("S!A3") == 3
+        assert results == [4]
+
+
+def test_failed_callback_evaluation_can_retry_while_outer_chain_is_suspended() -> None:
+    graph = _make_chain_graph(7)
+    graph.add_node(_make_node("S!B3", "=S!B3+S!B2", None))
+    graph.add_node(_make_node("S!B2", "=S!B1", None))
+    graph.add_node(_make_node("S!B1", "=S!Z1", None))
+    attempts = []
+
+    def callback(address: str, _value: object) -> None:
+        if address == "S!A2":
+            for _ in range(2):
+                with pytest.warns(CircularReferenceWarning), pytest.raises(KeyError, match="S!Z1"):
+                    ev.evaluate("S!B3")
+                attempts.append(address)
+
+    with FormulaEvaluator(graph, max_call_depth=2, on_cell_evaluated=callback) as ev:
+        assert ev.evaluate("S!A7") == 7
+        assert attempts == ["S!A2", "S!A2"]
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_replay_preserves_warning_count_for_distinct_reads(cached: bool) -> None:
+    graph = _make_chain_graph(10)
+    graph.add_node(_make_node("S!B1", "=S!B1", None))
+    ref = "S!B1" if cached else "S!C1"
+    graph.add_node(_make_node("S!C1", f"={ref}+S!A10+{ref}", None))
+
+    with FormulaEvaluator(graph, max_call_depth=2) as ev:
+        if cached:
+            with pytest.warns(CircularReferenceWarning):
+                assert ev.evaluate("S!B1") == 0
+        with pytest.warns(CircularReferenceWarning) as caught:
+            assert ev.evaluate("S!C1") == 10
+        assert len(caught) == 2
+        if not cached:
+            with pytest.warns(CircularReferenceWarning) as repeated:
+                assert ev.evaluate("S!C1") == 10
+            assert len(repeated) == 1
+
+
 def test_very_deep_chain_evaluates_with_bounded_call_stack() -> None:
     length = 2000
     graph = _make_chain_graph(length)
