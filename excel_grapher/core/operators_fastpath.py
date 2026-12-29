@@ -14,7 +14,7 @@ import numpy as np
 
 from .coercions import excel_casefold, to_number, to_string, try_coerce_string_to_float
 from .operator_thresholds import MIN_OPERATOR_FASTPATH_CELLS
-from .operators_reference import _SIG15_REL_GUARD
+from .operators_reference import SIG15_REL_GUARD
 from .types import XlError
 
 _NUMERIC_CELL_TYPES = (int, float, np.integer, np.floating)
@@ -403,7 +403,7 @@ def _numpy_compare(op: str, left: np.ndarray, right: np.ndarray) -> np.ndarray:
     with np.errstate(over="ignore", invalid="ignore"):
         diff = np.abs(left - right)
         scale = np.maximum(np.abs(left), np.abs(right))
-        close_mask = (diff > 0.0) & (diff < _SIG15_REL_GUARD * scale)
+        close_mask = (diff > 0.0) & (diff < SIG15_REL_GUARD * scale)
     if bool(np.any(close_mask)):
         tie_value = op in _EQUAL_ON_TIE_OPS
         left_close = left[close_mask]

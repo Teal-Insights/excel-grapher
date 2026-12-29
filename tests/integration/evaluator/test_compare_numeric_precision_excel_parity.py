@@ -42,7 +42,12 @@ def test_compare_numeric_precision_excel_parity(tmp_path: Path) -> None:
             LiveExcelCell("B11", formula="=(A8-A9)<A2"),
             LiveExcelCell("B12", formula="=A10=A11"),
             LiveExcelCell("B13", formula="=SUMPRODUCT(((A1:A1+A2:A2)=A3:A3)*1)"),
+            LiveExcelCell("A12", formula="=A1+A2"),
+            LiveExcelCell("B14", formula="=COUNTIF(A12:A12,A3)"),
+            LiveExcelCell("B15", formula='=COUNTIF(A12:A12,">0.3")'),
+            LiveExcelCell("B16", formula="=SUMIF(A12:A12,A3,A12:A12)"),
+            LiveExcelCell("B17", formula="=MATCH(A3,A12:A12,0)"),
         ),
-        targets=tuple(f"S!B{row}" for row in range(1, 14)),
+        targets=tuple(f"S!B{row}" for row in range(1, 18)),
         workbook_stem="compare_numeric_precision",
     )

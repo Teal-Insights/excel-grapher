@@ -114,3 +114,49 @@ def test_compare_small_array_uses_15_significant_digits() -> None:
     assert xl_lt(left, right) == [[False, False, True, False]]
     assert xl_ge(left, right) == [[True, True, False, True]]
     assert xl_le(left, right) == [[True, True, True, False]]
+
+
+def test_criteria_functions_use_15_significant_digits() -> None:
+    """COUNTIF/SUMIF/SUMIFS/AVERAGEIF criteria match Excel's 15 significant digits."""
+    from excel_grapher.core.math_funcs import (
+        averageif_cells,
+        countif_cells,
+        sumif_cells,
+        sumifs_cells,
+    )
+
+    values = [[0.1 + 0.2], [16.507447382610895], [8.2 - 8], ["0.3"]]
+    weights = [[10.0], [20.0], [30.0], [40.0]]
+
+    # Exact-at-15-digits equality (including numeric text cell "0.3" vs 0.1 + 0.2)
+    assert countif_cells([[0.1 + 0.2]], 0.3) == 1
+    assert countif_cells([[0.1 + 0.2]], "=0.3") == 1
+    assert countif_cells([[0.1 + 0.2]], "<>0.3") == 0
+    assert countif_cells([[0.1 + 0.2]], ">0.3") == 0
+    assert countif_cells([[0.1 + 0.2]], "<0.3") == 0
+    assert countif_cells([[0.1 + 0.2]], ">=0.3") == 1
+    assert countif_cells([[0.1 + 0.2]], "<=0.3") == 1
+    assert countif_cells([["0.3"]], 0.1 + 0.2) == 1
+
+    # Genuinely distinct at 15 digits (8.2 - 8 is 0.199999999999999 < 0.2)
+    assert countif_cells([[8.2 - 8]], 0.2) == 0
+    assert countif_cells([[8.2 - 8]], "<0.2") == 1
+    assert countif_cells([[8.2 - 8]], "<>0.2") == 1
+
+    # IDA21 pair (16.507447382610895 vs 16.50744738261089)
+    assert countif_cells(values, 16.50744738261089) == 1
+    assert sumif_cells(values, 16.50744738261089, weights) == 20.0
+    assert sumif_cells(values, 0.3, weights) == 50.0  # 0.1+0.2 (10) + "0.3" (40)
+    assert sumif_cells(values, ">0.3", weights) == 20.0  # only 16.507... (> 0.3)
+    assert averageif_cells(values, 0.3, weights) == 25.0
+    assert sumifs_cells(weights, values, 0.3) == 50.0
+    assert sumifs_cells(weights, values, ">=0.3", values, "<=0.3") == 10.0  # ordering skips text
+
+
+def test_match_exact_retains_binary_float_comparison() -> None:
+    """Exact MATCH compares raw binary64 values (matches Excel divergence from `=`)."""
+    from excel_grapher.core.lookup_funcs import match_cells
+    from excel_grapher.core.types import XlError
+
+    assert match_cells(0.3, [[0.1 + 0.2]], 0) is XlError.NA
+    assert match_cells(0.3, [[0.3]], 0) == 1

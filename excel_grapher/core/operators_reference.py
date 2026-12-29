@@ -22,7 +22,7 @@ _BLANK_KEY_FOR_RANK: tuple[float, str, bool] = (0.0, "", False)
 _SNAP_TO_ZERO_EXPONENT_GAP = 50
 # Necessary relative-difference envelope for two distinct IEEE-754 floats to
 # round to the same 15 significant decimal digits (actual max is <= 1e-14).
-_SIG15_REL_GUARD: float = 2e-14
+SIG15_REL_GUARD: float = 2e-14
 
 
 def _snap_close_to_zero(result: float, left: float) -> float:
@@ -42,7 +42,7 @@ def _snap_close_to_zero(result: float, left: float) -> float:
     return result
 
 
-def _compare_numbers(left: float, right: float) -> int:
+def compare_numbers(left: float, right: float) -> int:
     """Compare two floats using Excel's 15-significant-digit precision.
 
     Values that differ only in binary rounding residue beyond 15 significant
@@ -53,7 +53,7 @@ def _compare_numbers(left: float, right: float) -> int:
         return 0
     diff = abs(left - right)
     scale = abs(left) if abs(left) >= abs(right) else abs(right)
-    if diff < _SIG15_REL_GUARD * scale and format(left, ".15g") == format(right, ".15g"):
+    if diff < SIG15_REL_GUARD * scale and format(left, ".15g") == format(right, ".15g"):
         return 0
     return -1 if left < right else 1
 
@@ -104,7 +104,7 @@ def compare_scalars(op: str, left: FormulaValue, right: FormulaValue) -> bool | 
     if left_rank != right_rank:
         cmp = -1 if left_rank < right_rank else 1
     elif left_rank == 0:
-        cmp = _compare_numbers(float(left_key), float(right_key))
+        cmp = compare_numbers(float(left_key), float(right_key))
     elif left_key == right_key:
         cmp = 0
     elif left_rank == 1:

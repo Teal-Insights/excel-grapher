@@ -22,7 +22,7 @@ def test_numeric_comparison_15_sig_digits_scalar_parity(tmp_path: Path) -> None:
     ws["A2"] = 0.2
     ws["A3"] = 0.3
     ws["A5"] = 16.50744738261089
-    # Produce exact binary64 16.507447382610895 via formula (fastpyxl rounds literals on save).
+    # Formula yields exact binary64 16.507447382610895 (fastpyxl truncates 17-digit literals on save).
     ws["A4"] = "=A5+2^-48"
     ws["A6"] = 7.2
     ws["A7"] = 7
@@ -63,6 +63,47 @@ def test_numeric_comparison_15_sig_digits_scalar_parity(tmp_path: Path) -> None:
     assert results["S!B11"] is True
     assert results["S!B12"] is False
     assert results["S!B13"] == "eq"
+
+
+def test_numeric_comparison_15_sig_digits_criteria_parity(tmp_path: Path) -> None:
+    """COUNTIF/SUMIF/SUMIFS/AVERAGEIF agree on 15-digit criteria in evaluator and export."""
+    workbook = tmp_path / "cmp15_criteria.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "S"
+
+    ws["A1"] = "=0.1+0.2"
+    ws["A2"] = "=16.50744738261089+2^-48"
+    ws["A3"] = "=8.2-8"
+    ws["B1"] = 10
+    ws["B2"] = 20
+    ws["B3"] = 30
+
+    ws["C1"] = "=COUNTIF(A1:A3,0.3)"
+    ws["C2"] = '=COUNTIF(A1:A3,">0.3")'
+    ws["C3"] = '=COUNTIF(A1:A3,">=0.3")'
+    ws["C4"] = "=COUNTIF(A1:A3,16.50744738261089)"
+    ws["C5"] = "=COUNTIF(A1:A3,0.2)"
+    ws["C6"] = "=SUMIF(A1:A3,0.3,B1:B3)"
+    ws["C7"] = '=SUMIF(A1:A3,">0.3",B1:B3)'
+    ws["C8"] = "=AVERAGEIF(A1:A3,0.3,B1:B3)"
+    ws["C9"] = '=SUMIFS(B1:B3,A1:A3,">=0.3",A1:A3,"<=0.3")'
+    wb.save(workbook)
+
+    targets = [f"S!C{row}" for row in range(1, 10)]
+    graph = create_dependency_graph(workbook, targets)
+    results = evaluate_targets(graph, targets)
+
+    assert results["S!C1"] == 1
+    assert results["S!C2"] == 1
+    assert results["S!C3"] == 2
+    assert results["S!C4"] == 1
+    assert results["S!C5"] == 0
+    assert results["S!C6"] == 10.0
+    assert results["S!C7"] == 20.0
+    assert results["S!C8"] == 10.0
+    assert results["S!C9"] == 10.0
 
 
 def test_numeric_comparison_15_sig_digits_large_range_sumproduct_parity(tmp_path: Path) -> None:
