@@ -20,6 +20,9 @@ from .types import CellValue, FormulaValue, XlError
 
 _BLANK_KEY_FOR_RANK: tuple[float, str, bool] = (0.0, "", False)
 _SNAP_TO_ZERO_EXPONENT_GAP = 50
+# Necessary relative-difference envelope for two distinct IEEE-754 floats to
+# round to the same 15 significant decimal digits (actual max is <= 1e-14).
+_SIG15_REL_GUARD: float = 2e-14
 
 
 def _snap_close_to_zero(result: float, left: float) -> float:
@@ -37,6 +40,22 @@ def _snap_close_to_zero(result: float, left: float) -> float:
     if math.frexp(left)[1] - math.frexp(result)[1] >= _SNAP_TO_ZERO_EXPONENT_GAP:
         return 0.0
     return result
+
+
+def _compare_numbers(left: float, right: float) -> int:
+    """Compare two floats using Excel's 15-significant-digit precision.
+
+    Values that differ only in binary rounding residue beyond 15 significant
+    digits compare equal (`0`). Exact equality and pairs outside the 15-digit
+    relative envelope skip string formatting.
+    """
+    if left == right:
+        return 0
+    diff = abs(left - right)
+    scale = abs(left) if abs(left) >= abs(right) else abs(right)
+    if diff < _SIG15_REL_GUARD * scale and format(left, ".15g") == format(right, ".15g"):
+        return 0
+    return -1 if left < right else 1
 
 
 def _apply_cmp(op: str, cmp: int) -> bool:
@@ -59,9 +78,11 @@ def compare_scalars(op: str, left: FormulaValue, right: FormulaValue) -> bool | 
     """Compare two scalar cell values using Excel type-rank and blank coercion rules.
 
     Non-blank operands follow Excel's `number < text < logical` order without
-    cross-type coercion. A blank (`None`) operand coerces to match the other
-    operand's type (`0.0` against numbers, `""` against text, `False` against
-    booleans); two blanks compare equal.
+    cross-type coercion. Numeric comparisons normalize to Excel's 15 significant
+    digits so binary rounding residue beyond the 15th significant digit compares
+    equal. A blank (`None`) operand coerces to match the other operand's type
+    (`0.0` against numbers, `""` against text, `False` against booleans); two
+    blanks compare equal.
     """
     if isinstance(left, XlError):
         return left
@@ -82,10 +103,10 @@ def compare_scalars(op: str, left: FormulaValue, right: FormulaValue) -> bool | 
 
     if left_rank != right_rank:
         cmp = -1 if left_rank < right_rank else 1
+    elif left_rank == 0:
+        cmp = _compare_numbers(float(left_key), float(right_key))
     elif left_key == right_key:
         cmp = 0
-    elif left_rank == 0:
-        cmp = -1 if float(left_key) < float(right_key) else 1
     elif left_rank == 1:
         cmp = -1 if str(left_key) < str(right_key) else 1
     else:

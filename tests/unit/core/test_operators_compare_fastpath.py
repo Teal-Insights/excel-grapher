@@ -100,6 +100,38 @@ def test_compare_fastpath_left_error_wins_over_right_error_per_cell() -> None:
     assert xl_eq(left, right) == XlError.REF
 
 
+@pytest.mark.parametrize("op", COMPARE_OPS)
+def test_compare_fastpath_matches_reference_on_15_sig_digit_floats(op: str) -> None:
+    """Vectorized numeric compare matches 15-significant-digit reference semantics (#1148)."""
+    from excel_grapher.core.operators_fastpath import try_fastpath_compare_array
+
+    pairs = [
+        (0.1 + 0.2, 0.3),
+        (-(0.1 + 0.2), -0.3),
+        (16.507447382610895, 16.50744738261089),
+        (-16.507447382610895, -16.50744738261089),
+        (7.2 - 7, 0.2),
+        (8.2 - 8, 0.2),
+        (1.000000000000004, 1.0),
+        (1.000000000000006, 1.0),
+        (9.999999999999995, 10.0),
+        (9.999999999999996, 10.0),
+        (1e-300, 0.0),
+        (-1e-300, 1e-300),
+        (-1e308, 1e308),
+        (0.0, -0.0),
+        (None, 0.0),
+        (None, 1e-300),
+    ]
+    # Repeat to exceed MIN_OPERATOR_FASTPATH_CELLS (64).
+    rows = pairs * 6
+    left = np.array([[a] for a, _ in rows], dtype=object)
+    right = np.array([[b] for _, b in rows], dtype=object)
+
+    assert try_fastpath_compare_array(op, left, right) is not None
+    assert_compare_matches_reference(op, left, right)
+
+
 def test_large_string_criteria_sumproduct_eval_codegen_parity(tmp_path: Path) -> None:
     """Evaluator and export agree on large ``SUMPRODUCT`` with string criteria."""
     workbook = write_large_string_criteria_sumproduct(
