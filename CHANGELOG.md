@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.6.5 (2026-12-29)
+
+### Bug Fixes
+
+- **core**: Apply 15-significant-digit precision to criteria functions
+  ([`d5fcaca`](https://github.com/Teal-Insights/excel-grapher/commit/d5fcaca7f974ba7b0f45e27a1f95a5ca0b6c5944))
+
+- **core**: Compare numbers using Excel's 15 significant digits
+  ([`1f7053a`](https://github.com/Teal-Insights/excel-grapher/commit/1f7053ae799f18a79f91bcd40f30fb72ca882ecb))
+
+
 ## v25.6.4 (2026-12-29)
 
 ### Bug Fixes
