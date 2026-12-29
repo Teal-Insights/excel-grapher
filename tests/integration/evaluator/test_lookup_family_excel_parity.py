@@ -140,3 +140,61 @@ def test_match_excel_parity(tmp_path: Path) -> None:
         workbook_stem="match",
         fail_fast=False,
     )
+
+
+@pytest.mark.slow
+def test_approximate_lookup_error_cells_excel_parity(tmp_path: Path) -> None:
+    """Approximate MATCH, VLOOKUP, and HLOOKUP skip error cells in the lookup vector (#1157)."""
+    assert_evaluator_matches_live_excel(
+        tmp_path=tmp_path,
+        sheet="S",
+        cells=(
+            # Ascending column with error in middle (A1:C3)
+            C("A1", value=1),
+            C("A2", formula="=1/0"),
+            C("A3", value=2),
+            C("C1", value="a"),
+            C("C2", value="err"),
+            C("C3", value="b"),
+            # Descending column with error in middle (D1:D3)
+            C("D1", value=2),
+            C("D2", formula="=1/0"),
+            C("D3", value=1),
+            # Horizontal table with error in middle (A5:C6)
+            C("A5", value=1),
+            C("B5", formula="=1/0"),
+            C("C5", value=2),
+            C("A6", value="a"),
+            C("B6", value="err"),
+            C("C6", value="b"),
+            # Trailing error column (E1:F3)
+            C("E1", value=1),
+            C("E2", value=2),
+            C("E3", formula="=1/0"),
+            C("F1", value="first"),
+            C("F2", value="second"),
+            C("F3", value="bad"),
+            # All-error column (G1:G2)
+            C("G1", formula="=1/0"),
+            C("G2", formula="=NA()"),
+            # Approximate and exact lookup formulas
+            C("H1", formula="=MATCH(1,A1:A3,1)"),
+            C("H2", formula="=MATCH(2,A1:A3,1)"),
+            C("H3", formula="=MATCH(1,A1:A3)"),
+            C("H4", formula="=MATCH(2,D1:D3,-1)"),
+            C("H5", formula="=MATCH(1,D1:D3,-1)"),
+            C("H6", formula="=MATCH(5,E1:E3,1)"),
+            C("H7", formula="=VLOOKUP(1,A1:C3,3,TRUE)"),
+            C("H8", formula="=VLOOKUP(2,A1:C3,3,TRUE)"),
+            C("H9", formula="=VLOOKUP(5,E1:F3,2,TRUE)"),
+            C("H10", formula="=HLOOKUP(1,A5:C6,2,TRUE)"),
+            C("H11", formula="=HLOOKUP(2,A5:C6,2,TRUE)"),
+            C("H12", formula="=MATCH(2,A1:A3,0)"),
+            C("H13", formula="=VLOOKUP(2,A1:C3,3,FALSE)"),
+            C("H14", formula="=HLOOKUP(2,A5:C6,2,FALSE)"),
+            C("H15", formula="=MATCH(1,G1:G2,1)"),
+            C("H16", formula="=MATCH(1,G1:G2,-1)"),
+        ),
+        workbook_stem="lookup_approx_errors",
+        fail_fast=False,
+    )

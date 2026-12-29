@@ -63,6 +63,33 @@ def test_match_propagates_lookup_value_error() -> None:
     assert match_cells(3.0, [[XlError.DIV], [2.0]], 0) == XlError.NA
 
 
+def test_match_approximate_skips_error_cells() -> None:
+    # Ascending (match_type = 1 and omitted default)
+    ascending = [[1.0], [XlError.DIV], [2.0]]
+    assert match_cells(1.0, ascending, 1) == 1
+    assert match_cells(1.0, ascending) == 1
+    assert match_cells(1.5, ascending, 1) == 1
+    assert match_cells(2.0, ascending, 1) == 3
+    assert match_cells(0.5, ascending, 1) == XlError.NA
+    # Leading, trailing, and all-error vectors
+    assert match_cells(1.0, [[XlError.DIV], [1.0], [2.0]], 1) == 2
+    assert match_cells(0.5, [[XlError.DIV], [1.0], [2.0]], 1) == XlError.NA
+    assert match_cells(2.0, [[1.0], [2.0], [XlError.DIV]], 1) == 2
+    assert match_cells(5.0, [[1.0], [2.0], [XlError.DIV]], 1) == 2
+    assert match_cells(2.0, [[XlError.DIV], [1.0], [XlError.DIV], [1.0], [XlError.DIV]], 1) == 4
+    assert match_cells(1.0, [[XlError.DIV], [XlError.NA]], 1) == XlError.NA
+    # Descending (match_type = -1)
+    descending = [[2.0], [XlError.DIV], [1.0]]
+    assert match_cells(2.0, descending, -1) == 1
+    assert match_cells(1.5, descending, -1) == 1
+    assert match_cells(1.0, descending, -1) == 3
+    assert match_cells(3.0, descending, -1) == XlError.NA
+    assert match_cells(2.0, [[XlError.DIV], [2.0], [1.0]], -1) == 2
+    assert match_cells(1.0, [[2.0], [1.0], [XlError.DIV]], -1) == 2
+    assert match_cells(0.5, [[2.0], [1.0], [XlError.DIV]], -1) == 2
+    assert match_cells(1.0, [[XlError.DIV], [XlError.NA]], -1) == XlError.NA
+
+
 def test_vlookup_and_hlookup_exact_use_wildcards_and_types() -> None:
     table = [["Pear", 100.0], ["Banana", 300.0]]
     assert vlookup_cells("b*", table, 2, False) == 300.0
@@ -70,6 +97,32 @@ def test_vlookup_and_hlookup_exact_use_wildcards_and_types() -> None:
     numbers = [[10.0, 20.0], ["alpha", "beta"]]
     assert hlookup_cells("20", numbers, 2, False) == XlError.NA
     assert hlookup_cells(20.0, numbers, 2, False) == "beta"
+
+
+def test_vlookup_and_hlookup_approximate_skip_error_cells() -> None:
+    vtable = [[1.0, "a"], [XlError.DIV, "err"], [2.0, "b"]]
+    assert vlookup_cells(1.0, vtable, 2, True) == "a"
+    assert vlookup_cells(1.0, vtable, 2) == "a"
+    assert vlookup_cells(1.5, vtable, 2, True) == "a"
+    assert vlookup_cells(2.0, vtable, 2, True) == "b"
+    assert vlookup_cells(0.5, vtable, 2, True) == XlError.NA
+    assert vlookup_cells(1.0, [[XlError.DIV, "err"], [1.0, "a"], [2.0, "b"]], 2, True) == "a"
+    assert vlookup_cells(5.0, [[1.0, "a"], [2.0, "b"], [XlError.DIV, "err"]], 2, True) == "b"
+    assert vlookup_cells(1.0, [[XlError.DIV, "a"], [XlError.NA, "b"]], 2, True) == XlError.NA
+    # An error in the matched return column still propagates.
+    assert vlookup_cells(1.0, [[1.0, XlError.REF], [2.0, "b"]], 2, True) == XlError.REF
+
+    htable = [[1.0, XlError.DIV, 2.0], ["a", "err", "b"]]
+    assert hlookup_cells(1.0, htable, 2, True) == "a"
+    assert hlookup_cells(1.0, htable, 2) == "a"
+    assert hlookup_cells(1.5, htable, 2, True) == "a"
+    assert hlookup_cells(2.0, htable, 2, True) == "b"
+    assert hlookup_cells(0.5, htable, 2, True) == XlError.NA
+    assert hlookup_cells(1.0, [[XlError.DIV, 1.0, 2.0], ["err", "a", "b"]], 2, True) == "a"
+    assert hlookup_cells(5.0, [[1.0, 2.0, XlError.DIV], ["a", "b", "err"]], 2, True) == "b"
+    assert hlookup_cells(1.0, [[XlError.DIV, XlError.NA], ["a", "b"]], 2, True) == XlError.NA
+    # An error in the matched return row still propagates.
+    assert hlookup_cells(1.0, [[1.0, 2.0], [XlError.REF, "b"]], 2, True) == XlError.REF
 
 
 def test_xlookup_next_smaller_and_larger_order_across_types() -> None:

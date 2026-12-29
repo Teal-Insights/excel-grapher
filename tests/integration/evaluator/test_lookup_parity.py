@@ -123,3 +123,59 @@ def test_lookup_last_nonzero_idiom_parity() -> None:
     )
     results = evaluate_targets(graph, ["S!B1"])
     assert results["S!B1"] == 7
+
+
+def test_vlookup_and_hlookup_approximate_skip_error_cells_parity() -> None:
+    """Approximate VLOOKUP and HLOOKUP skip error cells in the lookup vector (#1157)."""
+    graph = _make_graph(
+        # Vertical table: A1:C3
+        _make_node("S!A1", None, 1.0),
+        _make_node("S!A2", None, XlError.DIV),
+        _make_node("S!A3", None, 2.0),
+        _make_node("S!C1", None, "a"),
+        _make_node("S!C2", None, "err"),
+        _make_node("S!C3", None, "b"),
+        # Trailing formula error in vertical table: E1:F3
+        _make_node("S!E1", None, 1.0),
+        _make_node("S!E2", None, 2.0),
+        _make_node("S!E3", "=1/0", None),
+        _make_node("S!F1", None, "first"),
+        _make_node("S!F2", None, "second"),
+        _make_node("S!F3", None, "bad"),
+        # Horizontal table: A5:C6
+        _make_node("S!A5", None, 1.0),
+        _make_node("S!B5", "=1/0", None),
+        _make_node("S!C5", None, 2.0),
+        _make_node("S!A6", None, "a"),
+        _make_node("S!B6", None, "err"),
+        _make_node("S!C6", None, "b"),
+        # Vertical table with middle formula error: G1:H3
+        _make_node("S!G1", None, 1.0),
+        _make_node("S!G2", "=1/0", None),
+        _make_node("S!G3", None, 2.0),
+        _make_node("S!H1", None, "a"),
+        _make_node("S!H2", None, "err"),
+        _make_node("S!H3", None, "b"),
+        # Queries
+        _make_node("S!D1", "=VLOOKUP(1, S!A1:S!C3, 3, TRUE)", None),
+        _make_node("S!D2", "=VLOOKUP(2, S!A1:S!C3, 3, TRUE)", None),
+        _make_node("S!D3", "=VLOOKUP(1, S!A1:S!C3, 3, FALSE)", None),
+        _make_node("S!D4", "=VLOOKUP(5, S!E1:S!F3, 2, TRUE)", None),
+        _make_node("S!D5", "=HLOOKUP(1, S!A5:S!C6, 2, TRUE)", None),
+        _make_node("S!D6", "=HLOOKUP(2, S!A5:S!C6, 2, TRUE)", None),
+        _make_node("S!D7", "=HLOOKUP(1, S!A5:S!C6, 2, FALSE)", None),
+        _make_node("S!D8", "=VLOOKUP(2, S!G1:S!H3, 2, FALSE)", None),
+        _make_node("S!D9", "=HLOOKUP(2, S!A5:S!C6, 2, FALSE)", None),
+    )
+
+    targets = [f"S!D{i}" for i in range(1, 10)]
+    results = evaluate_targets(graph, targets)
+    assert results["S!D1"] == "a"
+    assert results["S!D2"] == "b"
+    assert results["S!D3"] == "a"
+    assert results["S!D4"] == "second"
+    assert results["S!D5"] == "a"
+    assert results["S!D6"] == "b"
+    assert results["S!D7"] == "a"
+    assert results["S!D8"] == "b"
+    assert results["S!D9"] == "b"
