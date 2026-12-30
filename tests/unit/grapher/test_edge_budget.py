@@ -59,7 +59,7 @@ def test_under_and_over_exact_boundary(tmp_path: Path) -> None:
     _write_simple_range_workbook(path, rows=10)
 
     graph = create_dependency_graph(path, ["Sheet1!B1"], max_edges=10)
-    assert graph.edge_count() == 10
+    assert graph.expanded_edge_count() == 10
 
     with pytest.raises(EdgeBudgetExceededError) as exc_info:
         create_dependency_graph(path, ["Sheet1!B1"], max_edges=9)
@@ -80,7 +80,7 @@ def test_max_edges_zero_allows_leaf_only_and_rejects_formula(tmp_path: Path) -> 
     wb.close()
 
     leaf_graph = create_dependency_graph(path, ["Sheet1!A1"], max_edges=0)
-    assert leaf_graph.edge_count() == 0
+    assert leaf_graph.expanded_edge_count() == 0
 
     with pytest.raises(EdgeBudgetExceededError) as exc_info:
         create_dependency_graph(path, ["Sheet1!B1"], max_edges=0)
@@ -93,7 +93,7 @@ def test_max_edges_none_disables_guard(tmp_path: Path) -> None:
     _write_simple_range_workbook(path, rows=25)
 
     graph = create_dependency_graph(path, ["Sheet1!B1"], max_edges=None)
-    assert graph.edge_count() == 25
+    assert graph.expanded_edge_count() == 25
 
 
 def test_overlapping_ranges_in_single_formula_exact_union(tmp_path: Path) -> None:
@@ -110,12 +110,12 @@ def test_overlapping_ranges_in_single_formula_exact_union(tmp_path: Path) -> Non
     wb.close()
 
     g1 = create_dependency_graph(path, ["Sheet1!H1"], max_edges=15)
-    assert g1.edge_count() == 15
+    assert g1.expanded_edge_count() == 15
     with pytest.raises(EdgeBudgetExceededError):
         create_dependency_graph(path, ["Sheet1!H1"], max_edges=14)
 
     g2 = create_dependency_graph(path, ["Sheet1!H2"], max_edges=34)
-    assert g2.edge_count() == 34
+    assert g2.expanded_edge_count() == 34
     with pytest.raises(EdgeBudgetExceededError):
         create_dependency_graph(path, ["Sheet1!H2"], max_edges=33)
 
@@ -137,14 +137,14 @@ def test_literal_vlookup_narrowing_respected_by_precheck(tmp_path: Path) -> None
     wb.close()
 
     g_lit = create_dependency_graph(path, ["Sheet1!AA1"], max_edges=21)
-    assert g_lit.edge_count() == 21
+    assert g_lit.expanded_edge_count() == 21
     with pytest.raises(EdgeBudgetExceededError):
         create_dependency_graph(path, ["Sheet1!AA1"], max_edges=20)
 
     # Tier-A non-literal narrowing matches both estimator and builder.
     est_col = estimate_dependency_graph_edges(path, ["Sheet1!AA2"])
     g_col = create_dependency_graph(path, ["Sheet1!AA2"], max_edges=21)
-    assert est_col.estimated_edges == g_col.edge_count() == 21
+    assert est_col.estimated_edges == g_col.expanded_edge_count() == 21
     with pytest.raises(EdgeBudgetExceededError):
         create_dependency_graph(path, ["Sheet1!AA2"], max_edges=20)
 
@@ -163,7 +163,7 @@ def test_literal_vlookup_narrowing_respected_by_precheck(tmp_path: Path) -> None
     g_tier_b = create_dependency_graph(
         path, ["Sheet1!AA3"], load_values=False, dynamic_refs=narrow_cfg, max_edges=31
     )
-    assert g_tier_b.edge_count() == 31
+    assert g_tier_b.expanded_edge_count() == 31
     with pytest.raises(EdgeBudgetExceededError) as exc_b:
         create_dependency_graph(
             path, ["Sheet1!AA3"], load_values=False, dynamic_refs=narrow_cfg, max_edges=30
@@ -175,7 +175,7 @@ def test_literal_vlookup_narrowing_respected_by_precheck(tmp_path: Path) -> None
     g_tier_c = create_dependency_graph(
         path, ["Sheet1!AA3"], use_cached_dynamic_refs=True, max_edges=21
     )
-    assert g_tier_c.edge_count() == 21
+    assert g_tier_c.expanded_edge_count() == 21
     with pytest.raises(EdgeBudgetExceededError) as exc_c:
         create_dependency_graph(path, ["Sheet1!AA3"], use_cached_dynamic_refs=True, max_edges=20)
     assert exc_c.value.phase == "precheck"
@@ -196,12 +196,12 @@ def test_criteria_resized_ranges_and_ref_only_calls(tmp_path: Path) -> None:
     wb.close()
 
     g_sumif = create_dependency_graph(path, ["Sheet1!C1"], max_edges=40)
-    assert g_sumif.edge_count() == 40
+    assert g_sumif.expanded_edge_count() == 40
     with pytest.raises(EdgeBudgetExceededError):
         create_dependency_graph(path, ["Sheet1!C1"], max_edges=39)
 
     g_refonly = create_dependency_graph(path, ["Sheet1!C2"], max_edges=1)
-    assert g_refonly.edge_count() == 1
+    assert g_refonly.expanded_edge_count() == 1
 
 
 def test_expand_ranges_false_respects_budget(tmp_path: Path) -> None:
@@ -209,7 +209,7 @@ def test_expand_ranges_false_respects_budget(tmp_path: Path) -> None:
     _write_simple_range_workbook(path, rows=100)
 
     graph = create_dependency_graph(path, ["Sheet1!B1"], expand_ranges=False, max_edges=0)
-    assert graph.edge_count() == 0
+    assert graph.expanded_edge_count() == 0
 
 
 def test_whole_column_and_named_ranges(tmp_path: Path) -> None:
@@ -224,12 +224,12 @@ def test_whole_column_and_named_ranges(tmp_path: Path) -> None:
     wb.close()
 
     g_named = create_dependency_graph(path, ["Sheet1!B1"], max_edges=25)
-    assert g_named.edge_count() == 25
+    assert g_named.expanded_edge_count() == 25
     with pytest.raises(EdgeBudgetExceededError):
         create_dependency_graph(path, ["Sheet1!B1"], max_edges=24)
 
     g_col = create_dependency_graph(path, ["Sheet1!B2"], max_edges=30)
-    assert g_col.edge_count() == 30
+    assert g_col.expanded_edge_count() == 30
     with pytest.raises(EdgeBudgetExceededError):
         create_dependency_graph(path, ["Sheet1!B2"], max_edges=29)
 
@@ -247,7 +247,7 @@ def test_unreachable_large_sheet_does_not_trip_budget(tmp_path: Path) -> None:
     wb.close()
 
     graph = create_dependency_graph(path, ["Summary!B1"], max_edges=5)
-    assert graph.edge_count() == 1
+    assert graph.expanded_edge_count() == 1
 
 
 def test_range_parsing_matrix_and_interior_formula_reachability(tmp_path: Path) -> None:
@@ -277,7 +277,7 @@ def test_range_parsing_matrix_and_interior_formula_reachability(tmp_path: Path) 
         report = estimate_dependency_graph_edges(path, [target])
         assert report.estimated_edges == 13
         g = create_dependency_graph(path, [target], max_edges=13)
-        assert g.edge_count() == 13
+        assert g.expanded_edge_count() == 13
         with pytest.raises(EdgeBudgetExceededError):
             create_dependency_graph(path, [target], max_edges=12)
 
@@ -297,7 +297,7 @@ def test_blank_ranges_max_depth_and_formula_overrides(tmp_path: Path) -> None:
     g_blank = create_dependency_graph(
         path, ["Sheet1!A1"], blank_ranges=["Sheet1!B1:B1"], max_edges=None, load_values=False
     )
-    assert report_blank.estimated_edges == g_blank.edge_count() == 0
+    assert report_blank.estimated_edges == g_blank.expanded_edge_count() == 0
 
     # Partial blank range inside C1:C20 (C1:C5 blank) leaves 1 + 15 = 16 surviving edges.
     report_partial_blank = estimate_dependency_graph_edges(
@@ -306,14 +306,14 @@ def test_blank_ranges_max_depth_and_formula_overrides(tmp_path: Path) -> None:
     g_partial_blank = create_dependency_graph(
         path, ["Sheet1!A1"], blank_ranges=["Sheet1!C1:C5"], max_edges=16, load_values=False
     )
-    assert report_partial_blank.estimated_edges == g_partial_blank.edge_count() == 16
+    assert report_partial_blank.estimated_edges == g_partial_blank.expanded_edge_count() == 16
 
     # max_depth=0 visits only A1 (depth 0); B1 is not materialized, so 0 surviving edges.
     report_depth = estimate_dependency_graph_edges(path, ["Sheet1!A1"], max_depth=0)
     g_depth = create_dependency_graph(
         path, ["Sheet1!A1"], max_depth=0, max_edges=0, load_values=False
     )
-    assert report_depth.estimated_edges == g_depth.edge_count() == 0
+    assert report_depth.estimated_edges == g_depth.expanded_edge_count() == 0
 
     # formula_overrides replaces B1 with a 2-edge formula -> 1 + 2 = 3 edges.
     g_override = create_dependency_graph(
@@ -322,7 +322,7 @@ def test_blank_ranges_max_depth_and_formula_overrides(tmp_path: Path) -> None:
         formula_overrides={"Sheet1!B1": "=C1+C2"},
         max_edges=3,
     )
-    assert g_override.edge_count() == 3
+    assert g_override.expanded_edge_count() == 3
 
 
 def test_dynamic_refs_caught_by_streaming_guard_without_false_positive(tmp_path: Path) -> None:
@@ -346,7 +346,7 @@ def test_dynamic_refs_caught_by_streaming_guard_without_false_positive(tmp_path:
     g_tight = create_dependency_graph(
         path, ["Sheet1!C1"], load_values=False, dynamic_refs=tight_cfg, max_edges=5
     )
-    assert g_tight.edge_count() == 2
+    assert g_tight.expanded_edge_count() == 2
 
     # Wide constraint: A1 in [1, 100] -> 101 edges, caught by streaming build guard!
     wide_cfg = DynamicRefConfig(
@@ -530,15 +530,15 @@ def test_hlookup_and_vlookup_edge_index_narrowing(tmp_path: Path) -> None:
     ws.write_formula(0, 3, "=VLOOKUP(A1,B2:K11,99,FALSE)")
     wb.close()
 
-    assert create_dependency_graph(path, ["Sheet1!B1"], max_edges=53).edge_count() == 53
+    assert create_dependency_graph(path, ["Sheet1!B1"], max_edges=53).expanded_edge_count() == 53
     with pytest.raises(EdgeBudgetExceededError):
         create_dependency_graph(path, ["Sheet1!B1"], max_edges=52)
 
-    assert create_dependency_graph(path, ["Sheet1!C1"], max_edges=11).edge_count() == 11
+    assert create_dependency_graph(path, ["Sheet1!C1"], max_edges=11).expanded_edge_count() == 11
     with pytest.raises(EdgeBudgetExceededError):
         create_dependency_graph(path, ["Sheet1!C1"], max_edges=10)
 
-    assert create_dependency_graph(path, ["Sheet1!D1"], max_edges=11).edge_count() == 11
+    assert create_dependency_graph(path, ["Sheet1!D1"], max_edges=11).expanded_edge_count() == 11
     with pytest.raises(EdgeBudgetExceededError):
         create_dependency_graph(path, ["Sheet1!D1"], max_edges=10)
 
@@ -560,7 +560,7 @@ def test_array_formula_conditional_ranges_and_range_targets(tmp_path: Path) -> N
 
     # Range target Sheet1!C1:C2 -> 20 + 20 = 40 edges
     g = create_dependency_graph(path, ["Sheet1!C1:C2"], max_edges=40)
-    assert g.edge_count() == 40
+    assert g.expanded_edge_count() == 40
 
     with pytest.raises(EdgeBudgetExceededError) as exc_info:
         create_dependency_graph(path, ["Sheet1!C1:C2"], max_edges=39)
@@ -783,7 +783,7 @@ def test_precheck_avoids_unnecessary_normalize_and_double_range_scan(tmp_path: P
         wraps=edge_budget_mod._formula_pattern_signature,
     ) as spy_sig:
         graph = create_dependency_graph(path, [targets[0]], load_values=False, max_edges=500)
-    assert graph.edge_count() == 102
+    assert graph.expanded_edge_count() == 102
     assert spy_sig.call_count == 0
 
 
@@ -805,7 +805,7 @@ def test_reversed_vlookup_range_origin_and_lowercase_formulas(tmp_path: Path) ->
 
     est = estimate_dependency_graph_edges(path, ["Calc!B1"])
     graph = create_dependency_graph(path, ["Calc!B1"], load_values=False, max_edges=21)
-    assert est.estimated_edges == graph.edge_count() == 21
+    assert est.estimated_edges == graph.expanded_edge_count() == 21
     with pytest.raises(EdgeBudgetExceededError) as exc_rev:
         create_dependency_graph(path, ["Calc!B1"], load_values=False, max_edges=20)
     assert exc_rev.value.estimated_edges == 21
@@ -832,13 +832,13 @@ def test_max_depth_frontier_parity_with_rebuilt_edge_count(tmp_path: Path) -> No
         graph = create_dependency_graph(
             frontier_path, ["Sheet1!A1"], max_depth=depth, max_edges=None, load_values=False
         )
-        assert est.estimated_edges == graph.edge_count() == expected
+        assert est.estimated_edges == graph.expanded_edge_count() == expected
 
     # Frontier formula at depth 1 must NOT trigger a false-positive abort under max_edges=10.
     g_frontier = create_dependency_graph(
         frontier_path, ["Sheet1!A1"], max_depth=1, max_edges=10, load_values=False
     )
-    assert g_frontier.edge_count() == 1
+    assert g_frontier.expanded_edge_count() == 1
 
     # Case 2: 60-cell chain exceeding default max_depth=50.
     chain_path = tmp_path / "chain60.xlsx"
@@ -854,12 +854,12 @@ def test_max_depth_frontier_parity_with_rebuilt_edge_count(tmp_path: Path) -> No
         graph = create_dependency_graph(
             chain_path, ["Sheet1!A1"], max_depth=depth, max_edges=None, load_values=False
         )
-        assert est.estimated_edges == graph.edge_count() == depth
+        assert est.estimated_edges == graph.expanded_edge_count() == depth
 
     g_exact = create_dependency_graph(
         chain_path, ["Sheet1!A1"], max_depth=50, max_edges=50, load_values=False
     )
-    assert g_exact.edge_count() == 50
+    assert g_exact.expanded_edge_count() == 50
     with pytest.raises(EdgeBudgetExceededError):
         create_dependency_graph(
             chain_path, ["Sheet1!A1"], max_depth=50, max_edges=49, load_values=False
@@ -875,11 +875,11 @@ def test_max_depth_frontier_parity_with_rebuilt_edge_count(tmp_path: Path) -> No
     g_dyn_frontier = create_dependency_graph(
         dyn_frontier, ["Sheet1!A1"], max_depth=1, max_edges=1, load_values=False
     )
-    assert g_dyn_frontier.edge_count() == 1
+    assert g_dyn_frontier.expanded_edge_count() == 1
 
 
 def test_static_fixture_estimate_matches_rebuilt_edge_count() -> None:
-    """`estimate_dependency_graph_edges` matches `graph.edge_count()` on static repo fixtures."""
+    """`estimate_dependency_graph_edges` matches `graph.expanded_edge_count()` on static repo fixtures."""
     repo_root = Path(__file__).resolve().parents[3]
     fixture_paths = [
         repo_root / "examples" / "micro_workbooks" / "if_guards.xlsx",
@@ -901,7 +901,7 @@ def test_static_fixture_estimate_matches_rebuilt_edge_count() -> None:
         assert targets, f"expected formula targets in {path}"
         est = estimate_dependency_graph_edges(path, targets)
         graph = create_dependency_graph(path, targets, max_edges=None, load_values=False)
-        assert est.estimated_edges == graph.edge_count(), f"mismatch on {path.name}"
+        assert est.estimated_edges == graph.expanded_edge_count(), f"mismatch on {path.name}"
 
 
 def test_dynamic_ref_lower_bound_enforced_by_streaming_guard(tmp_path: Path) -> None:
@@ -985,7 +985,7 @@ def test_max_depth_frontier_back_edges_cycles_and_overlaps(tmp_path: Path) -> No
         graph = create_dependency_graph(
             path, targets, max_depth=depth, max_edges=expected, load_values=False
         )
-        assert est.estimated_edges == graph.edge_count() == expected
+        assert est.estimated_edges == graph.expanded_edge_count() == expected
         with pytest.raises(EdgeBudgetExceededError):
             create_dependency_graph(
                 path, targets, max_depth=depth, max_edges=expected - 1, load_values=False

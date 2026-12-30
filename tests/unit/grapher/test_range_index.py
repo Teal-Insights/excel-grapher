@@ -6,7 +6,9 @@ import pytest
 
 from excel_grapher.core.address_keys import CellKey, RangeKey, parse_node_key
 from excel_grapher.core.types import ExcelRange
+from excel_grapher.grapher.node import Node
 from excel_grapher.grapher.range_index import (
+    NodeCoverageIndex,
     RangeSpatialIndex,
     parse_cell_key_coords,
     parse_range_key_rect,
@@ -214,3 +216,84 @@ def test_invalidate_forward_preserves_reverse() -> None:
     assert idx.reverse_built is True
     assert idx.member_keys(rects[0]) == ["Sheet1!A1"]
     assert idx.forward_built is True
+
+
+def _make_nodes(keys: list[str]) -> dict[CellKey, Node]:
+    out: dict[CellKey, Node] = {}
+    for k in keys:
+        ck = CellKey(k)
+        parsed = parse_cell_key_coords(ck)
+        assert parsed is not None
+        sh, r, c = parsed
+        from fastpyxl.utils import get_column_letter
+
+        out[ck] = Node(
+            sheet=sh,
+            column=get_column_letter(c),
+            row=r,
+            value=1,
+            is_leaf=True,
+            address=ck,
+        )
+    return out
+
+
+def test_node_coverage_index_1d_2d_and_missing_cells() -> None:
+    keys = [
+        "Sheet1!A1",
+        "Sheet1!A2",
+        "Sheet1!A3",
+        "Sheet1!B1",
+        "Sheet1!B2",
+        "Sheet1!B3",
+        "Sheet1!C1",
+        "Sheet1!C3",  # C2 missing!
+    ]
+    cov = NodeCoverageIndex(_make_nodes(keys))
+
+    # Complete 1-D column, 1-D row, and 2-D rectangle
+    assert cov.missing_members(ExcelRange("Sheet1", 1, 1, 3, 1)) == ()
+    assert cov.missing_members(ExcelRange("Sheet1", 1, 1, 1, 3)) == ()
+    assert cov.missing_members(ExcelRange("Sheet1", 1, 1, 3, 2)) == ()
+    assert cov.count_present("Sheet1", 1, 1, 3, 2) == 6
+
+    # Incomplete 1-D column, 1-D row, and 2-D rectangle pinpoint exact missing key
+    assert cov.missing_members(ExcelRange("Sheet1", 1, 3, 3, 3)) == ("Sheet1!C2",)
+    assert cov.missing_members(ExcelRange("Sheet1", 2, 1, 2, 3)) == ("Sheet1!C2",)
+    assert cov.missing_members(ExcelRange("Sheet1", 1, 1, 3, 3)) == ("Sheet1!C2",)
+
+    # Missing sheet returns all coordinates in rect
+    assert cov.missing_members(ExcelRange("Missing", 1, 1, 1, 2)) == (
+        "Missing!A1",
+        "Missing!B1",
+    )
+
+
+def test_node_coverage_index_blank_rects_and_overlapping_blanks() -> None:
+    # 3x3 grid A1:C3 where B1:C2 and B2:B3 are overlapping blank_rects (union = 5 blank cells)
+    # Non-blank cells: A1, A2, A3, C3 (4 cells)
+    blanks = (
+        ("Sheet1", 1, 2, 2, 3),  # B1:C2 (4 cells)
+        ("Sheet1", 2, 2, 3, 2),  # B2:B3 (2 cells, overlaps B2 -> union = 5 cells)
+    )
+    all_non_blank = _make_nodes(["Sheet1!A1", "Sheet1!A2", "Sheet1!A3", "Sheet1!C3"])
+    cov = NodeCoverageIndex(all_non_blank, blank_rects=blanks)
+    assert cov.missing_members(ExcelRange("Sheet1", 1, 1, 3, 3)) == ()
+    assert cov.missing_members(ExcelRange("Sheet1", 1, 2, 2, 3)) == ()
+
+    # Drop one non-blank cell -> only that cell is reported missing
+    partial = _make_nodes(["Sheet1!A1", "Sheet1!A3", "Sheet1!C3"])
+    cov_partial = NodeCoverageIndex(partial, blank_rects=blanks)
+    assert cov_partial.missing_members(ExcelRange("Sheet1", 1, 1, 3, 3)) == ("Sheet1!A2",)
+
+
+def test_node_coverage_index_sparse_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    import excel_grapher.grapher.range_index as ri
+
+    monkeypatch.setattr(ri, "_MAX_PREFIX2D_CELLS", 1)
+    cov = NodeCoverageIndex(
+        _make_nodes(["Sheet1!A1", "Sheet1!A2", "Sheet1!B1", "Sheet1!B2", "Sheet1!C1"])
+    )
+    assert cov.count_present("Sheet1", 1, 1, 2, 2) == 4
+    assert cov.missing_members(ExcelRange("Sheet1", 1, 1, 2, 2)) == ()
+    assert cov.missing_members(ExcelRange("Sheet1", 1, 1, 2, 3)) == ("Sheet1!C2",)

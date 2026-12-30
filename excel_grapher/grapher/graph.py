@@ -761,6 +761,20 @@ class DependencyGraph:
                 f"add_range_edge requires a single cell or rectangular range, got {range_key!r}"
             )
         rk: RangeKey = parsed
+        self._add_range_edge_normalized(fk, rk, guard=guard, provenance=provenance)
+
+    def _add_range_edge_normalized(
+        self,
+        from_key: NodeKey,
+        range_key: RangeKey,
+        *,
+        guard: GuardExpr | None = None,
+        provenance: EdgeProvenance | None = None,
+    ) -> None:
+        """Fast path of `add_range_edge` for already-canonical `from_key` and non-1×1 `RangeKey`."""
+        self._require_materialized_edges("add_range_edge")
+        fk = from_key
+        rk = range_key
         rek: RangeEdgeKey = (fk, rk)
         self._ensure_staging()
         self._spatial_index = None

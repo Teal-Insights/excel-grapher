@@ -374,7 +374,7 @@ def test_cached_lookup_rewrite_without_rewire_is_flagged_fail_closed(tmp_path: P
     missing = {i.to_key for i in issues if i.kind is GraphConsistencyKind.missing_formula_edge}
     extra = {i.to_key for i in issues if i.kind is GraphConsistencyKind.extra_formula_edge}
     assert {"Data!F1", "Data!F2", "Data!F3"} <= missing
-    assert {"Data!E1", "Data!E2", "Data!E3"} <= extra
+    assert "Data!E1:E3" in extra
 
 
 def test_dynamic_refs_lookup_rewrite_without_rewire_is_flagged_fail_closed(
@@ -401,7 +401,7 @@ def test_dynamic_refs_lookup_rewrite_without_rewire_is_flagged_fail_closed(
     missing = {i.to_key for i in issues if i.kind is GraphConsistencyKind.missing_formula_edge}
     extra = {i.to_key for i in issues if i.kind is GraphConsistencyKind.extra_formula_edge}
     assert {"Data!F1", "Data!F2", "Data!F3"} <= missing
-    assert {"Data!E1", "Data!E2", "Data!E3"} <= extra
+    assert "Data!E1:E3" in extra
 
 
 def test_fallback_lookup_missing_interior_edge_is_flagged_fail_closed(tmp_path: Path) -> None:
@@ -461,7 +461,7 @@ def test_vlookup_match_index_narrows_with_cached_dynamic_refs(tmp_path: Path) ->
     missing = {i.to_key for i in issues if i.kind is GraphConsistencyKind.missing_formula_edge}
     extra = {i.to_key for i in issues if i.kind is GraphConsistencyKind.extra_formula_edge}
     assert {"Sheet1!F2", "Sheet1!F3"} <= missing
-    assert {"Sheet1!E2", "Sheet1!E3"} <= extra
+    assert "Sheet1!E1:E3" in extra
 
 
 def test_provenance_collector_fallback_does_not_treat_uncached_formula_as_zero(

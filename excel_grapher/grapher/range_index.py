@@ -11,18 +11,27 @@ from __future__ import annotations
 
 import array
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from functools import lru_cache
+from typing import TYPE_CHECKING
+
+from fastpyxl.utils.cell import column_index_from_string, get_column_letter
 
 from excel_grapher.core.address_keys import (
     CellKey,
     RangeKey,
     a1_row_col,
+    format_key,
     parse_address,
     parse_node_key,
     split_address_on_colon,
 )
 from excel_grapher.core.types import ExcelRange
+from excel_grapher.grapher.blank_ranges import BlankRangeRect, cell_in_blank_ranges
 from excel_grapher.grapher.node import NodeKey
+
+if TYPE_CHECKING:
+    from excel_grapher.grapher.node import Node
 
 _AxisBucket = tuple[array.array[int], array.array[int]]
 _Interval1DBucket = tuple[array.array[int], array.array[int], array.array[int], array.array[int]]
@@ -543,3 +552,266 @@ class RangeSpatialIndex:
         if not self._reverse_built:
             return ()
         return (self._col_intervals, self._row_intervals, self._rect_intervals)
+
+
+_MAX_PREFIX2D_CELLS = 250_000
+
+
+@lru_cache(maxsize=2048)
+def _col_index_cached(col_str: str) -> int:
+    return int(column_index_from_string(col_str))
+
+
+@lru_cache(maxsize=2048)
+def _col_letter_cached(col_idx: int) -> str:
+    return str(get_column_letter(col_idx))
+
+
+def _rect_union_area_exact(rects: list[tuple[int, int, int, int]]) -> int:
+    """Exact integer grid area of the union of inclusive `(r1, c1, r2, c2)` rects."""
+    if not rects:
+        return 0
+    if len(rects) == 1:
+        r1, c1, r2, c2 = rects[0]
+        return (r2 - r1 + 1) * (c2 - c1 + 1)
+    ys = sorted({coord for r1, _, r2, _ in rects for coord in (r1, r2 + 1)})
+    area = 0
+    for i in range(len(ys) - 1):
+        y_lo = ys[i]
+        y_hi = ys[i + 1]
+        height = y_hi - y_lo
+        if height <= 0:
+            continue
+        xs: list[tuple[int, int]] = []
+        for r1, c1, r2, c2 in rects:
+            if r1 <= y_lo and y_hi - 1 <= r2:
+                xs.append((c1, c2))
+        if not xs:
+            continue
+        xs.sort()
+        cur_lo, cur_hi = xs[0]
+        width = 0
+        for lo, hi in xs[1:]:
+            if lo <= cur_hi + 1:
+                if hi > cur_hi:
+                    cur_hi = hi
+            else:
+                width += cur_hi - cur_lo + 1
+                cur_lo, cur_hi = lo, hi
+        width += cur_hi - cur_lo + 1
+        area += height * width
+    return area
+
+
+class NodeCoverageIndex:
+    """Indexed O(log V) coverage and missing-node checker for rectangular ranges.
+
+    Indexes materialized non-blank nodes once in O(V log V) using pure integer
+    `(row, col)` coordinates with zero cell-address string formatting.
+    Complete ranges are verified in O(log V) time (via binary search for 1-D
+    ranges and a lazy coordinate-compressed 2-D prefix sum for 2-D ranges),
+    without enumerating or formatting member coordinates. Missing cell keys are
+    pinpointed and formatted only on the error path when `present < expected`.
+    """
+
+    __slots__ = (
+        "_blank_rects",
+        "_blank_rects_by_sheet",
+        "_col_rows",
+        "_prefix2d",
+        "_row_cols",
+    )
+
+    def __init__(
+        self,
+        nodes: Mapping[NodeKey, Node],
+        *,
+        blank_rects: Sequence[BlankRangeRect] = (),
+    ) -> None:
+        self._blank_rects: tuple[BlankRangeRect, ...] = tuple(blank_rects)
+        blanks_by_sheet: dict[str, list[tuple[int, int, int, int]]] = {}
+        for sh, r1, c1, r2, c2 in self._blank_rects:
+            blanks_by_sheet.setdefault(sh, []).append((r1, c1, r2, c2))
+        self._blank_rects_by_sheet = blanks_by_sheet
+
+        col_rows: dict[str, dict[int, list[int]]] = {}
+        row_cols: dict[str, dict[int, list[int]]] = {}
+        has_blanks = bool(self._blank_rects)
+
+        for key, node in nodes.items():
+            if node.sheet is not None and node.row is not None and node.column is not None:
+                sh = node.sheet
+                row_i = int(node.row)
+                col_i = _col_index_cached(node.column)
+            else:
+                coords = parse_cell_key_coords(key)
+                if coords is None:
+                    continue
+                sh, row_i, col_i = coords
+            if has_blanks and cell_in_blank_ranges(sh, row_i, col_i, self._blank_rects):
+                continue
+            col_rows.setdefault(sh, {}).setdefault(col_i, []).append(row_i)
+            row_cols.setdefault(sh, {}).setdefault(row_i, []).append(col_i)
+
+        for cols_map in col_rows.values():
+            for rows_list in cols_map.values():
+                rows_list.sort()
+        for rows_map in row_cols.values():
+            for cols_list in rows_map.values():
+                cols_list.sort()
+
+        self._col_rows = col_rows
+        self._row_cols = row_cols
+        self._prefix2d: dict[str, tuple[list[int], list[int], array.array[int]] | None] = {}
+
+    def _get_prefix2d(self, sheet: str) -> tuple[list[int], list[int], array.array[int]] | None:
+        if sheet in self._prefix2d:
+            return self._prefix2d[sheet]
+        cols_map = self._col_rows.get(sheet)
+        rows_map = self._row_cols.get(sheet)
+        if not cols_map or not rows_map:
+            self._prefix2d[sheet] = None
+            return None
+        sorted_rows = sorted(rows_map)
+        sorted_cols = sorted(cols_map)
+        n_rows = len(sorted_rows)
+        n_cols = len(sorted_cols)
+        if n_rows * n_cols > _MAX_PREFIX2D_CELLS:
+            self._prefix2d[sheet] = None
+            return None
+
+        col_pos = {c: idx + 1 for idx, c in enumerate(sorted_cols)}
+        stride = n_cols + 1
+        psum = array.array("I", [0]) * ((n_rows + 1) * stride)
+        for ri, r in enumerate(sorted_rows, start=1):
+            row_base = ri * stride
+            prev_base = (ri - 1) * stride
+            for c in rows_map[r]:
+                psum[row_base + col_pos[c]] = 1
+            running = 0
+            for ci in range(1, stride):
+                running += psum[row_base + ci]
+                psum[row_base + ci] = running + psum[prev_base + ci]
+
+        entry = (sorted_rows, sorted_cols, psum)
+        self._prefix2d[sheet] = entry
+        return entry
+
+    def _expected_non_blank(self, sheet: str, r1: int, c1: int, r2: int, c2: int) -> int:
+        area = (r2 - r1 + 1) * (c2 - c1 + 1)
+        sh_blanks = self._blank_rects_by_sheet.get(sheet)
+        if not sh_blanks:
+            return area
+        clipped: list[tuple[int, int, int, int]] = []
+        for br1, bc1, br2, bc2 in sh_blanks:
+            ir1 = r1 if r1 >= br1 else br1
+            ic1 = c1 if c1 >= bc1 else bc1
+            ir2 = r2 if r2 <= br2 else br2
+            ic2 = c2 if c2 <= bc2 else bc2
+            if ir1 <= ir2 and ic1 <= ic2:
+                clipped.append((ir1, ic1, ir2, ic2))
+        if not clipped:
+            return area
+        return area - _rect_union_area_exact(clipped)
+
+    def count_present(self, sheet: str, r1: int, c1: int, r2: int, c2: int) -> int:
+        """Return count of materialized non-blank nodes inside inclusive `(r1, c1)..(r2, c2)`."""
+        if c1 == c2:
+            cols_map = self._col_rows.get(sheet)
+            if not cols_map:
+                return 0
+            rows_list = cols_map.get(c1)
+            if not rows_list:
+                return 0
+            return bisect_right(rows_list, r2) - bisect_left(rows_list, r1)
+        if r1 == r2:
+            rows_map = self._row_cols.get(sheet)
+            if not rows_map:
+                return 0
+            cols_list = rows_map.get(r1)
+            if not cols_list:
+                return 0
+            return bisect_right(cols_list, c2) - bisect_left(cols_list, c1)
+
+        p2d = self._get_prefix2d(sheet)
+        if p2d is not None:
+            sorted_rows, sorted_cols, psum = p2d
+            stride = len(sorted_cols) + 1
+            ri1 = bisect_left(sorted_rows, r1)
+            ri2 = bisect_right(sorted_rows, r2)
+            if ri1 == ri2:
+                return 0
+            ci1 = bisect_left(sorted_cols, c1)
+            ci2 = bisect_right(sorted_cols, c2)
+            if ci1 == ci2:
+                return 0
+            return int(
+                psum[ri2 * stride + ci2]
+                - psum[ri1 * stride + ci2]
+                - psum[ri2 * stride + ci1]
+                + psum[ri1 * stride + ci1]
+            )
+
+        # Fallback for huge sparse sheets (> 250k occupied row x col cross-product):
+        # sum O(log V) counts along the shorter dimension.
+        total = 0
+        if (c2 - c1) <= (r2 - r1):
+            cols_map = self._col_rows.get(sheet)
+            if not cols_map:
+                return 0
+            for c in range(c1, c2 + 1):
+                rows_list = cols_map.get(c)
+                if rows_list:
+                    total += bisect_right(rows_list, r2) - bisect_left(rows_list, r1)
+        else:
+            rows_map = self._row_cols.get(sheet)
+            if not rows_map:
+                return 0
+            for r in range(r1, r2 + 1):
+                cols_list = rows_map.get(r)
+                if cols_list:
+                    total += bisect_right(cols_list, c2) - bisect_left(cols_list, c1)
+        return total
+
+    def missing_members(self, rect: ExcelRange) -> tuple[str, ...]:
+        """Return canonical keys of non-blank cells in `rect` absent from the graph.
+
+        Fast path returns `()` in O(log V) without touching or formatting any
+        member coordinates when all non-blank cells are present.
+        """
+        sh = rect.sheet
+        r1, c1, r2, c2 = rect.start_row, rect.start_col, rect.end_row, rect.end_col
+        expected = self._expected_non_blank(sh, r1, c1, r2, c2)
+        if expected <= 0:
+            return ()
+        if self.count_present(sh, r1, c1, r2, c2) >= expected:
+            return ()
+
+        # Error path: pinpoint only incomplete columns/rows and format missing cells.
+        missing: list[str] = []
+        has_blanks = bool(self._blank_rects_by_sheet.get(sh))
+        rows_map = self._row_cols.get(sh)
+        for r in range(r1, r2 + 1):
+            row_expected = self._expected_non_blank(sh, r, c1, r, c2)
+            if row_expected <= 0:
+                continue
+            cols_list = rows_map.get(r) if rows_map else None
+            if cols_list:
+                lo = bisect_left(cols_list, c1)
+                hi = bisect_right(cols_list, c2)
+                if hi - lo >= row_expected:
+                    continue
+                pos = lo
+                for c in range(c1, c2 + 1):
+                    if pos < hi and cols_list[pos] == c:
+                        pos += 1
+                        continue
+                    if has_blanks and cell_in_blank_ranges(sh, r, c, self._blank_rects):
+                        continue
+                    missing.append(format_key(sh, f"{_col_letter_cached(c)}{r}"))
+            else:
+                for c in range(c1, c2 + 1):
+                    if has_blanks and cell_in_blank_ranges(sh, r, c, self._blank_rects):
+                        continue
+                    missing.append(format_key(sh, f"{_col_letter_cached(c)}{r}"))
+        return tuple(missing)
