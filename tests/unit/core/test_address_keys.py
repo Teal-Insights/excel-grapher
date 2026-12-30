@@ -356,6 +356,7 @@ def test_normalize_key_rejects_malformed_quotes_in_quoted_sheet(raw: str) -> Non
         normalize_key(raw)
 
 
+@pytest.mark.slow
 def test_normalize_key_quoted_performance_matches_unquoted() -> None:
     """Quoted canonical single-cell keys must be in the same performance tier as unquoted keys."""
     import time

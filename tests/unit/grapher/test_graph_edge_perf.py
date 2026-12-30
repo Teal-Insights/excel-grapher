@@ -48,7 +48,7 @@ def test_create_dependency_graph_does_not_renormalize_builder_edges(
     monkeypatch: pytest.MonkeyPatch,
     capture_provenance: bool,
 ) -> None:
-    """`create_dependency_graph` must not call `normalize_key` on format_key edges."""
+    """Builder edge insertion and leaf checks must not call `normalize_key`."""
     excel_path = tmp_path / f"quoted_edges_{capture_provenance}.xlsx"
     _make_quoted_sheet_workbook(excel_path)
 
@@ -97,6 +97,55 @@ def test_create_dependency_graph_does_not_renormalize_builder_edges(
         assert DependencyCause.static_range in prov.causes
 
 
+@pytest.mark.parametrize(
+    ("sheet_name", "attr_text", "expected_a1", "expected_b1"),
+    [
+        ("Sheet1", "Sheet1!$A$01", "Sheet1!A1", "Sheet1!B1"),
+        ("My Sheet", "'My Sheet'!$A$01", "'My Sheet'!A1", "'My Sheet'!B1"),
+    ],
+)
+def test_defined_name_target_with_leading_zero_row_preserves_edges(
+    tmp_path: Path,
+    sheet_name: str,
+    attr_text: str,
+    expected_a1: str,
+    expected_b1: str,
+) -> None:
+    """Defined-name targets like `$A$01` must canonicalize before builder edge insertion."""
+    excel_path = tmp_path / "named_target_leading_zero.xlsx"
+    wb = xlsxwriter.Workbook(excel_path)
+    ws = wb.add_worksheet(sheet_name)
+    ws.write_formula(0, 0, "=B1")
+    ws.write_number(0, 1, 2.0)
+    wb.define_name("MyCell", f"={attr_text}")
+    wb.close()
+
+    graph = create_dependency_graph(excel_path, ["MyCell"], load_values=False)
+
+    assert expected_a1 in graph
+    assert expected_b1 in graph
+    assert graph.get_dependencies(expected_a1) == frozenset({expected_b1})
+    assert graph.edge_count() == 1
+    node_a1 = graph.get_node(expected_a1)
+    assert node_a1 is not None and node_a1.is_leaf is False
+
+
+def test_defined_name_formula_ref_with_leading_zero_row_preserves_edges(tmp_path: Path) -> None:
+    """Defined names referenced in formulas with `$B$01` must canonicalize edge targets."""
+    excel_path = tmp_path / "named_ref_leading_zero.xlsx"
+    wb = xlsxwriter.Workbook(excel_path)
+    ws = wb.add_worksheet("My Sheet")
+    ws.write_formula(0, 0, "=MyInput+1")
+    ws.write_number(0, 1, 5.0)
+    wb.define_name("MyInput", "='My Sheet'!$B$01")
+    wb.close()
+
+    graph = create_dependency_graph(excel_path, ["'My Sheet'!A1"], load_values=False)
+
+    assert graph.get_dependencies("'My Sheet'!A1") == frozenset({"'My Sheet'!B1"})
+    assert graph.edge_count() == 1
+
+
 def test_add_edge_normalized_matches_add_edge_semantics() -> None:
     """`_add_edge_normalized` must merge guards, merge provenance, and rehydrate CSR."""
     g = DependencyGraph()
@@ -126,6 +175,25 @@ def test_add_edge_normalized_matches_add_edge_semantics() -> None:
     assert prov_after.causes == (DependencyCause.direct_ref | DependencyCause.static_range)
 
 
+def test_add_edge_quoted_canonical_keys_avoid_slow_parse(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Public `add_edge` on quoted canonical keys must stay on the `normalize_key` fast path."""
+
+    def _fail(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("Expected quoted fast path in normalize_key, but slow path ran")
+
+    monkeypatch.setattr(address_keys_mod, "parse_node_key", _fail)
+    monkeypatch.setattr(address_keys_mod, "split_address_on_colon", _fail)
+    monkeypatch.setattr(address_keys_mod, "_split_top_level_comma", _fail)
+    monkeypatch.setattr(address_keys_mod, "parse_address", _fail)
+
+    g = DependencyGraph()
+    src = "'New_Debt (Original Currency)'!F24"
+    dst = "'Macro and Market Data'!D158"
+    g.add_edge(src, dst)
+    assert g.get_dependencies(src) == frozenset({dst})
+
+
+@pytest.mark.slow
 def test_add_edge_quoted_sheet_performance_matches_unquoted() -> None:
     """`DependencyGraph.add_edge` on quoted canonical keys must match unquoted speed."""
     n = 5_000

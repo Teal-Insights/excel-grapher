@@ -462,8 +462,10 @@ class DependencyGraph:
         """Insert an edge whose endpoints are already canonical `NormalizedAddress` strings.
 
         Internal fast path for callers (such as `create_dependency_graph`) that
-        construct both keys with `format_key`. Public callers should use
-        `add_edge`.
+        guarantee canonical endpoints: sheet quoted via `quote_sheet_if_needed`,
+        uppercase column letters, no `$` markers, and no leading-zero rows.
+        Note that `format_key` only quotes the sheet name and does not
+        canonicalize cell coordinates. Public callers should use `add_edge`.
         """
         if not self._staging:
             self._ensure_staging()
@@ -519,7 +521,11 @@ class DependencyGraph:
             self._edge_provenance.pop(ek, None)
 
     def _has_dependencies_normalized(self, key: NodeKey) -> bool:
-        """Return whether an already-canonical `key` has at least one dependency edge."""
+        """Return whether an already-canonical `key` has at least one dependency edge.
+
+        Caller must pass a canonical `NormalizedAddress` (same precondition as
+        `_add_edge_normalized`).
+        """
         if self._staging:
             return bool(self._edges.get(key))
         i = self._node_index.get(key)
