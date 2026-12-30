@@ -212,7 +212,8 @@ def npv_cells(rate: CellValue, *values: CellValue) -> float | XlError:
     Cash flows follow `SUM` argument semantics: text, booleans and blanks inside
     references are skipped (they do not occupy a period); direct arguments coerce.
     Ranges with no numeric cells evaluate to `0.0`; omitting cash-flow arguments
-    entirely returns `#VALUE!`.
+    entirely returns `#VALUE!`. After scanning cash-flow arguments for errors,
+    a rate of `-1` returns `#DIV/0!` even when every cash-flow cell is skipped.
     """
     r = to_number(rate)
     if isinstance(r, XlError):
