@@ -9,8 +9,8 @@ of cells. This module provides:
   lists or allocating graph edges.
 - `EdgeBudgetExceededError` and `EdgeBudgetReport`: structured diagnostics
   identifying the estimated/observed edge count, top contributing worksheets,
-  and top contributing formula/range patterns, together with actionable
-  guidance.
+  top contributing formula/range patterns, and largest expanded range
+  references, together with actionable guidance.
 """
 
 from __future__ import annotations
@@ -35,6 +35,7 @@ from excel_grapher.core.address_keys import (
     normalize_key,
     parse_address,
 )
+from excel_grapher.core.formula_ast import AstNode
 from excel_grapher.core.formula_normalization import DEFINED_NAME_TOKEN_RE, string_literal_spans
 from excel_grapher.core.range_shorthand import (
     SheetBounds,
@@ -48,13 +49,13 @@ from .parser import (
     DEFAULT_MAX_RANGE_CELLS,
     FormulaNormalizer,
     _find_function_calls_with_spans,
+    _scan_cell_refs,
+    _scan_range_refs_with_spans,
     criteria_resized_ranges,
     lookup_table_arg_spans,
     mask_ref_only_function_calls,
     mask_spans,
     mask_string_literals,
-    parse_range_refs_with_spans,
-    parse_standalone_cell_refs,
 )
 from .provenance_collect import _sheet_bounds_from_workbook
 from .resolver import build_named_range_map
@@ -63,11 +64,12 @@ from .target_expansion import expand_targets_to_roots
 DEFAULT_MAX_EDGES = 5_000_000
 """Default edge budget for `create_dependency_graph`. Pass `max_edges=None` to disable."""
 
+_MAX_TRACKED_BUCKETS = 4096
+_PRUNE_TO_BUCKETS = 1024
+_MAX_ANALYSIS_CACHE = 4096
+_MAX_EXACT_UNION_RECTS = 64
+
 _DYNAMIC_REF_FN_NAMES = frozenset({"OFFSET", "INDIRECT", "INDEX"})
-_CRITERIA_FN_HINT_RE = re.compile(
-    r"\b(?:SUMIFS?|AVERAGEIFS?|COUNTIFS?|MAXIFS|MINIFS)\s*\(",
-    re.IGNORECASE,
-)
 _SAMPLE_FORMULA_MAX_LEN = 140
 _PATTERN_CELL_RE = re.compile(
     r"(?<![A-Za-z0-9_'])"
@@ -77,6 +79,8 @@ _PATTERN_CELL_RE = re.compile(
     re.IGNORECASE,
 )
 _QUOTED_SHEET_SPAN_RE = re.compile(r"'(?:''|[^'])*'!")
+_QUOTED_SHEET_RE = re.compile(r"'(?:''|[^'])*'")
+_LOWERCASE_CELL_HINT_RE = re.compile(r"(?<![A-Za-z0-9_'])\$?[a-z]{1,3}\$?\d+(?![A-Za-z0-9_])")
 
 _Rect = tuple[int, int, int, int]  # (r1, c1, r2, c2), 1-based inclusive
 
@@ -123,6 +127,26 @@ class FormulaPatternContribution:
     max_edges_per_formula: int
 
 
+@dataclass(frozen=True)
+class RangeRefContribution:
+    """Edge contribution summary for a static range reference across formulas.
+
+    Attributes:
+        range_ref: Canonical range key (`Sheet1!A1:B10` or `'My Sheet'!A1:B10`).
+        cell_count: Effective expanded cell count per occurrence (after any
+            lookup narrowing or criteria resizing).
+        occurrences: Number of counted formulas that referenced this range.
+        total_edges: Cumulative edges contributed across all occurrences.
+        sample_cell: Canonical cell key of a representative formula cell.
+    """
+
+    range_ref: str
+    cell_count: int
+    occurrences: int
+    total_edges: int
+    sample_cell: str
+
+
 def _format_sheet_display(sheet: str) -> str:
     if needs_quoting(sheet):
         escaped = sheet.replace("'", "''")
@@ -155,6 +179,8 @@ class EdgeBudgetReport:
         top_sheets: Highest-contributing worksheets, sorted descending by edges.
         top_patterns: Highest-contributing formula/range patterns, sorted
             descending by total edges.
+        top_ranges: Highest-contributing static range references aggregated
+            across formulas and patterns, sorted descending by total edges.
     """
 
     estimated_edges: int
@@ -166,6 +192,7 @@ class EdgeBudgetReport:
     queued_formulas: int
     top_sheets: tuple[SheetEdgeContribution, ...]
     top_patterns: tuple[FormulaPatternContribution, ...]
+    top_ranges: tuple[RangeRefContribution, ...] = ()
 
     def format_message(self) -> str:
         """Render a human-readable diagnostic summary."""
@@ -210,6 +237,15 @@ class EdgeBudgetReport:
                     f"  - {_format_sheet_display(pat.sheet)} (e.g. {pat.sample_cell}, "
                     f"{pat.formula_count:,} formula(s), {pat.total_edges:,} edges, "
                     f"~{avg:,}/formula{range_part}): {pat.sample_formula}"
+                )
+
+        if self.top_ranges:
+            lines.append("Largest expanded range references:")
+            for rng in self.top_ranges:
+                lines.append(
+                    f"  - {rng.range_ref}: {rng.cell_count:,} cells x "
+                    f"{rng.occurrences:,} formula(s) = {rng.total_edges:,} edges "
+                    f"(e.g. {rng.sample_cell})"
                 )
 
         if self.exceeded:
@@ -349,7 +385,12 @@ def _rects_pairwise_disjoint(rects: list[_Rect]) -> bool:
 
 
 def _rects_union_area(rects: list[_Rect]) -> int:
-    """Return the exact number of integer grid cells covered by the union of `rects`."""
+    """Return the exact number of integer grid cells covered by the union of `rects`.
+
+    Falls back to `max(area)` when more than `_MAX_EXACT_UNION_RECTS` distinct
+    rectangles appear in a single formula, preserving the lower-bound invariant
+    in O(N) time.
+    """
     if not rects:
         return 0
     if len(rects) == 1:
@@ -358,8 +399,15 @@ def _rects_union_area(rects: list[_Rect]) -> int:
     if len(rects) <= 8 and _rects_pairwise_disjoint(rects):
         return sum((r2 - r1 + 1) * (c2 - c1 + 1) for r1, c1, r2, c2 in rects)
 
+    unique_rects = list(dict.fromkeys(rects))
+    if len(unique_rects) == 1:
+        r1, c1, r2, c2 = unique_rects[0]
+        return (r2 - r1 + 1) * (c2 - c1 + 1)
+    if len(unique_rects) > _MAX_EXACT_UNION_RECTS:
+        return max((r2 - r1 + 1) * (c2 - c1 + 1) for r1, c1, r2, c2 in unique_rects)
+
     # Coordinate compression along rows + merged column intervals per horizontal strip.
-    ys = sorted({coord for r1, _, r2, _ in rects for coord in (r1, r2 + 1)})
+    ys = sorted({coord for r1, _, r2, _ in unique_rects for coord in (r1, r2 + 1)})
     area = 0
     for i in range(len(ys) - 1):
         y_lo = ys[i]
@@ -368,7 +416,7 @@ def _rects_union_area(rects: list[_Rect]) -> int:
         if height <= 0:
             continue
         x_intervals: list[tuple[int, int]] = []
-        for r1, c1, r2, c2 in rects:
+        for r1, c1, r2, c2 in unique_rects:
             if r1 <= y_lo and y_hi - 1 <= r2:
                 x_intervals.append((c1, c2))
         if not x_intervals:
@@ -429,6 +477,54 @@ def _formula_pattern_signature(formula: str) -> str:
     return _PATTERN_CELL_RE.sub(_replace, formula)
 
 
+def _needs_normalization(formula: str, normalizer: FormulaNormalizer) -> bool:
+    """Return True only when regex normalization is required before static scanning."""
+    names_re = normalizer.name_state.names_re
+    if names_re is not None and names_re.search(formula):
+        return True
+    if " !" in formula or "! " in formula:
+        return True
+    if formula.isupper():
+        return False
+    stripped = mask_string_literals(formula) if '"' in formula else formula
+    if "'" in stripped:
+        stripped = _QUOTED_SHEET_RE.sub(" ", stripped)
+    return bool(_LOWERCASE_CELL_HINT_RE.search(stripped))
+
+
+def _lookup_line_rects(
+    *,
+    fn: str,
+    index: int,
+    r1: int,
+    c1: int,
+    r2: int,
+    c2: int,
+    origin_row: int,
+    origin_col: int,
+) -> list[_Rect]:
+    """Return 1 or 2 thin rectangles matching `lookup_table_line_cells`."""
+    if fn == "HLOOKUP":
+        rows = sorted({origin_row, origin_row + index - 1})
+        return [(r, c1, r, c2) for r in rows if r1 <= r <= r2]
+    cols = sorted({origin_col, origin_col + index - 1})
+    return [(r1, c, r2, c) for c in cols if c1 <= c <= c2]
+
+
+_SIG_RANGE_RE = re.compile(r"([?$A-Z0-9#]+):([?$A-Z0-9#]+)")
+
+
+def _has_expanding_range_in_sig(sig: str) -> bool:
+    """Return True if `sig` contains a range with mixed absolute/relative axes across `:`."""
+    if ":" not in sig:
+        return False
+    for match in _SIG_RANGE_RE.finditer(sig):
+        left, right = match.group(1), match.group(2)
+        if ("#" in left) != ("#" in right) or ("?" in left) != ("?" in right):
+            return True
+    return False
+
+
 @dataclass(slots=True)
 class _StaticFormulaAnalysis:
     edge_count: int
@@ -437,6 +533,7 @@ class _StaticFormulaAnalysis:
     largest_range_ref: str | None = None
     largest_range_cells: int = 0
     largest_range_shape: tuple[int, int] | None = None
+    range_contribs: tuple[tuple[str, int], ...] = ()
 
 
 def _analyze_formula_static(
@@ -450,37 +547,51 @@ def _analyze_formula_static(
     ensure_sheet_bounds: Callable[[str], None],
     expand_ranges: bool,
     max_range_cells: int,
-    track_largest_range: bool,
 ) -> _StaticFormulaAnalysis:
     """Compute exact static edge count and referenced geometry without expanding ranges."""
-    normalized = normalizer.normalize(formula_str, current_sheet)
+    f = (
+        normalizer._compute(formula_str, current_sheet)
+        if _needs_normalization(formula_str, normalizer)
+        else formula_str
+    )
+    upper = f.upper()
+    masked = f
 
-    dyn_spans = [
-        span
-        for _fn, _inner, span in _find_function_calls_with_spans(normalized, _DYNAMIC_REF_FN_NAMES)
-    ]
-    masked = mask_spans(normalized, dyn_spans)
-    masked = mask_ref_only_function_calls(masked)
-    masked = mask_string_literals(masked)
+    if "OFFSET" in upper or "INDIRECT" in upper or "INDEX" in upper:
+        dyn_spans = [
+            span for _fn, _inner, span in _find_function_calls_with_spans(f, _DYNAMIC_REF_FN_NAMES)
+        ]
+        if dyn_spans:
+            masked = mask_spans(masked, dyn_spans)
+
+    if "ROW" in upper or "COL" in upper or "SHEET" in upper or "AREA" in upper:
+        masked = mask_ref_only_function_calls(masked)
+    if '"' in masked:
+        masked = mask_string_literals(masked)
 
     rects_by_sheet: dict[str, list[_Rect]] = {}
     points_by_sheet: dict[str, set[tuple[int, int]]] = {}
     largest_range_ref: str | None = None
     largest_range_cells = 0
     largest_range_shape: tuple[int, int] | None = None
+    range_contribs: list[tuple[str, int]] = []
 
     def _note_range(sheet: str, r1: int, c1: int, r2: int, c2: int, eff_cells: int) -> None:
         nonlocal largest_range_ref, largest_range_cells, largest_range_shape
-        if not track_largest_range or eff_cells <= largest_range_cells:
+        if eff_cells <= 0:
             return
         start_a1 = f"{fastpyxl.utils.cell.get_column_letter(c1)}{r1}"
         end_a1 = f"{fastpyxl.utils.cell.get_column_letter(c2)}{r2}"
-        largest_range_ref = format_range_key(sheet, start_a1, end_a1)
-        largest_range_cells = eff_cells
-        largest_range_shape = (r2 - r1 + 1, c2 - c1 + 1)
+        label = format_range_key(sheet, start_a1, end_a1)
+        range_contribs.append((label, eff_cells))
+        if eff_cells > largest_range_cells:
+            largest_range_ref = label
+            largest_range_cells = eff_cells
+            largest_range_shape = (r2 - r1 + 1, c2 - c1 + 1)
 
-    if expand_ranges and (":" in masked or "(" in masked):
-        if _CRITERIA_FN_HINT_RE.search(masked):
+    has_colon = ":" in masked
+    if expand_ranges:
+        if "SUMIF" in upper or "AVERAGEIF" in upper:
             resized_criteria = criteria_resized_ranges(
                 masked,
                 current_sheet=current_sheet,
@@ -503,25 +614,36 @@ def _analyze_formula_static(
                         continue
                     rects_by_sheet.setdefault(eff_rng.sheet, []).append((r1, c1, r2, c2))
                     _note_range(eff_rng.sheet, r1, c1, r2, c2, area)
+                has_colon = ":" in masked
 
-        if ":" in masked:
-            lookup_tables = lookup_table_arg_spans(masked)
-            for start, end, span in parse_range_refs_with_spans(masked):
+        if has_colon:
+            lookup_tables = (
+                lookup_table_arg_spans(masked) if ("VLOOKUP" in upper or "HLOOKUP" in upper) else {}
+            )
+            range_spans: list[tuple[int, int]] = []
+            for start, end, span in _scan_range_refs_with_spans(masked):
+                range_spans.append(span)
                 sheet = start.sheet if start.sheet is not None else current_sheet
                 ensure_sheet_bounds(sheet)
                 if start.range_kind == "whole_column":
                     rng = resolve_whole_column_span(sheet, start.column, end.column, sheet_bounds)
                     r1, c1, r2, c2 = rng.start_row, rng.start_col, rng.end_row, rng.end_col
+                    origin_col = fastpyxl.utils.cell.column_index_from_string(start.column.upper())
+                    origin_row = 1
                     skip_cap = True
                 elif start.range_kind == "whole_row":
                     rng = resolve_whole_row_span(sheet, start.row, end.row, sheet_bounds)
                     r1, c1, r2, c2 = rng.start_row, rng.start_col, rng.end_row, rng.end_col
+                    origin_col = 1
+                    origin_row = start.row
                     skip_cap = True
                 else:
                     sc = fastpyxl.utils.cell.column_index_from_string(start.column)
                     ec = fastpyxl.utils.cell.column_index_from_string(end.column)
                     r1, r2 = (start.row, end.row) if start.row <= end.row else (end.row, start.row)
                     c1, c2 = (sc, ec) if sc <= ec else (ec, sc)
+                    origin_col = sc
+                    origin_row = start.row
                     skip_cap = False
 
                 raw_area = (r2 - r1 + 1) * (c2 - c1 + 1)
@@ -532,26 +654,33 @@ def _analyze_formula_static(
                 lookup = lookup_tables.get(span)
                 if lookup is not None:
                     fn, index = lookup
-                    if fn == "VLOOKUP":
-                        eff_rects: list[_Rect] = [(r1, c1, r2, c1)]
-                        target_col = c1 + index - 1
-                        if c1 < target_col <= c2:
-                            eff_rects.append((r1, target_col, r2, target_col))
-                    else:
-                        eff_rects = [(r1, c1, r1, c2)]
-                        target_row = r1 + index - 1
-                        if r1 < target_row <= r2:
-                            eff_rects.append((target_row, c1, target_row, c2))
-                    rects_by_sheet.setdefault(sheet, []).extend(eff_rects)
-                    eff_area = sum(
-                        (er2 - er1 + 1) * (ec2 - ec1 + 1) for er1, ec1, er2, ec2 in eff_rects
+                    eff_rects = _lookup_line_rects(
+                        fn=fn,
+                        index=index,
+                        r1=r1,
+                        c1=c1,
+                        r2=r2,
+                        c2=c2,
+                        origin_row=origin_row,
+                        origin_col=origin_col,
                     )
-                    _note_range(sheet, r1, c1, r2, c2, eff_area)
+                    if eff_rects:
+                        rects_by_sheet.setdefault(sheet, []).extend(eff_rects)
+                        eff_area = _rects_union_area(eff_rects)
+                        _note_range(sheet, r1, c1, r2, c2, eff_area)
                 else:
                     rects_by_sheet.setdefault(sheet, []).append((r1, c1, r2, c2))
                     _note_range(sheet, r1, c1, r2, c2, raw_area)
 
-    for ref in parse_standalone_cell_refs(masked):
+            if range_spans:
+                masked = mask_spans(masked, range_spans)
+    elif has_colon:
+        # Mask range spans so bare endpoints of single-prefix ranges are not parsed as cells.
+        range_spans = [span for _start, _end, span in _scan_range_refs_with_spans(masked)]
+        if range_spans:
+            masked = mask_spans(masked, range_spans)
+
+    for ref in _scan_cell_refs(masked):
         sh = ref.sheet if ref.sheet is not None else current_sheet
         col_idx = fastpyxl.utils.cell.column_index_from_string(ref.column)
         points_by_sheet.setdefault(sh, set()).add((ref.row, col_idx))
@@ -595,6 +724,7 @@ def _analyze_formula_static(
         largest_range_ref=largest_range_ref,
         largest_range_cells=largest_range_cells,
         largest_range_shape=largest_range_shape,
+        range_contribs=tuple(range_contribs),
     )
 
 
@@ -610,80 +740,182 @@ class _PatternBucket:
     max_edges_per_formula: int
 
 
-def _aggregate_diagnostics(
-    records: Iterable[tuple[str, str, str, int, str | None, int, tuple[int, int] | None]],
-    *,
-    top_n: int,
-) -> tuple[tuple[SheetEdgeContribution, ...], tuple[FormulaPatternContribution, ...]]:
-    """Aggregate per-formula records into top sheets and top formula/range patterns."""
-    sheet_edges: dict[str, int] = {}
-    sheet_formulas: dict[str, int] = {}
-    patterns: dict[tuple[str, str, tuple[int, int] | None], _PatternBucket] = {}
+@dataclass(slots=True)
+class _RangeBucket:
+    range_ref: str
+    cell_count: int
+    occurrences: int
+    total_edges: int
+    sample_cell: str
 
-    for sheet, cell_key, formula, n_edges, range_ref, range_cells, range_shape in records:
-        sheet_edges[sheet] = sheet_edges.get(sheet, 0) + n_edges
-        sheet_formulas[sheet] = sheet_formulas.get(sheet, 0) + 1
-        sig = _formula_pattern_signature(formula)
-        pkey = (sheet, sig, range_shape)
-        bucket = patterns.get(pkey)
+
+class _DiagnosticAccumulator:
+    """Bounded-memory streaming accumulator for sheets, patterns, and ranges."""
+
+    __slots__ = ("_sheet_edges", "_sheet_formulas", "_patterns", "_ranges")
+
+    def __init__(self) -> None:
+        self._sheet_edges: dict[str, int] = {}
+        self._sheet_formulas: dict[str, int] = {}
+        self._patterns: dict[tuple[str, object], _PatternBucket] = {}
+        self._ranges: dict[str, _RangeBucket] = {}
+
+    def record(
+        self,
+        *,
+        sheet: str,
+        cell_key: str,
+        formula: str,
+        n_edges: int,
+        largest_range_ref: str | None,
+        largest_range_cells: int,
+        largest_range_shape: tuple[int, int] | None,
+        range_contribs: Iterable[tuple[str, int]],
+        pattern_key: object | None = None,
+    ) -> None:
+        self._sheet_edges[sheet] = self._sheet_edges.get(sheet, 0) + n_edges
+        self._sheet_formulas[sheet] = self._sheet_formulas.get(sheet, 0) + 1
+
+        if pattern_key is None:
+            sig = _formula_pattern_signature(formula)
+            shape_part = None if _has_expanding_range_in_sig(sig) else largest_range_shape
+            pkey: tuple[str, object] = (sheet, (sig, shape_part))
+        else:
+            pkey = (sheet, pattern_key)
+        bucket = self._patterns.get(pkey)
         if bucket is None:
-            patterns[pkey] = _PatternBucket(
+            self._patterns[pkey] = _PatternBucket(
                 sheet=sheet,
                 sample_cell=cell_key,
                 sample_formula=_truncate_formula(formula),
-                largest_range_ref=range_ref,
-                largest_range_cells=range_cells,
+                largest_range_ref=largest_range_ref,
+                largest_range_cells=largest_range_cells,
                 formula_count=1,
                 total_edges=n_edges,
                 max_edges_per_formula=n_edges,
             )
+            if len(self._patterns) > _MAX_TRACKED_BUCKETS:
+                self._prune_patterns()
         else:
             bucket.formula_count += 1
             bucket.total_edges += n_edges
             if n_edges > bucket.max_edges_per_formula:
                 bucket.max_edges_per_formula = n_edges
-            if range_cells > bucket.largest_range_cells:
-                bucket.largest_range_cells = range_cells
-                bucket.largest_range_ref = range_ref
+                bucket.sample_cell = cell_key
+                bucket.sample_formula = _truncate_formula(formula)
+            if largest_range_cells > bucket.largest_range_cells:
+                bucket.largest_range_cells = largest_range_cells
+                bucket.largest_range_ref = largest_range_ref
 
-    top_sheets = tuple(
-        sorted(
-            (
-                SheetEdgeContribution(
-                    sheet=sh,
-                    estimated_edges=edges,
-                    formula_cells=sheet_formulas[sh],
-                )
-                for sh, edges in sheet_edges.items()
-            ),
-            key=lambda item: (-item.estimated_edges, -item.formula_cells, item.sheet),
-        )[:top_n]
-    )
+        self.record_ranges(range_contribs, sample_cell=cell_key, occurrences=1)
 
-    top_patterns = tuple(
-        sorted(
-            (
-                FormulaPatternContribution(
-                    sheet=b.sheet,
-                    sample_cell=b.sample_cell,
-                    sample_formula=b.sample_formula,
-                    largest_range_ref=b.largest_range_ref,
-                    largest_range_cells=b.largest_range_cells,
-                    formula_count=b.formula_count,
-                    total_edges=b.total_edges,
-                    max_edges_per_formula=b.max_edges_per_formula,
+    def record_ranges(
+        self,
+        range_contribs: Iterable[tuple[str, int]],
+        *,
+        sample_cell: str,
+        occurrences: int,
+    ) -> None:
+        seen: set[str] | None = None
+        for range_ref, cell_count in range_contribs:
+            if cell_count <= 0:
+                continue
+            if seen is None:
+                seen = set()
+            if range_ref in seen:
+                continue
+            seen.add(range_ref)
+            added = cell_count * occurrences
+            rb = self._ranges.get(range_ref)
+            if rb is None:
+                self._ranges[range_ref] = _RangeBucket(
+                    range_ref=range_ref,
+                    cell_count=cell_count,
+                    occurrences=occurrences,
+                    total_edges=added,
+                    sample_cell=sample_cell,
                 )
-                for b in patterns.values()
-            ),
-            key=lambda item: (
-                -item.total_edges,
-                -item.largest_range_cells,
-                -item.formula_count,
-                item.sample_cell,
-            ),
-        )[:top_n]
-    )
-    return top_sheets, top_patterns
+                if len(self._ranges) > _MAX_TRACKED_BUCKETS:
+                    self._prune_ranges()
+            else:
+                rb.occurrences += occurrences
+                rb.total_edges += added
+                if cell_count > rb.cell_count:
+                    rb.cell_count = cell_count
+
+    def _prune_patterns(self) -> None:
+        keep = sorted(
+            self._patterns.items(),
+            key=lambda kv: (-kv[1].total_edges, -kv[1].largest_range_cells, -kv[1].formula_count),
+        )[:_PRUNE_TO_BUCKETS]
+        self._patterns = dict(keep)
+
+    def _prune_ranges(self) -> None:
+        keep = sorted(
+            self._ranges.items(),
+            key=lambda kv: (-kv[1].total_edges, -kv[1].cell_count),
+        )[:_PRUNE_TO_BUCKETS]
+        self._ranges = dict(keep)
+
+    def finalize(
+        self, *, top_n: int
+    ) -> tuple[
+        tuple[SheetEdgeContribution, ...],
+        tuple[FormulaPatternContribution, ...],
+        tuple[RangeRefContribution, ...],
+    ]:
+        top_sheets = tuple(
+            sorted(
+                (
+                    SheetEdgeContribution(
+                        sheet=sh,
+                        estimated_edges=edges,
+                        formula_cells=self._sheet_formulas[sh],
+                    )
+                    for sh, edges in self._sheet_edges.items()
+                ),
+                key=lambda item: (-item.estimated_edges, -item.formula_cells, item.sheet),
+            )[:top_n]
+        )
+        top_patterns = tuple(
+            sorted(
+                (
+                    FormulaPatternContribution(
+                        sheet=b.sheet,
+                        sample_cell=b.sample_cell,
+                        sample_formula=b.sample_formula,
+                        largest_range_ref=b.largest_range_ref,
+                        largest_range_cells=b.largest_range_cells,
+                        formula_count=b.formula_count,
+                        total_edges=b.total_edges,
+                        max_edges_per_formula=b.max_edges_per_formula,
+                    )
+                    for b in self._patterns.values()
+                ),
+                key=lambda item: (
+                    -item.total_edges,
+                    -item.largest_range_cells,
+                    -item.formula_count,
+                    item.sample_cell,
+                ),
+            )[:top_n]
+        )
+        top_ranges = tuple(
+            sorted(
+                (
+                    RangeRefContribution(
+                        range_ref=b.range_ref,
+                        cell_count=b.cell_count,
+                        occurrences=b.occurrences,
+                        total_edges=b.total_edges,
+                        sample_cell=b.sample_cell,
+                    )
+                    for b in self._ranges.values()
+                ),
+                key=lambda item: (-item.total_edges, -item.cell_count, item.range_ref),
+            )[:top_n]
+        )
+        return top_sheets, top_patterns, top_ranges
 
 
 def _group_overrides_by_sheet(
@@ -759,7 +991,7 @@ def estimate_static_edges_from_workbook(
     scanned_formulas = 0
     exceeded = False
     truncated = False
-    visited_records: list[tuple[str, int, int, str, int]] = []
+    acc = _DiagnosticAccumulator()
     analysis_cache: dict[tuple[str, str], _StaticFormulaAnalysis] = {}
 
     while queue:
@@ -780,14 +1012,25 @@ def estimate_static_edges_from_workbook(
                 ensure_sheet_bounds=ensure_sheet_bounds,
                 expand_ranges=expand_ranges,
                 max_range_cells=max_range_cells,
-                track_largest_range=False,
             )
-            analysis_cache[cache_key] = analysis
+            if len(analysis_cache) < _MAX_ANALYSIS_CACHE:
+                analysis_cache[cache_key] = analysis
         n_edges = analysis.edge_count
         estimated_edges += n_edges
         scanned_formulas += 1
         if n_edges > 0:
-            visited_records.append((sheet, row_num, col_num, formula_str, n_edges))
+            a1 = f"{fastpyxl.utils.cell.get_column_letter(col_num)}{row_num}"
+            cell_key = format_key(sheet, a1)
+            acc.record(
+                sheet=sheet,
+                cell_key=cell_key,
+                formula=formula_str,
+                n_edges=n_edges,
+                largest_range_ref=analysis.largest_range_ref,
+                largest_range_cells=analysis.largest_range_cells,
+                largest_range_shape=analysis.largest_range_shape,
+                range_contribs=analysis.range_contribs,
+            )
 
         if max_edges is not None and estimated_edges > max_edges:
             exceeded = True
@@ -862,42 +1105,10 @@ def estimate_static_edges_from_workbook(
             queued_formulas=0,
             top_sheets=(),
             top_patterns=(),
+            top_ranges=(),
         )
 
-    diag_rows: list[tuple[str, str, str, int, str | None, int, tuple[int, int] | None]] = []
-    detail_cache: dict[tuple[str, str], _StaticFormulaAnalysis] = {}
-    for sh, r_num, c_num, formula_str, n_edges in visited_records:
-        a1 = f"{fastpyxl.utils.cell.get_column_letter(c_num)}{r_num}"
-        cell_key = format_key(sh, a1)
-        dkey = (formula_str, sh)
-        detail = detail_cache.get(dkey)
-        if detail is None:
-            detail = _analyze_formula_static(
-                formula_str,
-                sh,
-                normalizer=normalizer,
-                named_ranges=named_ranges,
-                named_range_ranges=named_range_ranges,
-                sheet_bounds=sheet_bounds,
-                ensure_sheet_bounds=ensure_sheet_bounds,
-                expand_ranges=expand_ranges,
-                max_range_cells=max_range_cells,
-                track_largest_range=True,
-            )
-            detail_cache[dkey] = detail
-        diag_rows.append(
-            (
-                sh,
-                cell_key,
-                formula_str,
-                n_edges,
-                detail.largest_range_ref,
-                detail.largest_range_cells,
-                detail.largest_range_shape,
-            )
-        )
-
-    top_sheets, top_patterns = _aggregate_diagnostics(diag_rows, top_n=top_n)
+    top_sheets, top_patterns, top_ranges = acc.finalize(top_n=top_n)
     return EdgeBudgetReport(
         estimated_edges=estimated_edges,
         max_edges=max_edges,
@@ -908,32 +1119,39 @@ def estimate_static_edges_from_workbook(
         queued_formulas=len(queue),
         top_sheets=top_sheets,
         top_patterns=top_patterns,
+        top_ranges=top_ranges,
     )
 
 
-def _largest_range_in_formula_text(
+def _ranges_in_formula_text(
     formula_str: str,
     current_sheet: str,
     *,
     normalizer: FormulaNormalizer,
-    named_ranges: dict[str, tuple[str, str]],
-    named_range_ranges: dict[str, tuple[str, str, str]],
     sheet_bounds: SheetBounds,
     ensure_sheet_bounds: Callable[[str], None],
     expand_ranges: bool,
     max_range_cells: int,
-) -> tuple[str | None, int, tuple[int, int] | None]:
-    """Return `(range_ref, cells, shape)` for the largest range in `formula_str` (including inside dynamic refs)."""
-    normalized = normalizer.normalize(formula_str, current_sheet)
-    masked = mask_ref_only_function_calls(normalized)
-    masked = mask_string_literals(masked)
+) -> tuple[str | None, int, list[tuple[str, int]]]:
+    """Return `(largest_ref, largest_cells, range_contribs)` including ranges inside dynamic refs."""
+    f = (
+        normalizer._compute(formula_str, current_sheet)
+        if _needs_normalization(formula_str, normalizer)
+        else formula_str
+    )
+    upper = f.upper()
+    masked = f
+    if "ROW" in upper or "COL" in upper or "SHEET" in upper or "AREA" in upper:
+        masked = mask_ref_only_function_calls(masked)
+    if '"' in masked:
+        masked = mask_string_literals(masked)
 
     best_ref: str | None = None
     best_cells = 0
-    best_shape: tuple[int, int] | None = None
+    contribs: list[tuple[str, int]] = []
 
     if expand_ranges and ":" in masked:
-        for start, end, _span in parse_range_refs_with_spans(masked):
+        for start, end, _span in _scan_range_refs_with_spans(masked):
             sheet = start.sheet if start.sheet is not None else current_sheet
             ensure_sheet_bounds(sheet)
             if start.range_kind == "whole_column":
@@ -950,13 +1168,24 @@ def _largest_range_in_formula_text(
             area = (r2 - r1 + 1) * (c2 - c1 + 1)
             if area > max_range_cells and start.range_kind == "cell":
                 continue
+            start_a1 = f"{fastpyxl.utils.cell.get_column_letter(c1)}{r1}"
+            end_a1 = f"{fastpyxl.utils.cell.get_column_letter(c2)}{r2}"
+            label = format_range_key(sheet, start_a1, end_a1)
+            contribs.append((label, area))
             if area > best_cells:
-                start_a1 = f"{fastpyxl.utils.cell.get_column_letter(c1)}{r1}"
-                end_a1 = f"{fastpyxl.utils.cell.get_column_letter(c2)}{r2}"
-                best_ref = format_range_key(sheet, start_a1, end_a1)
+                best_ref = label
                 best_cells = area
-                best_shape = (r2 - r1 + 1, c2 - c1 + 1)
-    return best_ref, best_cells, best_shape
+    return best_ref, best_cells, contribs
+
+
+@dataclass(slots=True)
+class _StreamingGroup:
+    sheet: str
+    sample_cell: str
+    sample_formula: str
+    formula_count: int
+    total_edges: int
+    max_edges_per_formula: int
 
 
 def build_streaming_budget_report(
@@ -976,12 +1205,80 @@ def build_streaming_budget_report(
     ensure_sheet_bounds: Callable[[str], None],
     expand_ranges: bool,
     max_range_cells: int,
+    overflow_formula_ast: AstNode | None = None,
     top_n: int = 5,
 ) -> EdgeBudgetReport:
-    """Build an `EdgeBudgetReport` when the streaming BFS guard trips."""
-    diag_rows: list[tuple[str, str, str, int, str | None, int, tuple[int, int] | None]] = []
+    """Build an `EdgeBudgetReport` when the streaming BFS guard trips.
+
+    Groups formula nodes by their interned `formula_ast` when available so
+    copied formulas remain grouped even when `store_raw_formula=False`, and
+    only parses range diagnostics once per distinct group.
+    """
+    del named_ranges, named_range_ranges  # kept for call-site clarity / future use
+    sheet_edges: dict[str, int] = {}
+    sheet_formulas: dict[str, int] = {}
+    groups: dict[tuple[str, str, object], _StreamingGroup] = {}
     scanned_formulas = 0
     overflow_key = format_key(overflow_sheet, overflow_a1)
+
+    def _add_node(
+        *,
+        sheet: str,
+        cell_key: str,
+        n_edges: int,
+        formula_ast: AstNode | None,
+        get_formula: Callable[[], str],
+    ) -> None:
+        sheet_edges[sheet] = sheet_edges.get(sheet, 0) + n_edges
+        sheet_formulas[sheet] = sheet_formulas.get(sheet, 0) + 1
+
+        if formula_ast is not None:
+            gkey: tuple[str, str, object] = (sheet, "ast", id(formula_ast))
+            grp = groups.get(gkey)
+            if grp is None:
+                groups[gkey] = _StreamingGroup(
+                    sheet=sheet,
+                    sample_cell=cell_key,
+                    sample_formula=get_formula(),
+                    formula_count=1,
+                    total_edges=n_edges,
+                    max_edges_per_formula=n_edges,
+                )
+            else:
+                grp.formula_count += 1
+                grp.total_edges += n_edges
+                if n_edges > grp.max_edges_per_formula:
+                    grp.max_edges_per_formula = n_edges
+                    grp.sample_cell = cell_key
+                    grp.sample_formula = get_formula()
+        else:
+            formula_text = get_formula()
+            gkey = (sheet, "sig", _formula_pattern_signature(formula_text))
+            grp = groups.get(gkey)
+            if grp is None:
+                groups[gkey] = _StreamingGroup(
+                    sheet=sheet,
+                    sample_cell=cell_key,
+                    sample_formula=formula_text,
+                    formula_count=1,
+                    total_edges=n_edges,
+                    max_edges_per_formula=n_edges,
+                )
+            else:
+                grp.formula_count += 1
+                grp.total_edges += n_edges
+                if n_edges > grp.max_edges_per_formula:
+                    grp.max_edges_per_formula = n_edges
+                    grp.sample_cell = cell_key
+                    grp.sample_formula = formula_text
+
+        if len(groups) > _MAX_TRACKED_BUCKETS:
+            keep = sorted(
+                groups.items(),
+                key=lambda kv: (-kv[1].total_edges, -kv[1].formula_count),
+            )[:_PRUNE_TO_BUCKETS]
+            groups.clear()
+            groups.update(keep)
 
     for key, node in graph._nodes.items():
         if key == overflow_key:
@@ -991,49 +1288,89 @@ def build_streaming_budget_report(
             continue
         scanned_formulas += 1
         node_sheet = node.sheet if node.sheet is not None else parse_address(key)[0]
-        formula_text = node.formula or node.normalized_formula or ""
-        ref_str, ref_cells, ref_shape = (
-            _largest_range_in_formula_text(
-                formula_text,
-                node_sheet,
+        _add_node(
+            sheet=node_sheet,
+            cell_key=key,
+            n_edges=len(deps),
+            formula_ast=node.formula_ast,
+            get_formula=lambda n=node: n.formula or n.normalized_formula or "",
+        )
+
+    scanned_formulas += 1
+    _add_node(
+        sheet=overflow_sheet,
+        cell_key=overflow_key,
+        n_edges=overflow_edge_count,
+        formula_ast=overflow_formula_ast,
+        get_formula=lambda: overflow_formula,
+    )
+
+    top_sheets = tuple(
+        sorted(
+            (
+                SheetEdgeContribution(
+                    sheet=sh,
+                    estimated_edges=edges,
+                    formula_cells=sheet_formulas[sh],
+                )
+                for sh, edges in sheet_edges.items()
+            ),
+            key=lambda item: (-item.estimated_edges, -item.formula_cells, item.sheet),
+        )[:top_n]
+    )
+
+    # Extract range info once per distinct group (not once per node).
+    range_acc = _DiagnosticAccumulator()
+    pattern_items: list[FormulaPatternContribution] = []
+    for grp in sorted(
+        groups.values(),
+        key=lambda g: (-g.total_edges, -g.formula_count, g.sample_cell),
+    ):
+        if grp.sample_formula.startswith("="):
+            best_ref, best_cells, contribs = _ranges_in_formula_text(
+                grp.sample_formula,
+                grp.sheet,
                 normalizer=normalizer,
-                named_ranges=named_ranges,
-                named_range_ranges=named_range_ranges,
                 sheet_bounds=sheet_bounds,
                 ensure_sheet_bounds=ensure_sheet_bounds,
                 expand_ranges=expand_ranges,
                 max_range_cells=max_range_cells,
             )
-            if formula_text.startswith("=")
-            else (None, 0, None)
-        )
-        diag_rows.append((node_sheet, key, formula_text, len(deps), ref_str, ref_cells, ref_shape))
+            if contribs:
+                range_acc.record_ranges(
+                    contribs,
+                    sample_cell=grp.sample_cell,
+                    occurrences=grp.formula_count,
+                )
+        else:
+            best_ref, best_cells = None, 0
 
-    scanned_formulas += 1
-    ov_ref, ov_cells, ov_shape = _largest_range_in_formula_text(
-        overflow_formula,
-        overflow_sheet,
-        normalizer=normalizer,
-        named_ranges=named_ranges,
-        named_range_ranges=named_range_ranges,
-        sheet_bounds=sheet_bounds,
-        ensure_sheet_bounds=ensure_sheet_bounds,
-        expand_ranges=expand_ranges,
-        max_range_cells=max_range_cells,
-    )
-    diag_rows.append(
-        (
-            overflow_sheet,
-            overflow_key,
-            overflow_formula,
-            overflow_edge_count,
-            ov_ref,
-            ov_cells,
-            ov_shape,
+        pattern_items.append(
+            FormulaPatternContribution(
+                sheet=grp.sheet,
+                sample_cell=grp.sample_cell,
+                sample_formula=_truncate_formula(grp.sample_formula),
+                largest_range_ref=best_ref,
+                largest_range_cells=best_cells,
+                formula_count=grp.formula_count,
+                total_edges=grp.total_edges,
+                max_edges_per_formula=grp.max_edges_per_formula,
+            )
         )
-    )
 
-    top_sheets, top_patterns = _aggregate_diagnostics(diag_rows, top_n=top_n)
+    top_patterns = tuple(
+        sorted(
+            pattern_items,
+            key=lambda item: (
+                -item.total_edges,
+                -item.largest_range_cells,
+                -item.formula_count,
+                item.sample_cell,
+            ),
+        )[:top_n]
+    )
+    _, _, top_ranges = range_acc.finalize(top_n=top_n)
+
     return EdgeBudgetReport(
         estimated_edges=total_edges,
         max_edges=max_edges,
@@ -1044,6 +1381,7 @@ def build_streaming_budget_report(
         queued_formulas=queued_cells,
         top_sheets=top_sheets,
         top_patterns=top_patterns,
+        top_ranges=top_ranges,
     )
 
 
@@ -1081,11 +1419,11 @@ def estimate_dependency_graph_edges(
         blank_ranges: Optional blank-range rectangles matching
             `create_dependency_graph`.
         formula_overrides: Optional canonical-key -> formula text overrides.
-        top_n: Maximum number of top sheets and formula patterns to include.
+        top_n: Maximum number of top sheets, formula patterns, and ranges to include.
 
     Returns:
         An `EdgeBudgetReport` summarizing the static edge estimate and the
-        highest-contributing worksheets and formula/range patterns.
+        highest-contributing worksheets, formula/range patterns, and ranges.
     """
     validate_max_edges(max_edges)
     blank_rects = normalize_blank_range_specs(blank_ranges)

@@ -2029,6 +2029,7 @@ def create_dependency_graph(
                         ensure_sheet_bounds=_ensure_sheet_bounds,
                         expand_ranges=expand_ranges,
                         max_range_cells=max_range_cells,
+                        overflow_formula_ast=formula_ast,
                     )
                     _emit_trace(
                         DynamicRefTraceEvent(

@@ -567,3 +567,160 @@ def test_multi_sheet_ranking_in_diagnostics(tmp_path: Path) -> None:
     assert report.top_patterns[0].sheet == "Heavy Sheet"
     assert report.top_patterns[0].formula_count == 3
     assert report.top_patterns[0].total_edges == 120
+
+
+def test_streaming_guard_groups_copied_dynamic_formulas_without_raw_formula(
+    tmp_path: Path,
+) -> None:
+    """Copied dynamic-ref rows must group into one pattern even when `store_raw_formula=False`."""
+    path = tmp_path / "streaming_group.xlsx"
+    wb = xlsxwriter.Workbook(path)
+    ws = wb.add_worksheet("Sheet1")
+    for r in range(50):
+        ws.write_number(r, 1, r + 1)  # B1:B50 lookup values
+    for r in range(10):
+        ws.write_number(r, 0, 1)  # A1:A10 per-row selector
+        # Shifting relative row ref `$A{r + 1}` -> normalized_formula has `$A$1`, `$A$2`, ...
+        ws.write_formula(r, 2, f"=INDEX($B$1:$B$50,$A{r + 1})")
+    wb.close()
+
+    env = {
+        f"Sheet1!A{r}": CellType(kind=CellKind.NUMBER, interval=IntervalDomain(min=1, max=50))
+        for r in range(1, 11)
+    }
+    cfg = DynamicRefConfig(cell_type_env=env, limits=DynamicRefLimits())
+    targets = [f"Sheet1!C{r}" for r in range(1, 11)]
+
+    # Each formula has 51 edges (A{r} + B1:B50); 3 formulas = 153 > 120.
+    with pytest.raises(EdgeBudgetExceededError) as exc_info:
+        create_dependency_graph(
+            path,
+            targets,
+            load_values=False,
+            store_raw_formula=False,
+            dynamic_refs=cfg,
+            max_edges=120,
+        )
+
+    err = exc_info.value
+    assert err.phase == "build"
+    assert err.estimated_edges == 153
+    assert len(err.report.top_patterns) == 1
+    assert err.report.top_patterns[0].formula_count == 3
+    assert err.report.top_patterns[0].total_edges == 153
+
+
+def test_cumulative_expanding_ranges_group_into_single_pattern(tmp_path: Path) -> None:
+    """Running-sum formulas (`=SUM($A$1:A2)`, `=SUM($A$1:A3)`, ...) group into one pattern."""
+    path = tmp_path / "cumulative_pattern.xlsx"
+    wb = xlsxwriter.Workbook(path)
+    ws = wb.add_worksheet("Series")
+    for r in range(40):
+        ws.write_number(r, 0, r + 1)
+    for r in range(1, 40):
+        ws.write_formula(r, 1, f"=SUM($A$1:A{r + 1})")
+    wb.close()
+
+    targets = [f"Series!B{r}" for r in range(2, 41)]
+    with pytest.raises(EdgeBudgetExceededError) as exc_info:
+        create_dependency_graph(path, targets, load_values=False, max_edges=200)
+
+    err = exc_info.value
+    assert err.phase == "precheck"
+    # Sum of 2 + 3 + ... + 20 = 209 > 200 -> 19 formulas grouped into 1 pattern.
+    assert len(err.report.top_patterns) == 1
+    pat = err.report.top_patterns[0]
+    assert pat.formula_count == 19
+    assert pat.total_edges == 209
+    assert pat.sample_cell == "Series!B20"
+    assert pat.largest_range_ref == "Series!A1:A20"
+    assert pat.largest_range_cells == 20
+
+
+def test_top_ranges_aggregates_shared_ranges_across_patterns(tmp_path: Path) -> None:
+    """`top_ranges` aggregates a range shared across multiple patterns and multi-range formulas."""
+    path = tmp_path / "shared_ranges.xlsx"
+    wb = xlsxwriter.Workbook(path)
+    ws_data = wb.add_worksheet("Data")
+    for r in range(30):
+        ws_data.write_number(r, 0, r + 1)
+        ws_data.write_number(r, 1, r * 2)
+    ws_a = wb.add_worksheet("SheetA")
+    ws_a.write_formula(0, 0, "=SUM(Data!$A$1:$A$30)")
+    ws_a.write_formula(1, 0, '=SUMIF(Data!$A$1:$A$30,">0",Data!$B$1:$B$30)')
+    ws_b = wb.add_worksheet("SheetB")
+    ws_b.write_formula(0, 0, "=AVERAGE(Data!$A$1:$A$30)")
+    wb.close()
+
+    report = estimate_dependency_graph_edges(path, ["SheetA!A1:A2", "SheetB!A1"])
+    assert report.estimated_edges == 120
+    assert report.top_ranges
+    top_rng = report.top_ranges[0]
+    assert top_rng.range_ref == "Data!A1:A30"
+    assert top_rng.cell_count == 30
+    assert top_rng.occurrences == 3
+    assert top_rng.total_edges == 90
+    assert "Data!A1:A30" in report.format_message()
+    assert "Data!B1:B30" in report.format_message()
+
+
+def test_precheck_avoids_unnecessary_normalize_and_double_range_scan(tmp_path: Path) -> None:
+    """Pre-check skips `FormulaNormalizer.normalize` and double range scans on standard formulas."""
+    path = tmp_path / "fast_precheck.xlsx"
+    wb = xlsxwriter.Workbook(path)
+    ws_macro = wb.add_worksheet("Macro and Market Data")
+    for r in range(10):
+        for c in range(10):
+            ws_macro.write_number(r, c, r + c)
+    ws_debt = wb.add_worksheet("New_Debt (Original Currency)")
+    ws_debt.write_number(0, 0, 3)
+    for r in range(1, 26):
+        ws_debt.write_string(r, 1, f"ID{r:02d}")
+        ws_debt.write_formula(
+            r,
+            5,
+            f"=VLOOKUP(LEFT($B{r + 1},5),'Macro and Market Data'!$A$1:$J$10,$A$1,FALSE)",
+        )
+    wb.close()
+
+    targets = [f"'New_Debt (Original Currency)'!F{r}" for r in range(2, 27)]
+    with (
+        patch.object(
+            parser_mod.FormulaNormalizer,
+            "normalize",
+            wraps=parser_mod.FormulaNormalizer.normalize,
+        ) as spy_normalize,
+        patch(
+            "excel_grapher.grapher.edge_budget.parse_standalone_cell_refs",
+            side_effect=AssertionError("pre-check should not double-scan ranges"),
+            create=True,
+        ),
+        pytest.raises(EdgeBudgetExceededError),
+    ):
+        create_dependency_graph(path, targets, load_values=False, max_edges=500)
+
+    assert spy_normalize.call_count == 0
+
+
+def test_reversed_vlookup_range_origin_and_lowercase_formulas(tmp_path: Path) -> None:
+    """Reversed VLOOKUP origin and lowercase cell refs match builder extraction exactly."""
+    path = tmp_path / "reversed_lower.xlsx"
+    wb = xlsxwriter.Workbook(path)
+    ws_tbl = wb.add_worksheet("Table")
+    for r in range(10):
+        for c in range(10):
+            ws_tbl.write_number(r, c, r + c)
+    ws = wb.add_worksheet("Calc")
+    ws.write_number(0, 0, 1)
+    # Reversed range J10:A1 has origin_col=10 (J); index=3 => col 12 out of bounds => only col J (10) + A1 (1) = 11 edges.
+    ws.write_formula(0, 1, "=VLOOKUP(A1,Table!$J$10:$A$1,3,FALSE)")
+    # Lowercase range ref: 100 cells.
+    ws.write_formula(0, 2, "=sum(Table!a1:j10)")
+    wb.close()
+
+    graph = create_dependency_graph(path, ["Calc!B1"], load_values=False, max_edges=11)
+    assert graph.edge_count() == 11
+
+    with pytest.raises(EdgeBudgetExceededError) as exc_info:
+        create_dependency_graph(path, ["Calc!C1"], load_values=False, max_edges=50)
+    assert exc_info.value.estimated_edges == 100

@@ -41,6 +41,7 @@ from .edge_budget import (
     EdgeBudgetExceededError,
     EdgeBudgetReport,
     FormulaPatternContribution,
+    RangeRefContribution,
     SheetEdgeContribution,
     estimate_dependency_graph_edges,
 )
@@ -177,6 +178,7 @@ __all__ = [
     "EdgeBudgetExceededError",
     "EdgeBudgetReport",
     "FormulaPatternContribution",
+    "RangeRefContribution",
     "SheetEdgeContribution",
     "estimate_dependency_graph_edges",
     "needs_quoting",
