@@ -344,7 +344,7 @@ def test_nested_if_emits_deps_in_workbook_order(tmp_path: Path) -> None:
     wb.close()
 
     emitted: list[str] = []
-    original_add_edge = DependencyGraph.add_edge
+    original_add_edge = DependencyGraph._add_edge_normalized
 
     def spy_add_edge(
         self: DependencyGraph,
@@ -358,7 +358,7 @@ def test_nested_if_emits_deps_in_workbook_order(tmp_path: Path) -> None:
             emitted.append(to_key)
         return original_add_edge(self, from_key, to_key, guard=guard, provenance=provenance)
 
-    with patch.object(DependencyGraph, "add_edge", spy_add_edge):
+    with patch.object(DependencyGraph, "_add_edge_normalized", spy_add_edge):
         create_dependency_graph(
             excel_path,
             ["Engine!G2"],

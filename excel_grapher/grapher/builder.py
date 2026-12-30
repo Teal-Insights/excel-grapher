@@ -1993,15 +1993,15 @@ def create_dependency_graph(
                     p = prov_map.get(dep_key)
                     if p is None:
                         p = EdgeProvenance.empty()
-                    graph.add_edge(key, dep_key, guard=guard, provenance=p)
+                    graph._add_edge_normalized(key, dep_key, guard=guard, provenance=p)
                 else:
-                    graph.add_edge(key, dep_key, guard=guard)
+                    graph._add_edge_normalized(key, dep_key, guard=guard)
                 if dep_key not in visited:
                     if dep_sheet not in wb_formulas.sheetnames:
                         continue
                     q.append((dep_sheet, dep_a1, depth + 1))
 
-            if not graph.get_dependencies(key):
+            if not deps_and_guards and not graph._has_dependencies_normalized(key):
                 node.is_leaf = True
         from excel_grapher.series_bindings.validation_domains import suggest_validation_domains
 

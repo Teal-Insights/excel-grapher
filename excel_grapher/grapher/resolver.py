@@ -311,7 +311,7 @@ def _eval_indirect_formula_to_range(
         sheet, addr_part = parsed
     try:
         c, r = coordinate_from_string(addr_part)
-        a1 = f"{c}{r}"
+        a1 = f"{c.upper()}{int(r)}"
         return (sheet, a1)
     except Exception:
         return None
@@ -490,8 +490,8 @@ def build_named_range_map(wb: fastpyxl.Workbook) -> NamedRangeMaps:
             m = _RECT_DEFINED_NAME_RE.match(attr_text)
             if m is not None:
                 sheet_name = m.group("sheet")
-                start = f"{m.group('c1')}{m.group('r1')}"
-                end = f"{m.group('c2')}{m.group('r2')}"
+                start = f"{m.group('c1')}{int(m.group('r1'))}"
+                end = f"{m.group('c2')}{int(m.group('r2'))}"
                 range_map[key] = (sheet_name, start, end)
                 continue
             if _WHOLE_ROW_DEFINED_NAME_RE.match(attr_text) or _WHOLE_COL_DEFINED_NAME_RE.match(
@@ -515,7 +515,7 @@ def build_named_range_map(wb: fastpyxl.Workbook) -> NamedRangeMaps:
             continue
         sheet_name = m.group(1)
         col = m.group(2)
-        row = m.group(3)
+        row = int(m.group(3))
         cell_map[key] = (sheet_name, f"{col}{row}")
 
     remaining = pending_formulas

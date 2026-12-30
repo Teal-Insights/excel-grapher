@@ -444,16 +444,55 @@ class DependencyGraph:
         provenance via `merge_edge_provenance`. Omitting `provenance` on a
         re-add leaves any existing provenance unchanged.
         """
-        from_key = normalize_key(from_key)
-        to_key = normalize_key(to_key)
-        ek = (from_key, to_key)
-        self._ensure_staging()
+        self._add_edge_normalized(
+            normalize_key(from_key),
+            normalize_key(to_key),
+            guard=guard,
+            provenance=provenance,
+        )
+
+    def _add_edge_normalized(
+        self,
+        from_key: NodeKey,
+        to_key: NodeKey,
+        *,
+        guard: GuardExpr | None = None,
+        provenance: EdgeProvenance | None = None,
+    ) -> None:
+        """Insert an edge whose endpoints are already canonical `NormalizedAddress` strings.
+
+        Internal fast path for callers (such as `create_dependency_graph`) that
+        guarantee canonical endpoints: sheet quoted via `quote_sheet_if_needed`,
+        uppercase column letters, no `$` markers, and no leading-zero rows.
+        Note that `format_key` only quotes the sheet name and does not
+        canonicalize cell coordinates. Public callers should use `add_edge`.
+        """
+        if not self._staging:
+            self._ensure_staging()
+
         deps_existing = self._edges.get(from_key)
-        was_present = deps_existing is not None and to_key in deps_existing
+        if deps_existing is None:
+            self._edges[from_key] = {to_key}
+            was_present = False
+        else:
+            was_present = to_key in deps_existing
+            if not was_present:
+                deps_existing.add(to_key)
 
-        self._edges.setdefault(from_key, set()).add(to_key)
-        self._reverse_edges.setdefault(to_key, set()).add(from_key)
+        rev_existing = self._reverse_edges.get(to_key)
+        if rev_existing is None:
+            self._reverse_edges[to_key] = {from_key}
+        else:
+            rev_existing.add(from_key)
 
+        if not was_present and guard is None and provenance is None:
+            if self._guards:
+                self._guards.pop((from_key, to_key), None)
+            if self._edge_provenance:
+                self._edge_provenance.pop((from_key, to_key), None)
+            return
+
+        ek = (from_key, to_key)
         if not was_present:
             merged_guard = guard
             old_prov: EdgeProvenance | None = None
@@ -469,17 +508,30 @@ class DependencyGraph:
 
         if merged_guard is not None:
             self._guards[ek] = intern_guard(merged_guard)
-        else:
+        elif self._guards:
             self._guards.pop(ek, None)
 
         if provenance is not None:
             merged_prov = merge_edge_provenance(old_prov, provenance)
             if merged_prov is not None:
                 self._edge_provenance[ek] = merged_prov
-            else:
+            elif self._edge_provenance:
                 self._edge_provenance.pop(ek, None)
-        elif not was_present:
+        elif not was_present and self._edge_provenance:
             self._edge_provenance.pop(ek, None)
+
+    def _has_dependencies_normalized(self, key: NodeKey) -> bool:
+        """Return whether an already-canonical `key` has at least one dependency edge.
+
+        Caller must pass a canonical `NormalizedAddress` (same precondition as
+        `_add_edge_normalized`).
+        """
+        if self._staging:
+            return bool(self._edges.get(key))
+        i = self._node_index.get(key)
+        if i is None:
+            return False
+        return self._row_ptr[i] < self._row_ptr[i + 1]
 
     # ---- public read API ----------------------------------------------------
 
