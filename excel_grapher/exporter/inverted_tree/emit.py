@@ -325,6 +325,9 @@ def generate_inverted_tree_modules(
             or an input range overlaps an on-graph formula cell without
             `input.mode: override`.
     """
+    from excel_grapher.grapher.graph import require_materialized_edges
+
+    require_materialized_edges(graph, "generate_inverted_tree_modules")
     blank_rects = normalize_blank_range_specs(blank_ranges)
     token = bind_blank_rects(blank_rects)
     try:

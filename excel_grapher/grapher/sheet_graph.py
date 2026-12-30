@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 
-from .graph import GraphReadView
+from .graph import GraphReadView, require_materialized_edges
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +83,7 @@ def to_sheet_graph(
         present; otherwise names sort lexicographically. Edges follow the
         same sheet order on `(source, target)`.
     """
+    require_materialized_edges(graph, "to_sheet_graph")
     cell_count: dict[str, int] = defaultdict(int)
     formula_count: dict[str, int] = defaultdict(int)
     leaf_count: dict[str, int] = defaultdict(int)

@@ -560,6 +560,10 @@ class ProjectionResult:
     def formula_keys(self) -> list[NodeKey]:
         return self.projected_graph.formula_keys()
 
+    @property
+    def edges_materialized(self) -> bool:
+        return self.projected_graph.edges_materialized
+
     def target_keys(self) -> list[NodeKey]:
         """Return target-marked addresses from the canonical workbook graph."""
         return self.original_graph.target_keys()

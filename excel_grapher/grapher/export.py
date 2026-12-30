@@ -9,7 +9,7 @@ from .formula_label import (
     truncate_formula_display,
     validate_max_formula_length,
 )
-from .graph import DependencyGraph, GraphReadView
+from .graph import DependencyGraph, GraphReadView, require_materialized_edges
 from .guard import GuardExpr
 from .lightweight_viz import (
     LightweightVizLocalEdges,
@@ -165,6 +165,7 @@ def to_networkx(
     if isinstance(graph, SeriesGraph):
         return _series_graph_to_networkx(graph)
 
+    require_materialized_edges(graph, "to_networkx")
     validate_max_formula_length(max_formula_length)
 
     try:
@@ -256,6 +257,7 @@ def to_graphviz(
     if isinstance(graph, SeriesGraph):
         return _quotient_graph_to_graphviz(graph, rankdir=rankdir, graph_name="series_dependencies")
 
+    require_materialized_edges(graph, "to_graphviz")
     validate_max_formula_length(max_formula_length)
 
     lines: list[str] = ["digraph dependencies {", f"  rankdir={_dot_escape(rankdir)};"]
@@ -353,6 +355,7 @@ def to_mermaid(
     if isinstance(graph, (SheetGraph, SeriesGraph)):
         return _quotient_graph_to_mermaid(graph, max_nodes=max_nodes)
 
+    require_materialized_edges(graph, "to_mermaid")
     validate_max_formula_length(max_formula_length)
 
     lines: list[str] = ["flowchart TD"]

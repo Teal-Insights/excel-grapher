@@ -645,22 +645,23 @@ def dependency_graph_to_json(graph: DependencyGraph) -> dict[str, Any]:
         nodes.append(payload)
 
     edges: list[dict[str, Any]] = []
-    for from_key in graph:
-        for to_key in graph.get_dependencies(from_key):
-            edge = graph.get_edge_attrs(from_key, to_key)
-            attrs: dict[str, Any] = {}
-            if edge.provenance is not None:
-                attrs["provenance"] = _edge_provenance_to_json(edge.provenance)
-            edges.append(
-                {
-                    "from": from_key,
-                    "to": to_key,
-                    "guard": _guard_to_json(edge.guard),
-                    "attrs": attrs,
-                }
-            )
+    if graph.edges_materialized:
+        for from_key in graph:
+            for to_key in graph.get_dependencies(from_key):
+                edge = graph.get_edge_attrs(from_key, to_key)
+                attrs: dict[str, Any] = {}
+                if edge.provenance is not None:
+                    attrs["provenance"] = _edge_provenance_to_json(edge.provenance)
+                edges.append(
+                    {
+                        "from": from_key,
+                        "to": to_key,
+                        "guard": _guard_to_json(edge.guard),
+                        "attrs": attrs,
+                    }
+                )
 
-    return {
+    result: dict[str, Any] = {
         "nodes": nodes,
         "edges": edges,
         "leaf_classification": graph.leaf_classification,
@@ -675,6 +676,13 @@ def dependency_graph_to_json(graph: DependencyGraph) -> dict[str, Any]:
         "formula_asts": formula_asts,
         "domains_handle": _json_domains_handle(graph),
     }
+    if not graph.edges_materialized:
+        result["edges_materialized"] = False
+    if graph.sheet_order is not None:
+        result["sheet_order"] = list(graph.sheet_order)
+    if graph.sheet_bounds is not None:
+        result["sheet_bounds"] = {k: [v[0], v[1]] for k, v in graph.sheet_bounds.items()}
+    return result
 
 
 def dependency_graph_from_json(payload: dict[str, Any]) -> DependencyGraph:
@@ -690,7 +698,25 @@ def dependency_graph_from_json(payload: dict[str, Any]) -> DependencyGraph:
     if not isinstance(nodes_v, list) or not isinstance(edges_v, list):
         raise TypeError("graph nodes/edges must be lists")
 
-    g = DependencyGraph()
+    edges_materialized = payload.get("edges_materialized", True)
+    if not isinstance(edges_materialized, bool):
+        raise TypeError("edges_materialized must be bool")
+    g = DependencyGraph(edges_materialized=edges_materialized)
+    sheet_order = payload.get("sheet_order")
+    if sheet_order is not None:
+        if not isinstance(sheet_order, list) or not all(isinstance(s, str) for s in sheet_order):
+            raise TypeError("sheet_order must be list[str] or null")
+        g.sheet_order = cast(list[str], list(sheet_order))
+    sheet_bounds = payload.get("sheet_bounds")
+    if sheet_bounds is not None:
+        if not isinstance(sheet_bounds, dict):
+            raise TypeError("sheet_bounds must be dict or null")
+        parsed_bounds: dict[str, tuple[int, int]] = {}
+        for sh, pair in sheet_bounds.items():
+            if not isinstance(sh, str) or not isinstance(pair, list) or len(pair) != 2:
+                raise TypeError("sheet_bounds entries must map sheet name to [max_row, max_col]")
+            parsed_bounds[sh] = (int(pair[0]), int(pair[1]))
+        g.sheet_bounds = parsed_bounds
     extracted_keys = payload.get("extracted_keys")
     if extracted_keys is not None:
         if not isinstance(extracted_keys, list) or not all(
@@ -766,21 +792,22 @@ def dependency_graph_from_json(payload: dict[str, Any]) -> DependencyGraph:
             )
         g.add_node(node)
 
-    for e in edges_v:
-        if not isinstance(e, dict):
-            raise TypeError("edge must be dict")
-        from_key = cast(NodeKey, e["from"])
-        to_key = cast(NodeKey, e["to"])
-        guard = _guard_from_json(e.get("guard"))
-        attrs = e.get("attrs", {})
-        if not isinstance(attrs, dict):
-            raise TypeError("edge attrs must be dict")
-        provenance = None
-        if "provenance" in attrs:
-            provenance = _edge_provenance_from_json(attrs["provenance"])
-        g.add_edge(from_key, to_key, guard=guard, provenance=provenance)
+    if g.edges_materialized:
+        for e in edges_v:
+            if not isinstance(e, dict):
+                raise TypeError("edge must be dict")
+            from_key = cast(NodeKey, e["from"])
+            to_key = cast(NodeKey, e["to"])
+            guard = _guard_from_json(e.get("guard"))
+            attrs = e.get("attrs", {})
+            if not isinstance(attrs, dict):
+                raise TypeError("edge attrs must be dict")
+            provenance = None
+            if "provenance" in attrs:
+                provenance = _edge_provenance_from_json(attrs["provenance"])
+            g.add_edge(from_key, to_key, guard=guard, provenance=provenance)
 
-    g.rebuild_adjacency()
+        g.rebuild_adjacency()
     handle_payload = payload.get("domains_handle")
     if isinstance(handle_payload, dict):
         from excel_grapher.series_bindings.domains import SeriesDomainHandle, SeriesDomainIndex

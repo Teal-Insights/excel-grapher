@@ -121,6 +121,14 @@ def _csr_payload(
     graph: Any,
 ) -> tuple[list[NodeKey], array.array[int], array.array[int], array.array[int], array.array[int]]:
     """Return `(csr_keys, row_ptr, col_idx, col_ptr, row_idx)` without mutating `graph`."""
+    if not getattr(graph, "edges_materialized", True):
+        return (
+            list(graph._nodes),
+            array.array("I"),
+            array.array("I"),
+            array.array("I"),
+            array.array("I"),
+        )
     if not graph._staging:
         return (
             list(graph._csr_keys),
@@ -148,6 +156,13 @@ def _edge_meta_payload(
     row_idx: array.array[int],
 ) -> tuple[array.array[int], array.array[int], list[Any], list[Any]]:
     """Return `(guard_id, prov_id, guard_exprs, provenances)` without mutating `graph`."""
+    if not getattr(graph, "edges_materialized", True):
+        return (
+            array.array("I"),
+            array.array("I"),
+            [],
+            [],
+        )
     if not graph._staging:
         return (
             graph._guard_id,
@@ -206,6 +221,7 @@ def _write_graph_frames(graph: Any, buf: BinaryIO) -> None:
             "_hooks": graph._hooks,
             "leaf_classification": graph.leaf_classification,
             "sheet_order": list(graph.sheet_order) if graph.sheet_order is not None else None,
+            "sheet_bounds": dict(graph.sheet_bounds) if graph.sheet_bounds is not None else None,
             "named_ranges": dict(graph.named_ranges) if graph.named_ranges else None,
             "named_range_ranges": (
                 dict(graph.named_range_ranges) if graph.named_range_ranges else None
@@ -216,6 +232,7 @@ def _write_graph_frames(graph: Any, buf: BinaryIO) -> None:
             "data_validations": (
                 tuple(graph.data_validations) if graph.data_validations is not None else None
             ),
+            "edges_materialized": bool(getattr(graph, "edges_materialized", True)),
             "domains_handle": _domains_handle_payload(graph),
         },
         buf,
@@ -258,6 +275,12 @@ def _read_graph_frames(buf: BinaryIO, *, version: int) -> Any:
         graph.leaf_classification = None
     sheet_order = part1.get("sheet_order")
     graph.sheet_order = list(sheet_order) if sheet_order else None
+    sheet_bounds = part1.get("sheet_bounds")
+    graph.sheet_bounds = (
+        {str(k): (int(v[0]), int(v[1])) for k, v in sheet_bounds.items()}
+        if sheet_bounds is not None
+        else None
+    )
     nr = part1.get("named_ranges")
     graph.named_ranges = dict(nr) if nr else None
     nrr = part1.get("named_range_ranges")
@@ -281,7 +304,7 @@ def _read_graph_frames(buf: BinaryIO, *, version: int) -> Any:
         graph.data_validations = (
             tuple(stored_validations) if stored_validations is not None else None
         )
-    graph.sheet_bounds = None
+    graph.edges_materialized = bool(part1.get("edges_materialized", True))
     graph.preparsed_formulas = None
     graph.formula_shapes = None
     graph.cell_type_env = None
@@ -307,6 +330,10 @@ def _read_graph_frames(buf: BinaryIO, *, version: int) -> Any:
     del part1, nodes
 
     part2 = pickle.load(buf)
+    if not graph.edges_materialized:
+        del part2
+        _hydrate_domains(graph, domains_handle)
+        return graph
     if version >= 7:
         csr_keys = [keys[key_index[k]] for k in node_keys]
         graph._csr_keys = csr_keys

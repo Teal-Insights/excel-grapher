@@ -51,7 +51,14 @@ from .export import (
 )
 from .formula_replace import WorkbookContextRequiredError
 from .formula_shapes import warm_formula_shapes
-from .graph import CycleError, CycleReport, DependencyGraph, GraphReadView, NodeHook
+from .graph import (
+    CycleError,
+    CycleReport,
+    DependencyGraph,
+    GraphReadView,
+    MaterializedEdgesRequiredError,
+    NodeHook,
+)
 from .graph_consistency import (
     GraphConsistencyError,
     GraphConsistencyIssue,
@@ -121,6 +128,7 @@ __all__ = [
     "NodeHook",
     "CycleError",
     "CycleReport",
+    "MaterializedEdgesRequiredError",
     "GraphConsistencyError",
     "GraphConsistencyIssue",
     "GraphConsistencyKind",

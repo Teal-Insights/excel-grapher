@@ -148,6 +148,21 @@ class CycleError(ValueError):
         self.is_must_cycle = is_must_cycle
 
 
+class MaterializedEdgesRequiredError(RuntimeError):
+    """Raised when a topology-dependent operation is called on an edge-less graph."""
+
+
+def require_materialized_edges(graph: object, operation: str) -> None:
+    """Raise `MaterializedEdgesRequiredError` if `graph` has `edges_materialized=False`."""
+    if not getattr(graph, "edges_materialized", True):
+        raise MaterializedEdgesRequiredError(
+            f"{operation} requires materialized dependency edges, but this graph was built "
+            "with materialize_edges=False. Rebuild with "
+            "create_dependency_graph(..., materialize_edges=True) for topology queries, "
+            "cycle analysis, compression, or export."
+        )
+
+
 @runtime_checkable
 class GraphReadView(Protocol):
     """Read-only dependency-graph surface shared by graphs and projected views.
@@ -245,6 +260,15 @@ class DependencyGraph:
     stored validations (`extracted_keys` still tracks the vacated cell so
     in-place write-back clears it on disk), and `move_node` relocates stored
     validations to the destination cell.
+    `edges_materialized` is True for standard dependency graphs and False for
+    node-only graphs built with `create_dependency_graph(..., materialize_edges=False)`
+    for lazy `FormulaEvaluator` execution. On an edge-less graph (`edges_materialized=False`),
+    `edge_count()` returns `0` and topology-dependent operations (`get_dependencies`,
+    `get_dependents`, `get_dependency_nodes`, `get_edge_attrs`, `get_edge_guard`,
+    `is_guarded`, `add_edge`, `roots`, `cycle_report`, `evaluation_order`,
+    `compress_identity_transits`, `compress_optimal`, `move_node`,
+    `replace_node_formula`, `consistency_issues`, `validate_consistency`, and
+    topology-based exporters/visualizers) raise `MaterializedEdgesRequiredError`.
     """
 
     _nodes: dict[NodeKey, Node] = field(default_factory=dict)
@@ -301,6 +325,9 @@ class DependencyGraph:
     data_validations: tuple[ValidationDomainSuggestion, ...] | None = field(
         default=None, repr=False
     )
+    # False for node-only graphs built with `materialize_edges=False` (lazy
+    # FormulaEvaluator mode without materialized per-cell dependency edges).
+    edges_materialized: bool = True
     # Bumped by `set_node_value` so FormulaEvaluator can skip a full leaf poll
     # when no durable value write has happened since the last eager scan.
     _value_generation: int = field(default=0, repr=False, compare=False)
@@ -377,8 +404,12 @@ class DependencyGraph:
         cloned.data_validations = (
             copy.deepcopy(self.data_validations) if self.data_validations is not None else None
         )
+        cloned.edges_materialized = self.edges_materialized
         cloned._value_generation = self._value_generation
         return cloned
+
+    def _require_materialized_edges(self, operation: str) -> None:
+        require_materialized_edges(self, operation)
 
     # ---- node insertion and iteration ---------------------------------------
 
@@ -444,6 +475,7 @@ class DependencyGraph:
         provenance via `merge_edge_provenance`. Omitting `provenance` on a
         re-add leaves any existing provenance unchanged.
         """
+        self._require_materialized_edges("add_edge")
         from_key = normalize_key(from_key)
         to_key = normalize_key(to_key)
         ek = (from_key, to_key)
@@ -496,6 +528,7 @@ class DependencyGraph:
         Endpoints are returned exactly as stored. Use `get_dependency_nodes`
         when only endpoints that exist as graph nodes are required.
         """
+        self._require_materialized_edges("get_dependencies")
         nk = normalize_key(key)
         if self._staging:
             deps = self._edges.get(nk)
@@ -509,6 +542,7 @@ class DependencyGraph:
 
         Endpoints are returned exactly as stored.
         """
+        self._require_materialized_edges("get_dependents")
         nk = normalize_key(key)
         if self._staging:
             deps = self._reverse_edges.get(nk)
@@ -529,6 +563,7 @@ class DependencyGraph:
 
         Unresolvable dangling endpoints are omitted.
         """
+        self._require_materialized_edges("get_dependency_nodes")
         out: set[NodeKey] = set()
         for dep in self.get_dependencies(key):
             resolved = self.resolve_endpoint(dep)
@@ -542,6 +577,7 @@ class DependencyGraph:
         Lookup uses exact stored endpoints. When the edge does not exist,
         returns an `EdgeAttrs` with all fields set to `None`.
         """
+        self._require_materialized_edges("get_edge_attrs")
         fk = normalize_key(from_key)
         tk = normalize_key(to_key)
         if self._staging:
@@ -566,6 +602,7 @@ class DependencyGraph:
 
         Lookup uses exact stored endpoints.
         """
+        self._require_materialized_edges("get_edge_guard")
         fk = normalize_key(from_key)
         tk = normalize_key(to_key)
         return self._stored_guard(fk, tk)
@@ -576,6 +613,7 @@ class DependencyGraph:
         Membership-only: does not retrieve the guard AST. Prefer this over
         `get_edge_guard(...) is not None` when the expression is unused.
         """
+        self._require_materialized_edges("is_guarded")
         fk = normalize_key(from_key)
         tk = normalize_key(to_key)
         if self._staging:
@@ -585,6 +623,8 @@ class DependencyGraph:
 
     def edge_count(self) -> int:
         """Return the number of stored dependency edges."""
+        if not self.edges_materialized:
+            return 0
         if self._staging:
             return sum(len(deps) for deps in self._edges.values())
         return len(self._col_idx)
@@ -596,8 +636,10 @@ class DependencyGraph:
         dropped. Scratch is `O(n)` uint32; a second Python edge index is not
         built. After rebuild, `_edges`, `_reverse_edges`, `_guards`, and
         `_edge_provenance` are empty. Edge metadata lives in nnz-parallel
-        intern-id arrays beside CSR.
+        intern-id arrays beside CSR. No-op when `edges_materialized` is False.
         """
+        if not self.edges_materialized:
+            return
         lookup = self._snapshot_edge_meta_lookup()
         nodes = self._nodes
         empty: tuple[NodeKey, ...] = ()
@@ -991,6 +1033,7 @@ class DependencyGraph:
             WorkbookContextRequiredError: If workbook context is required and
                 `workbook` is omitted.
         """
+        self._require_materialized_edges("replace_node_formula")
         from .formula_replace import replace_node_formula as _replace
         from .parser import DEFAULT_MAX_RANGE_CELLS as _DEFAULT_MAX_RANGE_CELLS
 
@@ -1059,14 +1102,15 @@ class DependencyGraph:
         nk = normalize_key(key)
         if nk not in self._nodes:
             return
-        self._ensure_staging()
-        for dep in list(self._edges.get(nk, set())):
-            self._remove_edge(nk, dep)
-        for dependent in list(self._reverse_edges.get(nk, set())):
-            self._remove_edge(dependent, nk)
+        if self.edges_materialized:
+            self._ensure_staging()
+            for dep in list(self._edges.get(nk, set())):
+                self._remove_edge(nk, dep)
+            for dependent in list(self._reverse_edges.get(nk, set())):
+                self._remove_edge(dependent, nk)
+            self._edges.pop(nk, None)
+            self._reverse_edges.pop(nk, None)
         self._nodes.pop(nk, None)
-        self._edges.pop(nk, None)
-        self._reverse_edges.pop(nk, None)
         self._drop_validations_for((nk,))
         self.rebuild_adjacency()
 
@@ -1086,6 +1130,7 @@ class DependencyGraph:
 
     def consistency_issues(self) -> tuple[GraphConsistencyIssue, ...]:
         """Return structured formula/edge/flag disagreements (empty if consistent)."""
+        self._require_materialized_edges("consistency_issues")
         from .graph_consistency import collect_graph_consistency_issues
 
         return collect_graph_consistency_issues(self)
@@ -1099,6 +1144,7 @@ class DependencyGraph:
         Raises:
             GraphConsistencyError: If any structured consistency issue is found.
         """
+        self._require_materialized_edges("validate_consistency")
         from .graph_consistency import validate_graph_consistency
 
         validate_graph_consistency(self)
@@ -1141,6 +1187,7 @@ class DependencyGraph:
                 an affected formula is unparseable, or a range guard would
                 split across sheets.
         """
+        self._require_materialized_edges("move_node")
         old_nk = normalize_key(old_key)
         dest = parse_node_key(normalize_key(new_key))
         if not isinstance(dest, CellKey):
@@ -1406,6 +1453,10 @@ class DependencyGraph:
 
     def roots(self) -> Iterator[NodeKey]:
         """Iterate keys with no in-graph dependents."""
+        self._require_materialized_edges("roots")
+        return self._iter_roots()
+
+    def _iter_roots(self) -> Iterator[NodeKey]:
         for key in self._nodes:
             if not any(self._iter_dependent_keys(key)):
                 yield key
@@ -1440,6 +1491,7 @@ class DependencyGraph:
         keeps its workbook value; pin such a leaf with a singleton domain (for
         example `Literal[0]`) to make it a constant.
         """
+        self._require_materialized_edges("cycle_report")
         env = self.cell_type_env if cell_type_env is None else cell_type_env
         aliases = identity_alias_map(self._nodes)
         cone = GuardConeAbstraction(self._nodes, env)
@@ -1518,6 +1570,7 @@ class DependencyGraph:
         `cell_type_env` is forwarded to `cycle_report` so leaf-domain constraints
         can prove guarded cycles infeasible.
         """
+        self._require_materialized_edges("evaluation_order")
         report = self.cycle_report(cell_type_env=cell_type_env)
         if iterate_enabled is True:
             if report.has_must_cycles:
@@ -1622,6 +1675,7 @@ class DependencyGraph:
         Returns:
             Keys of removed transit nodes, in removal order.
         """
+        self._require_materialized_edges("compress_identity_transits")
         from .compression import (
             clear_identity_singleton_ref_cache,
             compression_safe_provenance,
@@ -1706,6 +1760,7 @@ class DependencyGraph:
         Returns:
             Keys of removed nodes, in removal order.
         """
+        self._require_materialized_edges("compress_optimal")
         from .compression import (
             IdentityTransitCompressionRecord,
             _incoming_edge_substitutable,

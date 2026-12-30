@@ -19,6 +19,7 @@ from excel_grapher.core.address_keys import (
     format_range_key,
     normalize_key,
     parse_address,
+    quote_sheet_if_needed,
     sort_node_keys,
     sort_sheet_a1_pairs,
 )
@@ -587,7 +588,7 @@ def _format_missing_leaves(missing_leaves: set[str]) -> list[str]:
 
 def create_dependency_graph(
     workbook: Path | str,
-    targets: Iterable[str],
+    targets: Iterable[str] | None = None,
     *,
     max_depth: int = 50,
     expand_ranges: bool = True,
@@ -603,8 +604,9 @@ def create_dependency_graph(
     warm_ast_cache: bool = False,
     warm_formula_shapes: bool = False,
     formula_overrides: Mapping[str, str] | None = None,
+    materialize_edges: bool = True,
 ) -> DependencyGraph:
-    r"""Build a dependency graph starting from target cells.
+    r"""Build a dependency graph starting from target cells (or load workbook nodes).
 
     `targets` accepts any mix of:
 
@@ -619,6 +621,24 @@ def create_dependency_graph(
     deduplicated union seeds traversal. Rectangles larger than
     `max_range_cells` raise `ValueError`. Targets that are neither
     sheet-qualified nor a known defined name raise `ValueError`.
+
+    When `materialize_edges` is False, the builder skips BFS traversal and
+    per-cell range edge expansion entirely and instead loads all populated
+    formula and value cells across every worksheet into a node-only
+    `DependencyGraph` (`graph.edges_materialized == False`,
+    `graph.edge_count() == 0`). This mode is intended for lazy
+    `FormulaEvaluator` execution on workbooks with large range references
+    where materializing per-cell range edges would be prohibitive. In this
+    mode, `targets` is optional (`None` loads all populated workbook cells
+    with no target markers; passing `targets` validates them and marks their
+    root cells with `is_target=True`, materializing blank target cells unless
+    covered by `blank_ranges`), `sheet_bounds` and named ranges are populated,
+    unmaterialized cells on known worksheets evaluate as blank (`None`) in
+    `FormulaEvaluator`, and topology-dependent operations (`get_dependencies`,
+    `cycle_report`, `evaluation_order`, compression, exporters/visualizers)
+    raise `MaterializedEdgesRequiredError`. Passing
+    `capture_dependency_provenance=True` with `materialize_edges=False`
+    raises `ValueError`.
 
     When `load_values` is True (default), the workbook is loaded once with
     `keep_formula_cache=True` so formula text and Excel's last-calculated
@@ -775,6 +795,10 @@ def create_dependency_graph(
             "`keep_formula_cache=True` (or load formulas alone when "
             "`load_values=False`)."
         )
+    if materialize_edges and targets is None:
+        raise ValueError("`targets` is required when `materialize_edges=True`")
+    if not materialize_edges and capture_dependency_provenance:
+        raise ValueError("`capture_dependency_provenance=True` requires `materialize_edges=True`")
 
     blank_rects = normalize_blank_range_specs(blank_ranges)
     formula_override_map = (
@@ -818,7 +842,7 @@ def create_dependency_graph(
             _wb_sha256 = hashlib.file_digest(_f, "sha256").hexdigest()
 
     sheet_order = list(wb_formulas.sheetnames)
-    graph = DependencyGraph(sheet_order=sheet_order)
+    graph = DependencyGraph(sheet_order=sheet_order, edges_materialized=materialize_edges)
     sheet_bounds = _sheet_bounds_from_workbook(wb_formulas)
     for h in hooks or []:
         graph.register_hook(h)
@@ -1815,194 +1839,292 @@ def create_dependency_graph(
 
     visited: set[str] = set()
     q: deque[tuple[str, str, int]] = deque()
-    target_roots = _expand_targets_to_roots(
-        targets,
-        sheetnames=list(wb_formulas.sheetnames),
-        named_ranges=named_ranges,
-        named_range_ranges=named_range_ranges,
-        max_range_cells=max_range_cells,
+    target_roots: list[tuple[str, str]] = (
+        _expand_targets_to_roots(
+            targets,
+            sheetnames=list(wb_formulas.sheetnames),
+            named_ranges=named_ranges,
+            named_range_ranges=named_range_ranges,
+            max_range_cells=max_range_cells,
+        )
+        if targets is not None
+        else []
     )
     target_root_keys = {format_key(sh, a1) for sh, a1 in target_roots}
-    for sh, a1 in target_roots:
-        q.append((sh, a1, 0))
+    if materialize_edges:
+        for sh, a1 in target_roots:
+            q.append((sh, a1, 0))
 
     _bfs_t0 = time.perf_counter()
     _bfs_count = 0
     _bfs_next_log = 5000
     formula_ast_intern: dict[AstNode, AstNode] = {}
 
-    try:
-        while q:
-            sheet, a1, depth = q.popleft()
-            key = format_key(sheet, a1)
-            if key in visited:
-                continue
-            visited.add(key)
-            _bfs_count += 1
-            if _bfs_count >= _bfs_next_log:
-                _emit_trace(
-                    DynamicRefTraceEvent(
-                        kind="bfs-progress",
-                        name="create_dependency_graph",
-                        elapsed_s=time.perf_counter() - _bfs_t0,
-                        detail={
-                            "nodes": _bfs_count,
-                            "queue": len(q),
-                            "depth": depth,
-                            "last": key,
-                            "infer_calls": _dyn_stats["infer_calls"],
-                            "cache_hits": _dyn_stats["cache_hits"],
-                            "dep_cache_hits": _dyn_stats["dep_cache_hits"],
-                            "env_cache_hits": _dyn_stats["env_cache_hits"],
-                            "arg_subgraph_hits": _dyn_stats["arg_subgraph_hits"],
-                            "env_cache_size": len(_shared_cell_type_cache),
-                        },
-                    )
-                )
-                _bfs_next_log += 5000
-            if depth > max_depth:
-                continue
+    def _build_node_from_cell(
+        sheet: str,
+        col: str,
+        row_i: int,
+        key: str,
+        cell: object,
+        *,
+        need_extraction_formula: bool,
+    ) -> tuple[Node, bool, bool, str | None, AstNode | None]:
+        override = formula_override_map.get(key)
+        if override is not None:
+            raw: object = override
+            is_array_formula = False
+            array_formula_ref = None
+        else:
+            raw = getattr(cell, "value", None)
+            # CSE array formulas are evaluated element-wise, which is one of the
+            # array contexts that make range-typed `IF` conditions per-element.
+            is_array_formula = isinstance(raw, ArrayFormula)
+            array_formula_ref = None
+            if is_array_formula:
+                assert isinstance(raw, ArrayFormula)
+                observed_ref = raw.ref
+                array_formula_ref = observed_ref if observed_ref else None
+                raw = raw.text or ""
+                if raw and not raw.startswith("="):
+                    raw = f"={raw}"
+        is_formula = isinstance(raw, str) and raw.startswith("=")
 
-            if blank_rects:
-                col_str, row_i = fastpyxl.utils.cell.coordinate_from_string(a1)
-                col_idx = fastpyxl.utils.cell.column_index_from_string(col_str)
-                if cell_in_blank_ranges(sheet, int(row_i), col_idx, blank_rects):
-                    continue
-
-            ws_f = _get_ws_f(sheet)
-            cell = ws_f[a1]
-            override = formula_override_map.get(key)
-            if override is not None:
-                raw = override
-                is_array_formula = False
-                array_formula_ref = None
-            else:
-                raw = cell.value
-                # CSE array formulas are evaluated element-wise, which is one of the
-                # array contexts that make range-typed `IF` conditions per-element.
-                is_array_formula = isinstance(raw, ArrayFormula)
-                array_formula_ref = None
-                if is_array_formula:
-                    observed_ref = raw.ref
-                    array_formula_ref = observed_ref if observed_ref else None
-                    raw = raw.text or ""
-                    if raw and not raw.startswith("="):
-                        raw = f"={raw}"
-            is_formula = isinstance(raw, str) and raw.startswith("=")
-
-            if is_formula:
-                formula_str = str(raw)
-                formula = formula_str if store_raw_formula else None
-                value = None
-                if load_values:
-                    value = _cached_value_from_formula_cell(cell)
-                is_leaf = False
-                formula_ast = parse_preserving_axes_optional(
-                    formula_str,
-                    anchor=CellKey(key),
-                    named_ranges=named_ranges,
-                    named_range_ranges=named_range_ranges,
-                    name_state=normalizer.name_state,
-                )
-                if formula_ast is not None:
-                    formula_ast = intern_formula_ast(formula_ast, formula_ast_intern)
+        extraction_formula: str | None = None
+        if is_formula:
+            formula_str = str(raw)
+            formula = formula_str if store_raw_formula else None
+            value = _cached_value_from_formula_cell(cell) if load_values else None
+            is_leaf = False
+            formula_ast = parse_preserving_axes_optional(
+                formula_str,
+                anchor=CellKey(key),
+                named_ranges=named_ranges,
+                named_range_ranges=named_range_ranges,
+                name_state=normalizer.name_state,
+            )
+            if formula_ast is not None:
+                formula_ast = intern_formula_ast(formula_ast, formula_ast_intern)
+                if need_extraction_formula:
                     ref_walk.store_cell_ast(key, formula_ast)
                     extraction_formula = render_formula(
                         formula_ast,
                         anchor=CellKey(key),
                         style=FormulaStyle.A1_ABSOLUTE,
                     )
-                    node_normalized: str | None = None
-                else:
-                    extraction_formula = normalizer.normalize(formula_str, sheet)
-                    node_normalized = extraction_formula
+                node_normalized: str | None = None
             else:
-                formula = None
-                node_normalized = None
-                value = raw
-                is_leaf = True
-                formula_ast = None
+                extraction_formula = normalizer.normalize(formula_str, sheet)
+                node_normalized = extraction_formula
+        else:
+            formula = None
+            node_normalized = None
+            value = raw
+            is_leaf = True
+            formula_ast = None
 
-            col, row = fastpyxl.utils.cell.coordinate_from_string(a1)
-            col_idx = fastpyxl.utils.cell.column_index_from_string(col)
-            node = Node(
-                sheet=sheet,
-                column=col,
-                row=int(row),
-                formula=formula,
-                normalized_formula=node_normalized,
-                value=value,
-                is_leaf=is_leaf,
-                is_target=key in target_root_keys,
-                formula_ast=formula_ast,
-                is_array_formula=is_array_formula,
-                array_formula_ref=array_formula_ref,
-            )
-            graph.add_node(node)
+        node = Node(
+            sheet=sheet,
+            column=col,
+            row=row_i,
+            formula=formula,
+            normalized_formula=node_normalized,
+            value=value,
+            is_leaf=is_leaf,
+            is_target=key in target_root_keys,
+            formula_ast=formula_ast,
+            is_array_formula=is_array_formula,
+            array_formula_ref=array_formula_ref,
+        )
+        return node, is_formula, is_array_formula, extraction_formula, formula_ast
 
-            if not is_formula:
-                continue
-
-            # Run extraction first so that the constraint-based dynamic-ref expansion
-            # (_dyn_cache) is populated before provenance collection reads from it.
-            # Both extraction and provenance use the AST-rendered dialect (or the
-            # regex fallback when the cell is unparseable).
-            deps_and_guards, extract_prov = extract_deps_with_guards(
-                extraction_formula,
-                sheet,
-                a1,
-                array_formula=is_array_formula,
-                formula_ast=formula_ast,
-            )
-
-            prov_map: dict[str, EdgeProvenance] | None = None
-            if capture_dependency_provenance:
-                provenance_cache_key = _dynamic_ref_cache_key(extraction_formula, sheet, a1)
-                prov_map = _provenance_cache.get(provenance_cache_key)
-                if prov_map is None:
-                    if _top_level_conditional_formula(extraction_formula):
-                        prov_map = extract_prov if extract_prov is not None else {}
-                    else:
-                        prov_map = collect_provenance_for_formula(
-                            extraction_formula,
-                            normalized_formula=extraction_formula,
-                            current_sheet=sheet,
-                            current_a1=a1,
-                            named_ranges=named_ranges,
-                            named_range_ranges=named_range_ranges,
-                            normalizer=normalizer,
-                            defined_names=defined_names,
-                            expand_ranges=expand_ranges,
-                            max_range_cells=max_range_cells,
-                            use_cached_dynamic_refs=use_cached_dynamic_refs,
-                            dynamic_refs=dynamic_refs,
-                            wb_formulas=wb_formulas,
-                            resolve_cached_value=resolve_cached_value,
-                            dynamic_expansion_cache=_dyn_cache,
-                            type_analysis_cache=type_analysis_cache,
-                            workbook_sha256=_wb_sha256,
-                            ref_walk=ref_walk,
-                            sheet_bounds=sheet_bounds,
-                            blank_rects=blank_rects,
-                        )
-                    _provenance_cache[provenance_cache_key] = prov_map
-
-            for dep_sheet, dep_a1, guard in deps_and_guards:
-                dep_key = format_key(dep_sheet, dep_a1)
-                if prov_map is not None:
-                    p = prov_map.get(dep_key)
-                    if p is None:
-                        p = EdgeProvenance.empty()
-                    graph.add_edge(key, dep_key, guard=guard, provenance=p)
-                else:
-                    graph.add_edge(key, dep_key, guard=guard)
-                if dep_key not in visited:
-                    if dep_sheet not in wb_formulas.sheetnames:
+    try:
+        if not materialize_edges:
+            col_letters: dict[int, str] = {}
+            for ws in wb_formulas.worksheets:
+                sheet = ws.title
+                sheet_prefix = f"{quote_sheet_if_needed(sheet)}!"
+                for (row_i, col_idx), cell in sorted(ws._cells.items()):
+                    if blank_rects and cell_in_blank_ranges(sheet, row_i, col_idx, blank_rects):
                         continue
-                    q.append((dep_sheet, dep_a1, depth + 1))
+                    col = col_letters.get(col_idx)
+                    if col is None:
+                        col = fastpyxl.utils.cell.get_column_letter(col_idx)
+                        col_letters[col_idx] = col
+                    key = f"{sheet_prefix}{col}{row_i}"
+                    if (
+                        cell.value is None
+                        and key not in formula_override_map
+                        and key not in target_root_keys
+                    ):
+                        continue
+                    node, _is_f, _is_arr, _ext_f, _ast = _build_node_from_cell(
+                        sheet,
+                        col,
+                        row_i,
+                        key,
+                        cell,
+                        need_extraction_formula=False,
+                    )
+                    graph.add_node(node)
 
-            if not graph.get_dependencies(key):
-                node.is_leaf = True
+            for sh, a1 in target_roots:
+                key = format_key(sh, a1)
+                if key in graph._nodes:
+                    continue
+                col_str, row_num = fastpyxl.utils.cell.coordinate_from_string(a1)
+                col_idx = fastpyxl.utils.cell.column_index_from_string(col_str)
+                if blank_rects and cell_in_blank_ranges(sh, int(row_num), col_idx, blank_rects):
+                    continue
+                cell = _get_ws_f(sh)[a1]
+                node, _is_f, _is_arr, _ext_f, _ast = _build_node_from_cell(
+                    sh,
+                    col_str,
+                    int(row_num),
+                    key,
+                    cell,
+                    need_extraction_formula=False,
+                )
+                graph.add_node(node)
+
+            if formula_override_map:
+                sheetname_set = set(sheet_order)
+                for override_key in formula_override_map:
+                    if override_key in graph._nodes:
+                        continue
+                    sh, a1 = parse_address(override_key)
+                    if sh not in sheetname_set:
+                        continue
+                    col_str, row_num = fastpyxl.utils.cell.coordinate_from_string(a1)
+                    col_idx = fastpyxl.utils.cell.column_index_from_string(col_str)
+                    if blank_rects and cell_in_blank_ranges(sh, int(row_num), col_idx, blank_rects):
+                        continue
+                    cell = _get_ws_f(sh)[a1]
+                    node, _is_f, _is_arr, _ext_f, _ast = _build_node_from_cell(
+                        sh,
+                        col_str,
+                        int(row_num),
+                        override_key,
+                        cell,
+                        need_extraction_formula=False,
+                    )
+                    graph.add_node(node)
+        else:
+            while q:
+                sheet, a1, depth = q.popleft()
+                key = format_key(sheet, a1)
+                if key in visited:
+                    continue
+                visited.add(key)
+                _bfs_count += 1
+                if _bfs_count >= _bfs_next_log:
+                    _emit_trace(
+                        DynamicRefTraceEvent(
+                            kind="bfs-progress",
+                            name="create_dependency_graph",
+                            elapsed_s=time.perf_counter() - _bfs_t0,
+                            detail={
+                                "nodes": _bfs_count,
+                                "queue": len(q),
+                                "depth": depth,
+                                "last": key,
+                                "infer_calls": _dyn_stats["infer_calls"],
+                                "cache_hits": _dyn_stats["cache_hits"],
+                                "dep_cache_hits": _dyn_stats["dep_cache_hits"],
+                                "env_cache_hits": _dyn_stats["env_cache_hits"],
+                                "arg_subgraph_hits": _dyn_stats["arg_subgraph_hits"],
+                                "env_cache_size": len(_shared_cell_type_cache),
+                            },
+                        )
+                    )
+                    _bfs_next_log += 5000
+                if depth > max_depth:
+                    continue
+
+                if blank_rects:
+                    col_str, row_i = fastpyxl.utils.cell.coordinate_from_string(a1)
+                    col_idx = fastpyxl.utils.cell.column_index_from_string(col_str)
+                    if cell_in_blank_ranges(sheet, int(row_i), col_idx, blank_rects):
+                        continue
+
+                ws_f = _get_ws_f(sheet)
+                cell = ws_f[a1]
+                col, row = fastpyxl.utils.cell.coordinate_from_string(a1)
+                node, is_formula, is_array_formula, extraction_formula, formula_ast = (
+                    _build_node_from_cell(
+                        sheet,
+                        col,
+                        int(row),
+                        key,
+                        cell,
+                        need_extraction_formula=True,
+                    )
+                )
+                graph.add_node(node)
+
+                if not is_formula:
+                    continue
+                assert extraction_formula is not None
+
+                # Run extraction first so that the constraint-based dynamic-ref expansion
+                # (_dyn_cache) is populated before provenance collection reads from it.
+                # Both extraction and provenance use the AST-rendered dialect (or the
+                # regex fallback when the cell is unparseable).
+                deps_and_guards, extract_prov = extract_deps_with_guards(
+                    extraction_formula,
+                    sheet,
+                    a1,
+                    array_formula=is_array_formula,
+                    formula_ast=formula_ast,
+                )
+
+                prov_map: dict[str, EdgeProvenance] | None = None
+                if capture_dependency_provenance:
+                    provenance_cache_key = _dynamic_ref_cache_key(extraction_formula, sheet, a1)
+                    prov_map = _provenance_cache.get(provenance_cache_key)
+                    if prov_map is None:
+                        if _top_level_conditional_formula(extraction_formula):
+                            prov_map = extract_prov if extract_prov is not None else {}
+                        else:
+                            prov_map = collect_provenance_for_formula(
+                                extraction_formula,
+                                normalized_formula=extraction_formula,
+                                current_sheet=sheet,
+                                current_a1=a1,
+                                named_ranges=named_ranges,
+                                named_range_ranges=named_range_ranges,
+                                normalizer=normalizer,
+                                defined_names=defined_names,
+                                expand_ranges=expand_ranges,
+                                max_range_cells=max_range_cells,
+                                use_cached_dynamic_refs=use_cached_dynamic_refs,
+                                dynamic_refs=dynamic_refs,
+                                wb_formulas=wb_formulas,
+                                resolve_cached_value=resolve_cached_value,
+                                dynamic_expansion_cache=_dyn_cache,
+                                type_analysis_cache=type_analysis_cache,
+                                workbook_sha256=_wb_sha256,
+                                ref_walk=ref_walk,
+                                sheet_bounds=sheet_bounds,
+                                blank_rects=blank_rects,
+                            )
+                        _provenance_cache[provenance_cache_key] = prov_map
+
+                for dep_sheet, dep_a1, guard in deps_and_guards:
+                    dep_key = format_key(dep_sheet, dep_a1)
+                    if prov_map is not None:
+                        p = prov_map.get(dep_key)
+                        if p is None:
+                            p = EdgeProvenance.empty()
+                        graph.add_edge(key, dep_key, guard=guard, provenance=p)
+                    else:
+                        graph.add_edge(key, dep_key, guard=guard)
+                    if dep_key not in visited:
+                        if dep_sheet not in wb_formulas.sheetnames:
+                            continue
+                        q.append((dep_sheet, dep_a1, depth + 1))
+
+                if not graph.get_dependencies(key):
+                    node.is_leaf = True
         from excel_grapher.series_bindings.validation_domains import suggest_validation_domains
 
         graph.data_validations = suggest_validation_domains(

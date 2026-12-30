@@ -7,7 +7,7 @@ from pathlib import Path
 
 from excel_grapher.exporter.inverted_tree.catalog import SeriesCatalog, build_catalog
 from excel_grapher.exporter.inverted_tree.errors import InvertedTreeExportError
-from excel_grapher.grapher.graph import DependencyGraph
+from excel_grapher.grapher.graph import DependencyGraph, require_materialized_edges
 from excel_grapher.grapher.series_graph import SeriesGraph
 from excel_grapher.grapher.series_graph import to_series_graph as collapse_series_graph
 from excel_grapher.series_bindings.types import WorkbookSeriesBindings
@@ -52,6 +52,7 @@ def to_series_graph(
     Raises:
         SemanticCatalogError: Catalog expansion fail-closed.
     """
+    require_materialized_edges(graph, "to_series_graph")
     try:
         occupancy = (
             catalog

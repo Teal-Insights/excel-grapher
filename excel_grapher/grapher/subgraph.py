@@ -6,7 +6,7 @@ from collections.abc import Iterable, Sequence
 
 from excel_grapher.core.address_keys import normalize_key
 
-from .graph import DependencyGraph
+from .graph import DependencyGraph, require_materialized_edges
 from .node import NodeKey, copy_node
 
 
@@ -43,6 +43,7 @@ def select_shortest_path_subgraph(
             path is longer than `max_path_length`. A directed miss that still
             has an undirected path mentions `directed=False`.
     """
+    require_materialized_edges(graph, "select_shortest_path_subgraph")
     sources = _normalize_existing_keys(graph, [source_key], arg_name="source_key")
     targets = _normalize_existing_keys(graph, [target_key], arg_name="target_key")
     source = sources[0]
@@ -73,6 +74,7 @@ def select_path_induced_subgraph(
     Edge direction follows `DependencyGraph` semantics: `A -> B` means
     `A` depends on `B`.
     """
+    require_materialized_edges(graph, "select_path_induced_subgraph")
     sources = _normalize_existing_keys(graph, source_keys, arg_name="source_keys")
     targets = _normalize_existing_keys(graph, target_keys, arg_name="target_keys")
     _validate_limits(max_path_length=max_path_length, max_paths=max_paths)
