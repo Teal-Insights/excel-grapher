@@ -348,3 +348,162 @@ def test_hlookup_column_intrinsic_and_consistency_catches_stale_rewrite(tmp_path
     kinds = {issue.kind for issue in issues}
     assert GraphConsistencyKind.missing_formula_edge in kinds
     assert GraphConsistencyKind.extra_formula_edge in kinds
+
+
+def test_cached_lookup_rewrite_without_rewire_is_flagged_fail_closed(tmp_path: Path) -> None:
+    """Rewriting a cached-narrowed VLOOKUP index without rewiring must fail consistency."""
+    path = tmp_path / "cached_rewrite.xlsx"
+    _leaf_chain_two_sheet_workbook(path)
+
+    graph = create_dependency_graph(
+        path,
+        ["Sheet1!A1"],
+        load_values=True,
+        use_cached_dynamic_refs=True,
+    )
+    assert collect_graph_consistency_issues(graph) == ()
+
+    # Graph holds Data!A* (key) and Data!E* (col 5). Rewriting $J$3 -> $J$3+1
+    # shifts the read to Data!F* (col 6) without updating edges.
+    graph.set_node_formula(
+        "Sheet1!A1",
+        "=VLOOKUP(B1,Data!A1:G3,$J$3+1,FALSE)",
+        "=VLOOKUP(Sheet1!B1,Data!A1:G3,Sheet1!J3+1,FALSE)",
+    )
+    issues = collect_graph_consistency_issues(graph)
+    missing = {i.to_key for i in issues if i.kind is GraphConsistencyKind.missing_formula_edge}
+    extra = {i.to_key for i in issues if i.kind is GraphConsistencyKind.extra_formula_edge}
+    assert {"Data!F1", "Data!F2", "Data!F3"} <= missing
+    assert {"Data!E1", "Data!E2", "Data!E3"} <= extra
+
+
+def test_dynamic_refs_lookup_rewrite_without_rewire_is_flagged_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Rewriting a dynamic_refs-narrowed VLOOKUP index without rewiring must fail consistency."""
+    path = tmp_path / "dyn_rewrite.xlsx"
+    _leaf_chain_two_sheet_workbook(path)
+
+    graph = create_dependency_graph(
+        path,
+        ["Sheet1!A1"],
+        load_values=True,
+        dynamic_refs=DynamicRefConfig.from_constraints({"Sheet1!E3": Literal[0]}),
+    )
+    assert collect_graph_consistency_issues(graph) == ()
+
+    graph.set_node_formula(
+        "Sheet1!A1",
+        "=VLOOKUP(B1,Data!A1:G3,$J$3+1,FALSE)",
+        "=VLOOKUP(Sheet1!B1,Data!A1:G3,Sheet1!J3+1,FALSE)",
+    )
+    issues = collect_graph_consistency_issues(graph)
+    missing = {i.to_key for i in issues if i.kind is GraphConsistencyKind.missing_formula_edge}
+    extra = {i.to_key for i in issues if i.kind is GraphConsistencyKind.extra_formula_edge}
+    assert {"Data!F1", "Data!F2", "Data!F3"} <= missing
+    assert {"Data!E1", "Data!E2", "Data!E3"} <= extra
+
+
+def test_fallback_lookup_missing_interior_edge_is_flagged_fail_closed(tmp_path: Path) -> None:
+    """Deleting an interior edge from an unnarrowed full-table lookup must fail consistency."""
+    path = tmp_path / "fallback_missing.xlsx"
+    _leaf_chain_two_sheet_workbook(path)
+
+    graph = create_dependency_graph(path, ["Sheet1!A1"], load_values=True)
+    assert collect_graph_consistency_issues(graph) == ()
+
+    graph.remove_node("Data!C2")
+    issues = collect_graph_consistency_issues(graph)
+    missing = {i.to_key for i in issues if i.kind is GraphConsistencyKind.missing_formula_edge}
+    assert "Data!C2" in missing
+
+
+def test_vlookup_match_index_narrows_with_cached_dynamic_refs(tmp_path: Path) -> None:
+    """Tier C cached evaluation handles MATCH in HLOOKUP/VLOOKUP index arguments."""
+    path = tmp_path / "vlookup_match_cached.xlsx"
+    wb = xlsxwriter.Workbook(path)
+    ws = wb.add_worksheet("Sheet1")
+
+    headers = ["Key", "Alpha", "Beta", "Gamma", "Delta"]
+    for c, h in enumerate(headers):
+        ws.write_string(0, c + 1, h)  # B1:F1
+        ws.write_number(1, c + 1, (c + 1) * 10)  # B2:F2
+        ws.write_number(2, c + 1, (c + 1) * 100)  # B3:F3
+    ws.write_number(1, 1, 1)  # B2 key=1
+    ws.write_number(2, 1, 2)  # B3 key=2
+    ws.write_string(0, 7, "Gamma")  # H1 header needle -> col 4 (E)
+    ws.write_formula(0, 0, "=VLOOKUP(2,B1:F3,MATCH($H$1,$B$1:$F$1,0),FALSE)", None, 400)
+    wb.close()
+
+    g_cached = create_dependency_graph(
+        path,
+        ["Sheet1!A1"],
+        load_values=True,
+        use_cached_dynamic_refs=True,
+        capture_dependency_provenance=True,
+    )
+    deps = g_cached.get_dependencies("Sheet1!A1")
+    assert "Sheet1!E2" in deps
+    assert "Sheet1!E3" in deps
+    assert "Sheet1!C2" not in deps
+    assert "Sheet1!D2" not in deps
+    assert "Sheet1!F2" not in deps
+    assert collect_graph_consistency_issues(g_cached) == ()
+    assert evaluate_targets(g_cached, ["Sheet1!A1"]) == {"Sheet1!A1": 400}
+
+    # Rewriting MATCH(...) -> MATCH(...)+1 without rewiring must be flagged.
+    g_cached.set_node_formula(
+        "Sheet1!A1",
+        "=VLOOKUP(2,B1:F3,MATCH($H$1,$B$1:$F$1,0)+1,FALSE)",
+        "=VLOOKUP(2,Sheet1!B1:F3,MATCH(Sheet1!H1,Sheet1!B1:F1,0)+1,FALSE)",
+    )
+    issues = collect_graph_consistency_issues(g_cached)
+    missing = {i.to_key for i in issues if i.kind is GraphConsistencyKind.missing_formula_edge}
+    extra = {i.to_key for i in issues if i.kind is GraphConsistencyKind.extra_formula_edge}
+    assert {"Sheet1!F2", "Sheet1!F3"} <= missing
+    assert {"Sheet1!E2", "Sheet1!E3"} <= extra
+
+
+def test_provenance_collector_fallback_does_not_treat_uncached_formula_as_zero(
+    tmp_path: Path,
+) -> None:
+    """Direct collect_provenance_for_formula() must not coerce missing formula cache to 0."""
+    import fastpyxl
+
+    from excel_grapher.grapher.provenance_collect import collect_provenance_for_formula
+
+    path = tmp_path / "uncached_non_affine_prov.xlsx"
+    wb = xlsxwriter.Workbook(path)
+    ws = wb.add_worksheet("Sheet1")
+    for r in range(3):
+        ws.write_number(r, 1, r + 1)
+        for c in range(2, 6):
+            ws.write_number(r, c, (r + 1) * 10 + c)
+    ws.write_number(0, 6, 4)  # G1
+    ws.write_formula(0, 7, "=SQRT(G1)")  # H1 non-affine formula, NO cached value!
+    ws.write_formula(0, 0, "=VLOOKUP(1,B1:F3,H1+1,FALSE)")
+    wb.close()
+
+    wb_f = fastpyxl.load_workbook(path, data_only=False)
+    try:
+        prov = collect_provenance_for_formula(
+            "=VLOOKUP(1,Sheet1!B1:F3,Sheet1!H1+1,FALSE)",
+            normalized_formula="=VLOOKUP(1,Sheet1!B1:F3,Sheet1!H1+1,FALSE)",
+            current_sheet="Sheet1",
+            current_a1="A1",
+            named_ranges={},
+            named_range_ranges={},
+            defined_names=set(),
+            expand_ranges=True,
+            max_range_cells=50_000,
+            use_cached_dynamic_refs=True,
+            dynamic_refs=None,
+            wb_formulas=wb_f,
+            resolve_cached_value=lambda _sh, _a1: None,
+        )
+    finally:
+        wb_f.close()
+
+    # Must fall back to full table B1:F3 (not narrow to col 1 as if H1=0 -> 0+1=1).
+    assert "Sheet1!C1" in prov
+    assert "Sheet1!F3" in prov

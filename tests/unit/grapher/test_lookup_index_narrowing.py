@@ -377,3 +377,32 @@ def test_resolver_cycle_in_index_chain_falls_back_soundly() -> None:
         current_a1="C2",
     )
     assert spans == {}
+
+
+def test_resolver_cached_none_fails_closed_without_is_formula_cell() -> None:
+    from excel_grapher.core.formula_ast import parse_preserving_axes_optional
+
+    # When `is_formula_cell` is omitted and cached value is None, do NOT assume 0.
+    formulas = {"Sheet1!F3": "=E3+5"}
+    asts = {k: parse_preserving_axes_optional(v, anchor=k) for k, v in formulas.items()}
+    resolver = LookupIndexResolver(
+        get_cell_ast=asts.get,
+        use_cached_dynamic_refs=True,
+        resolve_cached_value=lambda _sh, _a1: None,
+    )
+    spans = resolver.resolve_table_arg_spans(
+        "=VLOOKUP(A1,B1:Z10,$F$3,FALSE)",
+        current_sheet="Sheet1",
+        current_a1="A1",
+    )
+    assert spans == {}
+
+
+def test_split_top_level_args_respects_single_quoted_sheet_names() -> None:
+    from excel_grapher.grapher.parser import _split_top_level_args
+
+    assert _split_top_level_args("'Debt, (2025)'!A1:B5, 2, 3") == [
+        "'Debt, (2025)'!A1:B5",
+        "2",
+        "3",
+    ]

@@ -15,7 +15,7 @@ reported as issues rather than skipped.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING
@@ -37,6 +37,7 @@ from excel_grapher.core.addressing import (
     EXCEL_MAX_ROW,
     resize_criteria_target_range,
 )
+from excel_grapher.core.cell_types import CellType, CellTypeEnvDict
 from excel_grapher.core.excel_function_meta import ref_only_function_names
 from excel_grapher.core.excel_function_names import normalize_excel_function_name
 from excel_grapher.core.formula_ast import (
@@ -61,7 +62,7 @@ from excel_grapher.core.range_shorthand import (
 )
 from excel_grapher.core.types import ExcelRange
 from excel_grapher.grapher.dependency_provenance import DependencyCause, EdgeProvenance
-from excel_grapher.grapher.lookup_index import LookupIndexResolver
+from excel_grapher.grapher.lookup_index import LookupIndexContext, LookupIndexResolver
 from excel_grapher.grapher.node import NodeKey
 from excel_grapher.grapher.parser import (
     DEFAULT_MAX_RANGE_CELLS,
@@ -200,6 +201,8 @@ def collect_graph_consistency_issues(
                     )
                 )
 
+    ctx = graph.lookup_index_context or LookupIndexContext()
+
     def _graph_cell_ast(addr: str) -> AstNode | None:
         target = graph.get_node(addr)
         if target is None or target.is_array_formula:
@@ -210,9 +213,29 @@ def collect_graph_consistency_issues(
         target = graph.get_node(addr)
         return target is not None and target.has_formula
 
+    def _graph_cached_value(sheet: str, a1: str) -> object | None:
+        cell_key = format_key(sheet, a1)
+        target = graph.get_node(cell_key)
+        if target is not None and (not target.has_formula or target.value is not None):
+            return target.value
+        return ctx.cached_formula_values.get(cell_key)
+
+    graph_ref_walk = (
+        _GraphLookupRefWalk(graph, max_range_cells=ctx.max_range_cells)
+        if ctx.dynamic_refs is not None
+        else None
+    )
     lookup_resolver = LookupIndexResolver(
         get_cell_ast=_graph_cell_ast,
         is_formula_cell=_graph_is_formula,
+        dynamic_refs=ctx.dynamic_refs,
+        use_cached_dynamic_refs=ctx.use_cached_dynamic_refs,
+        resolve_cached_value=_graph_cached_value if ctx.use_cached_dynamic_refs else None,
+        ref_walk=graph_ref_walk,
+        named_ranges=graph.named_ranges,
+        named_range_ranges=graph.named_range_ranges,
+        max_range_cells=ctx.max_range_cells,
+        blank_rects=ctx.blank_rects or None,
     )
 
     for key, node in nodes.items():
@@ -239,7 +262,15 @@ def collect_graph_consistency_issues(
                     message=f"{key} has dependency edges but no formula",
                 )
             )
-        _add_formula_edge_issues(graph, node, key, deps, add, lookup_resolver=lookup_resolver)
+        _add_formula_edge_issues(
+            graph,
+            node,
+            key,
+            deps,
+            add,
+            lookup_resolver=lookup_resolver,
+            max_range_cells=ctx.max_range_cells,
+        )
 
     issues.sort(
         key=lambda issue: (
@@ -250,6 +281,47 @@ def collect_graph_consistency_issues(
         )
     )
     return tuple(issues)
+
+
+class _GraphLookupRefWalk:
+    """Graph-backed adapter providing the `DynamicRefWalkContext` interface for Tier B replay."""
+
+    def __init__(self, graph: DependencyGraph, *, max_range_cells: int) -> None:
+        self._graph = graph
+        self._max_range_cells = max_range_cells
+        self.shared_cell_type_cache: dict[str, CellType] = CellTypeEnvDict()
+
+    def cell_formula(self, addr: str) -> str | None:
+        node = self._graph.get_node(addr)
+        if node is None or not node.has_formula:
+            return None
+        return node.normalized_formula or node.formula
+
+    def cell_ast(self, addr: str) -> AstNode | None:
+        node = self._graph.get_node(addr)
+        if node is None or node.is_array_formula:
+            return None
+        return node.formula_ast
+
+    def refs_in_formula_without_dynamic(self, formula_str: str, sheet_of_cell: str) -> set[str]:
+        _ = (formula_str, sheet_of_cell)
+        return set()
+
+    def argument_subgraph_refs(self, argument_addrs: Iterable[str]) -> tuple[set[str], set[str]]:
+        all_refs: set[str] = set()
+        leaves: set[str] = set()
+        to_visit = set(argument_addrs)
+        while to_visit:
+            addr = to_visit.pop()
+            if addr in all_refs:
+                continue
+            all_refs.add(addr)
+            node = self._graph.get_node(addr)
+            if node is None or not node.has_formula:
+                leaves.add(addr)
+                continue
+            to_visit.update(self._graph.get_dependencies(addr))
+        return all_refs, leaves
 
 
 def validate_graph_consistency(graph: DependencyGraph) -> None:
@@ -283,12 +355,18 @@ def _add_formula_edge_issues(
     add: Callable[[GraphConsistencyIssue], None],
     *,
     lookup_resolver: LookupIndexResolver,
+    max_range_cells: int = DEFAULT_MAX_RANGE_CELLS,
 ) -> None:
     if node.formula_ast is None:
         return
     host_has_dynamic = _formula_has_dynamic_call(node.formula_ast)
-    expected, allowed_lookup_ranges = _expected_formula_ref_keys(
-        graph, node, key, add, lookup_resolver=lookup_resolver
+    expected = _expected_formula_ref_keys(
+        graph,
+        node,
+        key,
+        add,
+        lookup_resolver=lookup_resolver,
+        max_range_cells=max_range_cells,
     )
     for dest in sorted(expected - deps):
         add(
@@ -302,8 +380,6 @@ def _add_formula_edge_issues(
         )
     for dest in sorted(deps):
         if dest in expected:
-            continue
-        if allowed_lookup_ranges and _key_in_ranges(dest, allowed_lookup_ranges):
             continue
         provenance = graph.get_edge_attrs(key, dest).provenance
         if not _claims_formula_ref(provenance, host_has_dynamic=host_has_dynamic):
@@ -319,25 +395,6 @@ def _add_formula_edge_issues(
         )
 
 
-def _key_in_ranges(key: NodeKey, ranges: list[ExcelRange]) -> bool:
-    """Return True if cell `key` falls inside any rectangle in `ranges`."""
-    try:
-        sheet, a1 = parse_address(key)
-        col_s, row = coordinate_from_string(a1)
-        col = column_index_from_string(col_s)
-        row_i = int(row)
-    except ValueError:
-        return False
-    for rng in ranges:
-        if (
-            rng.sheet == sheet
-            and rng.start_row <= row_i <= rng.end_row
-            and rng.start_col <= col <= rng.end_col
-        ):
-            return True
-    return False
-
-
 def _expected_formula_ref_keys(
     graph: DependencyGraph,
     node: Node,
@@ -345,13 +402,13 @@ def _expected_formula_ref_keys(
     add: Callable[[GraphConsistencyIssue], None],
     *,
     lookup_resolver: LookupIndexResolver,
-) -> tuple[set[NodeKey], list[ExcelRange]]:
+    max_range_cells: int = DEFAULT_MAX_RANGE_CELLS,
+) -> set[NodeKey]:
     ast = node.formula_ast
     if ast is None:
-        return set(), []
+        return set()
     anchor = str(node.address or key)
     expected: set[NodeKey] = set()
-    allowed_lookup_ranges: list[ExcelRange] = []
     for leaf, lookup, criteria_pair in _iter_static_address_leaves(
         ast, anchor=anchor, lookup_resolver=lookup_resolver
     ):
@@ -369,20 +426,20 @@ def _expected_formula_ref_keys(
             continue
         assert leaf is not None
         if lookup is not None:
-            keys, allowed_rng = _lookup_table_keys(
-                graph,
-                leaf,
-                lookup,
-                anchor=anchor,
-                host_key=key,
-                add=add,
+            expected.update(
+                _lookup_table_keys(
+                    graph,
+                    leaf,
+                    lookup,
+                    anchor=anchor,
+                    host_key=key,
+                    add=add,
+                    max_range_cells=max_range_cells,
+                )
             )
-            expected.update(keys)
-            if allowed_rng is not None:
-                allowed_lookup_ranges.append(allowed_rng)
             continue
         expected.update(_keys_for_address_leaf(graph, leaf, anchor=anchor, host_key=key, add=add))
-    return expected, allowed_lookup_ranges
+    return expected
 
 
 @dataclass(frozen=True, slots=True)
@@ -391,7 +448,6 @@ class _LookupSelection:
 
     fn: str
     indices: frozenset[int]
-    dynamic: bool = False
 
 
 _AddressLeaf = CellRefNode | RangeNode | WholeColumnNode | WholeRowNode
@@ -406,13 +462,11 @@ def _lookup_table_keys(
     anchor: str,
     host_key: NodeKey,
     add: Callable[[GraphConsistencyIssue], None],
-) -> tuple[set[NodeKey], ExcelRange | None]:
+    max_range_cells: int = DEFAULT_MAX_RANGE_CELLS,
+) -> set[NodeKey]:
     """Resolve narrowed `HLOOKUP`/`VLOOKUP` table keys directly from geometry (#1027, #1171).
 
-    Never materializes skipped columns or rows. For non-static (`dynamic=True`)
-    indices, returns the required key-line keys and the full table `ExcelRange`
-    so both conservative full-table expansion and `dynamic_refs`/cached
-    narrowing pass consistency checks without false positives.
+    Never materializes skipped columns or rows.
     """
     is_whole_axis = False
     try:
@@ -433,7 +487,7 @@ def _lookup_table_keys(
                             ),
                         )
                     )
-                    return set(), None
+                    return set()
                 c1_s, r1 = coordinate_from_string(start_a1)
                 c2_s, r2 = coordinate_from_string(end_a1)
                 c1, c2 = column_index_from_string(c1_s), column_index_from_string(c2_s)
@@ -461,7 +515,7 @@ def _lookup_table_keys(
                             ),
                         )
                     )
-                    return set(), None
+                    return set()
                 rng = resolve_whole_column_span(sheet, start_letter, end_letter, bounds)
             case WholeRowNode():
                 is_whole_axis = True
@@ -480,10 +534,10 @@ def _lookup_table_keys(
                             ),
                         )
                     )
-                    return set(), None
+                    return set()
                 rng = resolve_whole_row_span(sheet, start_row, end_row, bounds)
             case _:
-                return set(), None
+                return set()
     except ValueError as exc:
         add(
             GraphConsistencyIssue(
@@ -493,14 +547,14 @@ def _lookup_table_keys(
                 message=f"{host_key} formula ref could not be resolved: {exc}",
             )
         )
-        return set(), None
+        return set()
 
     try:
         pairs = expand_lookup_table_lines(
             rng,
             fn=lookup.fn,
             indices=lookup.indices,
-            max_cells=DEFAULT_MAX_RANGE_CELLS,
+            max_cells=max_range_cells,
             enforce_max_cells=not is_whole_axis,
         )
     except ValueError as exc:
@@ -512,10 +566,9 @@ def _lookup_table_keys(
                 message=f"{host_key} range exceeds expansion budget: {exc}",
             )
         )
-        return set(), None
+        return set()
 
-    required = {format_key(sheet, a1) for sheet, a1 in pairs}
-    return required, (rng if lookup.dynamic else None)
+    return {format_key(sheet, a1) for sheet, a1 in pairs}
 
 
 def _lookup_selection(
@@ -524,16 +577,14 @@ def _lookup_selection(
     anchor: str,
     lookup_resolver: LookupIndexResolver,
 ) -> _LookupSelection | None:
-    """Return a `_LookupSelection` for `HLOOKUP`/`VLOOKUP` table arguments."""
+    """Return a `_LookupSelection` when `HLOOKUP`/`VLOOKUP` narrows under the build tiers."""
     name = normalize_excel_function_name(node.name)
     if name not in {"HLOOKUP", "VLOOKUP"} or len(node.args) not in (3, 4):
         return None
-    indices, is_static = lookup_resolver.resolve_static_index_ast(node.args[2], anchor=anchor)
-    if is_static:
-        if indices is None:
-            return None
-        return _LookupSelection(fn=name, indices=indices, dynamic=False)
-    return _LookupSelection(fn=name, indices=frozenset(), dynamic=True)
+    indices = lookup_resolver.resolve_index_ast(node.args[2], anchor=anchor)
+    if indices is None:
+        return None
+    return _LookupSelection(fn=name, indices=indices)
 
 
 def _ast_contains_function_call(node: AstNode) -> bool:

@@ -1223,6 +1223,9 @@ def lookup_table_line_cells(
     and column(s) `index`. Lines are counted from the table origin
     (`origin_col`, `origin_row`, both 1-based). An index past the table keeps
     the key line only, since Excel then returns `#REF!`.
+
+    Prefer `expand_lookup_table_range_ref` / `expand_lookup_table_lines` on hot
+    paths so skipped columns or rows are never materialized.
     """
     horizontal = fn == "HLOOKUP"
     origin = origin_row if horizontal else origin_col
@@ -1238,12 +1241,12 @@ def lookup_table_line_cells(
 
 
 def lookup_table_arg_spans(formula: str) -> dict[tuple[int, int], tuple[str, int]]:
-    """Map `HLOOKUP`/`VLOOKUP` table-argument spans to `(function, index)`.
+    """Map literal-index `HLOOKUP`/`VLOOKUP` table-argument spans to `(function, index)`.
 
-    Only calls whose index argument is a positive numeric literal are
-    included; Excel truncates a fractional index. Such a call reads just the
-    table's key line (first row or column) and line `index`, so extraction
-    can skip the other lines. Nested calls are included.
+    This helper matches bare positive numeric literals only (truncating
+    fractional indices). For non-literal expressions, affine chains, finite
+    branches, `dynamic_refs`, and cached evaluation, use
+    `excel_grapher.grapher.lookup_index.LookupIndexResolver.resolve_table_arg_spans`.
 
     Args:
         formula: Formula text with a leading `=`.
@@ -1989,15 +1992,25 @@ def _split_top_level_args(s: str) -> list[str] | None:
     args: list[str] = []
     depth = 0
     in_str = False
+    in_sq = False
     i = 0
     while i < len(s):
         ch = s[i]
-        if ch == '"':
+        if ch == '"' and not in_sq:
             in_str = not in_str
             buf.append(ch)
             i += 1
             continue
         if in_str:
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = not in_sq
+            buf.append(ch)
+            i += 1
+            continue
+        if in_sq:
             buf.append(ch)
             i += 1
             continue
@@ -2020,7 +2033,7 @@ def _split_top_level_args(s: str) -> list[str] | None:
             continue
         buf.append(ch)
         i += 1
-    if in_str or depth != 0:
+    if in_str or in_sq or depth != 0:
         return None
     args.append("".join(buf).strip())
     return [a for a in args if a != ""]

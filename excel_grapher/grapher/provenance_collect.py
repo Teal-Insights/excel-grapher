@@ -392,8 +392,27 @@ def _flat_provenance_one_string(
         if "LOOKUP(" in masked_dyn.upper():
             resolver = lookup_index_resolver
             if resolver is None:
+                from fastpyxl.worksheet.formula import ArrayFormula
+
+                from excel_grapher.core.address_keys import parse_address
+
+                sheet_names_set = set(wb_formulas.sheetnames)
+
+                def _prov_is_formula_cell(addr: str) -> bool:
+                    try:
+                        sh, cell_a1 = parse_address(addr)
+                    except ValueError:
+                        return False
+                    if sh not in sheet_names_set:
+                        return False
+                    raw = wb_formulas[sh][cell_a1].value
+                    return isinstance(raw, ArrayFormula) or (
+                        isinstance(raw, str) and raw.startswith("=")
+                    )
+
                 resolver = LookupIndexResolver(
                     get_cell_ast=ref_walk.cell_ast if ref_walk is not None else None,
+                    is_formula_cell=_prov_is_formula_cell,
                     dynamic_refs=dynamic_refs,
                     use_cached_dynamic_refs=use_cached_dynamic_refs,
                     resolve_cached_value=resolve_cached_value,

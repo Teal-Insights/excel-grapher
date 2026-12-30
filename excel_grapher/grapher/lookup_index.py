@@ -30,18 +30,19 @@ from __future__ import annotations
 import contextlib
 import math
 import re
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from decimal import ROUND_UP
 from fractions import Fraction
 from itertools import product
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 from fastpyxl.utils.cell import column_index_from_string, coordinate_from_string
 
 from excel_grapher.core.address_keys import format_key, normalize_key, parse_address
 from excel_grapher.core.addressing import EXCEL_MAX_COL, EXCEL_MAX_ROW
 from excel_grapher.core.cell_types import CellType, leaves_missing_cell_type_constraints
-from excel_grapher.core.coercions import try_coerce_string_to_float
+from excel_grapher.core.coercions import to_number, try_coerce_string_to_float
 from excel_grapher.core.excel_function_names import normalize_excel_function_name
 from excel_grapher.core.expr_eval import Unsupported, evaluate_expr
 from excel_grapher.core.formula_ast import (
@@ -67,7 +68,10 @@ from excel_grapher.core.formula_ast import (
 from excel_grapher.core.formula_ast import (
     parse as parse_ast,
 )
-from excel_grapher.core.types import CellValue, XlError
+from excel_grapher.core.grid import Grid
+from excel_grapher.core.lookup_funcs import match_cells
+from excel_grapher.core.math_funcs import _round_decimal, round_number, rounddown_number
+from excel_grapher.core.types import CellValue, FormulaValue, XlError
 
 from .blank_ranges import BlankRangeRect, address_in_blank_ranges
 from .parser import (
@@ -81,7 +85,6 @@ from .parser import (
 )
 
 if TYPE_CHECKING:
-    from .dynamic_ref_walk import DynamicRefWalkContext
     from .dynamic_refs import DynamicRefConfig
     from .type_analysis_cache import TypeAnalysisCache
 
@@ -101,6 +104,38 @@ _POS_SENSITIVE_RE = re.compile(r"\b(?:ROW|COLUMN)\s*\(\s*\)", re.IGNORECASE)
 _ZERO = Fraction(0)
 _ONE = Fraction(1)
 _HUNDRED = Fraction(100)
+
+
+@dataclass(frozen=True, slots=True)
+class LookupIndexContext:
+    """Build-time lookup narrowing configuration stored on `DependencyGraph`.
+
+    Enables `graph_consistency.py` to re-resolve `HLOOKUP`/`VLOOKUP` index
+    arguments using the exact same tiers and expansion budget that
+    `create_dependency_graph` used during extraction.
+    """
+
+    dynamic_refs: DynamicRefConfig | None = None
+    use_cached_dynamic_refs: bool = False
+    blank_rects: tuple[BlankRangeRect, ...] = ()
+    max_range_cells: int = DEFAULT_MAX_RANGE_CELLS
+    cached_formula_values: Mapping[str, object] = field(default_factory=dict)
+
+
+class _LookupRefWalkProtocol(Protocol):
+    """Minimal ref-walk interface shared by `DynamicRefWalkContext` and graph replay."""
+
+    shared_cell_type_cache: dict[str, CellType]
+
+    def cell_formula(self, addr: str) -> str | None: ...
+
+    def cell_ast(self, addr: str) -> AstNode | None: ...
+
+    def refs_in_formula_without_dynamic(self, formula_str: str, sheet_of_cell: str) -> set[str]: ...
+
+    def argument_subgraph_refs(
+        self, argument_addrs: Iterable[str]
+    ) -> tuple[set[str], set[str]]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,26 +290,131 @@ def _collect_direct_cell_refs_for_chain(node: AstNode, *, anchor: str) -> list[s
     return out
 
 
-def _round_half_away_from_zero(value: Fraction, digits: int) -> Fraction:
-    scale = Fraction(10) ** digits if digits >= 0 else Fraction(1, 10 ** (-digits))
-    scaled = value * scale
-    if scaled >= 0:
-        rounded = math.floor(scaled + Fraction(1, 2))
-    else:
-        rounded = -math.floor(-scaled + Fraction(1, 2))
-    return Fraction(rounded) / scale
+def _round_half_away_from_zero(value: Fraction, digits: int) -> Fraction | None:
+    res = round_number(float(value), digits)
+    return None if isinstance(res, XlError) else _number_to_fraction(res)
 
 
-def _round_toward_zero(value: Fraction, digits: int) -> Fraction:
-    scale = Fraction(10) ** digits if digits >= 0 else Fraction(1, 10 ** (-digits))
-    return Fraction(int(value * scale)) / scale
+def _round_toward_zero(value: Fraction, digits: int) -> Fraction | None:
+    res = rounddown_number(float(value), digits)
+    return None if isinstance(res, XlError) else _number_to_fraction(res)
 
 
-def _round_away_from_zero(value: Fraction, digits: int) -> Fraction:
-    scale = Fraction(10) ** digits if digits >= 0 else Fraction(1, 10 ** (-digits))
-    scaled = value * scale
-    rounded = math.ceil(scaled) if scaled >= 0 else -math.ceil(-scaled)
-    return Fraction(rounded) / scale
+def _round_away_from_zero(value: Fraction, digits: int) -> Fraction | None:
+    return _number_to_fraction(_round_decimal(float(value), digits, ROUND_UP))
+
+
+def _cached_eval_match(args: list[CellValue]) -> FormulaValue:
+    if len(args) not in (2, 3):
+        return XlError.VALUE
+    match_type: CellValue = args[2] if len(args) == 3 else 1
+    return match_cells(args[0], args[1], match_type)
+
+
+def _cached_eval_choose(args: list[CellValue]) -> FormulaValue:
+    if len(args) < 2:
+        return XlError.VALUE
+    idx_num = to_number(args[0])
+    if isinstance(idx_num, XlError):
+        return idx_num
+    idx = int(idx_num)
+    if idx < 1 or idx >= len(args):
+        return XlError.VALUE
+    return args[idx]
+
+
+def _cached_eval_iferror(args: list[CellValue]) -> FormulaValue:
+    if len(args) != 2:
+        return XlError.VALUE
+    return args[1] if isinstance(args[0], XlError) else args[0]
+
+
+def _cached_eval_ifna(args: list[CellValue]) -> FormulaValue:
+    if len(args) != 2:
+        return XlError.VALUE
+    return args[1] if args[0] is XlError.NA else args[0]
+
+
+def _cached_eval_int(args: list[CellValue]) -> FormulaValue:
+    if len(args) != 1:
+        return XlError.VALUE
+    n = to_number(args[0])
+    return n if isinstance(n, XlError) else float(math.floor(n))
+
+
+def _cached_eval_trunc(args: list[CellValue]) -> FormulaValue:
+    if len(args) not in (1, 2):
+        return XlError.VALUE
+    digits: CellValue = args[1] if len(args) == 2 else 0
+    return rounddown_number(args[0], digits)
+
+
+def _cached_eval_round(args: list[CellValue]) -> FormulaValue:
+    if len(args) != 2:
+        return XlError.VALUE
+    return round_number(args[0], args[1])
+
+
+def _cached_eval_rounddown(args: list[CellValue]) -> FormulaValue:
+    if len(args) != 2:
+        return XlError.VALUE
+    return rounddown_number(args[0], args[1])
+
+
+def _cached_eval_roundup(args: list[CellValue]) -> FormulaValue:
+    if len(args) != 2:
+        return XlError.VALUE
+    n = to_number(args[0])
+    if isinstance(n, XlError):
+        return n
+    d = to_number(args[1])
+    if isinstance(d, XlError):
+        return d
+    return _round_decimal(n, int(d), ROUND_UP)
+
+
+def _cached_eval_mod(args: list[CellValue]) -> FormulaValue:
+    if len(args) != 2:
+        return XlError.VALUE
+    a = to_number(args[0])
+    if isinstance(a, XlError):
+        return a
+    b = to_number(args[1])
+    if isinstance(b, XlError):
+        return b
+    if b == 0:
+        return XlError.DIV
+    return a - b * math.floor(a / b)
+
+
+def _cached_eval_rows(args: list[CellValue]) -> FormulaValue:
+    if len(args) != 1:
+        return XlError.VALUE
+    grid = Grid.wrap(args[0])
+    return 1 if grid is None else grid.nrows
+
+
+def _cached_eval_columns(args: list[CellValue]) -> FormulaValue:
+    if len(args) != 1:
+        return XlError.VALUE
+    grid = Grid.wrap(args[0])
+    return 1 if grid is None else grid.ncols
+
+
+_CACHED_EVAL_FUNCTIONS: dict[str, Callable[[list[CellValue]], FormulaValue]] = {
+    "MATCH": _cached_eval_match,
+    "CHOOSE": _cached_eval_choose,
+    "IFERROR": _cached_eval_iferror,
+    "IFNA": _cached_eval_ifna,
+    "INT": _cached_eval_int,
+    "TRUNC": _cached_eval_trunc,
+    "ROUND": _cached_eval_round,
+    "ROUNDDOWN": _cached_eval_rounddown,
+    "ROUNDUP": _cached_eval_roundup,
+    "MOD": _cached_eval_mod,
+    "ROWS": _cached_eval_rows,
+    "COLUMNS": _cached_eval_columns,
+}
 
 
 def _combine_binary(
@@ -431,7 +571,7 @@ class LookupIndexResolver:
         dynamic_refs: DynamicRefConfig | None = None,
         use_cached_dynamic_refs: bool = False,
         resolve_cached_value: Callable[[str, str], object | None] | None = None,
-        ref_walk: DynamicRefWalkContext | None = None,
+        ref_walk: _LookupRefWalkProtocol | None = None,
         normalizer: FormulaNormalizer | None = None,
         named_ranges: Mapping[str, tuple[str, str]] | None = None,
         named_range_ranges: Mapping[str, tuple[str, str, str]] | None = None,
@@ -461,6 +601,9 @@ class LookupIndexResolver:
         self._visiting: set[str] = set()
         # Memoized resolved positive index sets by (index_text, sheet, pos_key).
         self._expr_cache: dict[tuple[str, str, str], frozenset[int] | None] = {}
+        # Non-None cached formula values observed during Tier C resolution so
+        # graph_consistency can replay Tier C even when load_values=False.
+        self.cached_formula_values: dict[str, object] = {}
 
     def resolve_table_arg_spans(
         self,
@@ -996,7 +1139,10 @@ class LookupIndexResolver:
                 di = int(d)
                 if abs(di) > 15:
                     return None
-                out.add(_AffineExpr.constant(_round_toward_zero(v, di)))
+                rt = _round_toward_zero(v, di)
+                if rt is None:
+                    return None
+                out.add(_AffineExpr.constant(rt))
         elif name in {"ROUND", "ROUNDDOWN", "ROUNDUP"}:
             if len(arg_vals) != 2:
                 return None
@@ -1010,6 +1156,8 @@ class LookupIndexResolver:
                     r = _round_toward_zero(v, di)
                 else:
                     r = _round_away_from_zero(v, di)
+                if r is None:
+                    return None
                 out.add(_AffineExpr.constant(r))
         elif name == "MOD":
             if len(arg_vals) != 2:
@@ -1182,10 +1330,13 @@ class LookupIndexResolver:
             return None
         raw = self._resolve_cached_value(sheet, a1)
         if raw is None:
-            # Missing cache on a formula cell is unknown; empty leaf cell is 0.
-            if self._is_formula_cell is not None and self._is_formula_cell(addr):
+            # Fail closed if we cannot confirm `addr` is a non-formula leaf:
+            # a missing formula cache must never be silently coerced to 0.
+            if self._is_formula_cell is None or self._is_formula_cell(addr):
                 return None
             return _ZERO
+        if self._is_formula_cell is not None and self._is_formula_cell(addr):
+            self.cached_formula_values[addr] = raw
         if isinstance(raw, str):
             num = try_coerce_string_to_float(raw)
             return _number_to_fraction(num) if num is not None else None
@@ -1222,6 +1373,7 @@ class LookupIndexResolver:
         assert self._resolve_cached_value is not None
         resolve_cached = self._resolve_cached_value
         is_formula = self._is_formula_cell
+        cached_formula_values = self.cached_formula_values
         try:
             _sheet, a1 = parse_address(anchor)
             col_s, row = coordinate_from_string(a1)
@@ -1236,13 +1388,18 @@ class LookupIndexResolver:
             nonlocal missing_cache
             sh, cell_a1 = parse_address(addr)
             val = resolve_cached(sh, cell_a1)
-            if val is None and is_formula is not None and is_formula(normalize_key(addr)):
-                missing_cache = True
+            norm = normalize_key(addr)
+            if val is None:
+                if is_formula is None or is_formula(norm):
+                    missing_cache = True
+            elif is_formula is not None and is_formula(norm):
+                cached_formula_values[norm] = val
             return cast(CellValue, val)
 
         result = evaluate_expr(
             bound_ast,
             get_cell_value=_get_val,
+            functions=_CACHED_EVAL_FUNCTIONS,
             max_depth=16,
             context=ctx,
         )

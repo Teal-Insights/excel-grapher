@@ -84,7 +84,7 @@ from .guard import (
     or_guard,
 )
 from .guard import CellRef as GuardCellRef
-from .lookup_index import LookupIndexResolver
+from .lookup_index import LookupIndexContext, LookupIndexResolver
 from .node import Node
 from .parser import (
     DEFAULT_MAX_RANGE_CELLS,
@@ -2092,6 +2092,13 @@ def create_dependency_graph(
     graph.named_ranges = dict(named_ranges)
     graph.named_range_ranges = dict(named_range_ranges)
     graph.sheet_bounds = dict(sheet_bounds)
+    graph.lookup_index_context = LookupIndexContext(
+        dynamic_refs=dynamic_refs,
+        use_cached_dynamic_refs=use_cached_dynamic_refs,
+        blank_rects=tuple(blank_rects),
+        max_range_cells=max_range_cells,
+        cached_formula_values=dict(lookup_index_resolver.cached_formula_values),
+    )
     graph.extracted_keys = frozenset(graph._nodes)
     if warm_ast_cache or warm_formula_shapes:
         from .formula_shapes import warm_formula_shapes as intern_graph_formula_shapes
