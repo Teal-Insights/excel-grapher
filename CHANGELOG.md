@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.9.0 (2026-12-30)
+
+### Bug Fixes
+
+- **grapher,evaluator**: Harden edgeless validation, leaf parity, cache versions, and docs
+  ([#1177](https://github.com/Teal-Insights/excel-grapher/pull/1177),
+  [`2848bf8`](https://github.com/Teal-Insights/excel-grapher/commit/2848bf81191f794da11cf55de875c0413b2d95ef))
+
+### Features
+
+- **grapher**: Support edge-less node collection mode for lazy evaluation
+  ([#1177](https://github.com/Teal-Insights/excel-grapher/pull/1177),
+  [`2848bf8`](https://github.com/Teal-Insights/excel-grapher/commit/2848bf81191f794da11cf55de875c0413b2d95ef))
+
+
 ## v25.8.0 (2026-12-30)
 
 ### Bug Fixes

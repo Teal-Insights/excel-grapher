@@ -1,6 +1,6 @@
 [project]
 name = "excel-grapher"
-version = "25.8.0"
+version = "25.9.0"
 
 description = "Build and analyze dependency graphs from Excel workbooks"
 readme = "README.md"
