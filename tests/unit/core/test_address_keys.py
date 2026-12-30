@@ -274,3 +274,114 @@ def test_sort_sheet_a1_pairs_does_not_reuse_stale_identity_cache() -> None:
     pairs = [("B", "A1"), ("A", "A1")]
     assert sort_sheet_a1_pairs(pairs, sheet_order=["A", "B"]) == [("A", "A1"), ("B", "A1")]
     assert sort_sheet_a1_pairs(pairs, sheet_order=["B", "A"]) == [("B", "A1"), ("A", "A1")]
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "'New_Debt (Original Currency)'!F24",
+        "'New_Debt (Domestic Currency)'!F24",
+        "'Macro and Market Data'!D158",
+        "'My-Sheet'!A1",
+        "'It''s Data'!A1",
+        "'O''Neil'!Z99",
+        "''''!A1",
+        "'a'''!A1",
+        "'a b'''!A1",
+        "'A:B C'!XFD1048576",
+        "'A,B C'!AA10",
+        "'A!B C'!B2",
+    ],
+)
+def test_normalize_key_quoted_canonical_hits_fast_path(
+    key: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Already-canonical quoted single cells must return via fast path without full parse."""
+    from excel_grapher.core import address_keys as address_keys_mod
+
+    def _fail(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError(f"Expected fast path for {key!r}, but slow path was called")
+
+    monkeypatch.setattr(address_keys_mod, "parse_node_key", _fail)
+    monkeypatch.setattr(address_keys_mod, "split_address_on_colon", _fail)
+    monkeypatch.setattr(address_keys_mod, "_split_top_level_comma", _fail)
+    monkeypatch.setattr(address_keys_mod, "parse_address", _fail)
+
+    assert normalize_key(key) == key
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        # Over-quoted sheets that do not need quoting must still drop quotes
+        ("'Sheet1'!A1", "Sheet1!A1"),
+        ("'Sheet_1'!B2", "Sheet_1!B2"),
+        ("'Sheet(1)'!C3", "Sheet(1)!C3"),
+        ("'A:B'!C1", "A:B!C1"),
+        # Escaped quotes preserved
+        ("'It''s Data'!A1", "'It''s Data'!A1"),
+        ("'O''Neil'!$b$02", "'O''Neil'!B2"),
+        # Dollar markers, lowercase columns, leading-zero rows, surrounding whitespace
+        ("'My Sheet'!$F$24", "'My Sheet'!F24"),
+        ("'My Sheet'!$F24", "'My Sheet'!F24"),
+        ("'My Sheet'!F$24", "'My Sheet'!F24"),
+        ("'My Sheet'!f24", "'My Sheet'!F24"),
+        ("'My Sheet'!F024", "'My Sheet'!F24"),
+        (" 'My Sheet'!F24 ", "'My Sheet'!F24"),
+        ("'My Sheet'!F24\n", "'My Sheet'!F24"),
+        # Ranges and 1x1 range collapse
+        ("'My Sheet'!A1:B2", "'My Sheet'!A1:B2"),
+        ("'My Sheet'!B2:A1", "'My Sheet'!A1:B2"),
+        ("'My Sheet'!A1:A1", "'My Sheet'!A1"),
+        ("'My Sheet'!A1:'My Sheet'!B2", "'My Sheet'!A1:B2"),
+        ("'It''s Data'!$B$2:$A$1", "'It''s Data'!A1:B2"),
+        ("'My Sheet'!$A:$C", "'My Sheet'!A:C"),
+        ("'My Sheet'!$1:$5", "'My Sheet'!1:5"),
+        # Unions
+        ("'My Sheet'!B2,A1", "'My Sheet'!A1,B2"),
+        ("'My Sheet'!A1,'Other Sheet'!B2", "'My Sheet'!A1,'Other Sheet'!B2"),
+        ("'O''Neil'!C3,'O''Neil'!A1", "'O''Neil'!A1,C3"),
+        # Degenerate row-0 / empty quoted sheet fall through to slow path
+        ("'My Sheet'!A0", "'My Sheet'!A0"),
+        ("''!A1", "!A1"),
+    ],
+)
+def test_normalize_key_quoted_preserves_exact_canonicalization(raw: str, expected: str) -> None:
+    assert normalize_key(raw) == expected
+
+
+@pytest.mark.parametrize("raw", ["'It's Data'!A1", "'a''''!A1"])
+def test_normalize_key_rejects_malformed_quotes_in_quoted_sheet(raw: str) -> None:
+    with pytest.raises(ValueError, match="Invalid address format"):
+        normalize_key(raw)
+
+
+def test_normalize_key_quoted_performance_matches_unquoted() -> None:
+    """Quoted canonical single-cell keys must be in the same performance tier as unquoted keys."""
+    import time
+
+    unquoted = "Debt!F24"
+    quoted = "'New_Debt (Original Currency)'!F24"
+    iterations = 20_000
+
+    # Warm up
+    for _ in range(200):
+        normalize_key(unquoted)
+        normalize_key(quoted)
+
+    t0 = time.perf_counter()
+    for _ in range(iterations):
+        normalize_key(unquoted)
+    unquoted_s = time.perf_counter() - t0
+
+    t1 = time.perf_counter()
+    for _ in range(iterations):
+        normalize_key(quoted)
+    quoted_s = time.perf_counter() - t1
+
+    # Before the quoted fast path, quoted is ~50x slower than unquoted.
+    # Allow a generous 5x ceiling to avoid CI noise while catching regressions.
+    assert quoted_s <= max(unquoted_s * 5.0, unquoted_s + 0.02), (
+        f"Expected quoted normalize_key ({quoted_s:.4f}s) to be comparable to "
+        f"unquoted ({unquoted_s:.4f}s); ratio={quoted_s / max(unquoted_s, 1e-9):.1f}x"
+    )
