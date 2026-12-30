@@ -168,8 +168,10 @@ def _replace_outgoing(
     host: NodeKey,
     edges: tuple[tuple[NodeKey, GuardExpr | None, EdgeProvenance | None], ...],
 ) -> None:
-    for dep in list(graph.get_dependencies(host)):
+    for dep in list(graph.get_direct_dependencies(host)):
         graph._remove_edge(host, dep)
+    for rk in list(graph.get_range_dependencies(host)):
+        graph._remove_range_edge(host, rk)
     for dep_key, guard, provenance in edges:
         graph.add_edge(host, dep_key, guard=guard, provenance=provenance)
 

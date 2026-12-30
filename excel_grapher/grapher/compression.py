@@ -74,6 +74,16 @@ def _identity_ref_address(node: object) -> str | None:
     return _singleton_cell_ref_address(nf)
 
 
+def candidate_blocked_by_range_membership(graph: DependencyGraph, key: NodeKey) -> bool:
+    """Return True when `key` is covered by a stored range and must not be removed."""
+    return bool(graph.ranges_containing(key))
+
+
+def node_has_outgoing_range_edges(graph: DependencyGraph, key: NodeKey) -> bool:
+    """Return True when `key` has any stored outgoing static range edges."""
+    return bool(graph.get_range_dependencies(key))
+
+
 def is_identity_transit(graph: DependencyGraph, transit_key: NodeKey) -> NodeKey | None:
     """Return the sole dependency key for an identity transit node.
 
@@ -83,11 +93,13 @@ def is_identity_transit(graph: DependencyGraph, transit_key: NodeKey) -> NodeKey
     node = graph.get_node(transit_key)
     if node is None or node.is_leaf or not node.has_formula:
         return None
-    deps = graph.get_dependencies(transit_key)
+    if node_has_outgoing_range_edges(graph, transit_key):
+        return None
+    deps = graph.get_direct_dependencies(transit_key)
     if len(deps) != 1:
         return None
     r_key = next(iter(deps))
-    if graph.is_guarded(transit_key, r_key):
+    if graph.get_direct_edge_attrs(transit_key, r_key).guard is not None:
         return None
     addr = _identity_ref_address(node)
     if addr is None:
@@ -186,24 +198,26 @@ def _structural_inline_candidate(
     transit_key: NodeKey,
 ) -> NodeKey | None:
     """Return the sole dependent when `transit_key` is structurally inlinable."""
+    if candidate_blocked_by_range_membership(graph, transit_key):
+        return None
     if is_identity_transit(graph, transit_key) is not None:
         return None
     t_node = graph.get_node(transit_key)
     if t_node is None or t_node.is_leaf or not t_node.has_formula:
         return None
-    dependents = graph.get_dependents(transit_key)
+    dependents = graph.get_direct_dependents(transit_key)
     if len(dependents) != 1:
         return None
     dependent = next(iter(dependents))
     if graph._is_dependency_reachable(transit_key, dependent):
         return None
-    if graph.is_guarded(dependent, transit_key):
+    if graph.get_direct_edge_attrs(dependent, transit_key).guard is not None:
         return None
     if not node_body_substitutable(graph, transit_key):
         return None
     if not dependent_context_substitutable(graph, dependent, replacing=transit_key):
         return None
-    prov = graph.get_edge_attrs(dependent, transit_key).provenance
+    prov = graph.get_direct_edge_attrs(dependent, transit_key).provenance
     if prov is not None and len(prov.direct_sites_normalized) != 1:
         return None
     return dependent
@@ -213,16 +227,18 @@ def require_compression_provenance(graph: DependencyGraph) -> None:
     """Raise when compression candidates exist but edge provenance is missing."""
     missing: list[tuple[str, str]] = []
     for transit_key in graph:
+        if candidate_blocked_by_range_membership(graph, transit_key):
+            continue
         replacement = is_identity_transit(graph, transit_key)
         if replacement is not None:
-            for dependent in graph.get_dependents(transit_key):
-                if graph.get_edge_attrs(dependent, transit_key).provenance is None:
+            for dependent in graph.get_direct_dependents(transit_key):
+                if graph.get_direct_edge_attrs(dependent, transit_key).provenance is None:
                     missing.append((dependent, transit_key))
             continue
         dependent = _structural_inline_candidate(graph, transit_key)
         if (
             dependent is not None
-            and graph.get_edge_attrs(dependent, transit_key).provenance is None
+            and graph.get_direct_edge_attrs(dependent, transit_key).provenance is None
         ):
             missing.append((dependent, transit_key))
     if missing:
@@ -403,13 +419,16 @@ def node_body_substitutable(graph: DependencyGraph, key: NodeKey) -> bool:
 
     Outgoing edge guards are allowed: structural inline pastes the formula text
     (so embedded conditionals remain) and transfers those guards onto the
-    dependent. Provenance must still be compression-safe.
+    dependent. Provenance must still be compression-safe, and nodes with
+    outgoing static range edges remain conservatively excluded.
     """
     node = graph.get_node(key)
     if node is None or node.is_leaf or not node.has_formula:
         return False
-    for dep in graph.get_dependencies(key):
-        attrs = graph.get_edge_attrs(key, dep)
+    if node_has_outgoing_range_edges(graph, key):
+        return False
+    for dep in graph.get_direct_dependencies(key):
+        attrs = graph.get_direct_edge_attrs(key, dep)
         if not compression_safe_provenance(attrs.provenance):
             return False
     return True
@@ -422,12 +441,14 @@ def dependent_context_substitutable(
     replacing: NodeKey,
 ) -> bool:
     """Return whether `dependent` can be rewritten after inlining `replacing`."""
-    for dep in graph.get_dependencies(dependent):
+    if node_has_outgoing_range_edges(graph, dependent):
+        return False
+    for dep in graph.get_direct_dependencies(dependent):
         if dep == replacing:
             continue
-        if graph.is_guarded(dependent, dep):
+        attrs = graph.get_direct_edge_attrs(dependent, dep)
+        if attrs.guard is not None:
             return False
-        attrs = graph.get_edge_attrs(dependent, dep)
         if not compression_safe_provenance(attrs.provenance):
             return False
     return True

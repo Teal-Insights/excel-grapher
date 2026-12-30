@@ -15,10 +15,11 @@ from excel_grapher.core.formula_ast_json import ast_from_json, ast_to_json
 
 from .dependency_provenance import DependencyCause, EdgeProvenance
 from .graph import DependencyGraph
-from .guard import And, Arith, CellRef, Compare, GuardExpr, Neg, Not, Or, intern_guard
+from .guard import And, Arith, CellRef, Compare, GuardExpr, Neg, Not, Or, RangeRef, intern_guard
 from .guard import Literal as GuardLiteral
 from .node import Node, NodeKey
 
+# 15: persist compact range edges in `range_edges` alongside direct `edges`.
 # 14: persist `edges_materialized`, `sheet_order`, and `sheet_bounds`.
 # 13: persist tri-state `data_validations` (`null` vs list) and drop `validations_extracted`.
 # 12: persist extracted worksheet data validations (`data_validations`).
@@ -26,7 +27,7 @@ from .node import Node, NodeKey
 # 9: persist `is_array_formula` / `array_formula_ref` for CSE and spill write-back.
 # 8: drop stored `normalized_formula`; strings are derived via `render_formula`.
 # 7: interned `formula_asts` pool as encoded trees; nodes store `formula_ast_id`.
-GRAPH_CACHE_SCHEMA_VERSION = 14
+GRAPH_CACHE_SCHEMA_VERSION = 15
 
 
 class GraphCacheMeta(TypedDict):
@@ -254,6 +255,8 @@ def _guard_to_json(g: GuardExpr | None) -> object:
         return None
     if isinstance(g, CellRef):
         return {"type": "cell", "key": g.key}
+    if isinstance(g, RangeRef):
+        return {"type": "range", "key": g.key}
     if isinstance(g, GuardLiteral):
         return {"type": "lit", "value": _value_to_json(g.value)}
     if isinstance(g, Compare):
@@ -293,6 +296,11 @@ def _guard_from_json(v: object) -> GuardExpr | None:
         if not isinstance(key, str):
             raise TypeError("cell guard key must be str")
         return intern_guard(CellRef(key=cast(NodeKey, key)))
+    if typ == "range":
+        key = d.get("key")
+        if not isinstance(key, str):
+            raise TypeError("range guard key must be str")
+        return intern_guard(RangeRef(key=cast(NodeKey, key)))
     if typ == "lit":
         return intern_guard(GuardLiteral(value=_value_from_json(d.get("value"))))
     if typ in ("cmp", "arith"):
@@ -646,25 +654,38 @@ def dependency_graph_to_json(graph: DependencyGraph) -> dict[str, Any]:
         nodes.append(payload)
 
     edges: list[dict[str, Any]] = []
+    range_edges: list[dict[str, Any]] = []
     if graph.edges_materialized:
-        for from_key in graph:
-            for to_key in graph.get_dependencies(from_key):
-                edge = graph.get_edge_attrs(from_key, to_key)
-                attrs: dict[str, Any] = {}
-                if edge.provenance is not None:
-                    attrs["provenance"] = _edge_provenance_to_json(edge.provenance)
-                edges.append(
-                    {
-                        "from": from_key,
-                        "to": to_key,
-                        "guard": _guard_to_json(edge.guard),
-                        "attrs": attrs,
-                    }
-                )
+        for from_key, to_key, edge in graph.iter_direct_edges():
+            attrs: dict[str, Any] = {}
+            if edge.provenance is not None:
+                attrs["provenance"] = _edge_provenance_to_json(edge.provenance)
+            edges.append(
+                {
+                    "from": from_key,
+                    "to": to_key,
+                    "guard": _guard_to_json(edge.guard),
+                    "attrs": attrs,
+                }
+            )
+
+        for from_key, range_key, edge in graph.iter_range_edges():
+            attrs = {}
+            if edge.provenance is not None:
+                attrs["provenance"] = _edge_provenance_to_json(edge.provenance)
+            range_edges.append(
+                {
+                    "from": from_key,
+                    "to": str(range_key),
+                    "guard": _guard_to_json(edge.guard),
+                    "attrs": attrs,
+                }
+            )
 
     result: dict[str, Any] = {
         "nodes": nodes,
         "edges": edges,
+        "range_edges": range_edges,
         "leaf_classification": graph.leaf_classification,
         "extracted_keys": (
             sorted(graph.extracted_keys) if graph.extracted_keys is not None else None
@@ -695,9 +716,12 @@ def dependency_graph_from_json(payload: dict[str, Any]) -> DependencyGraph:
     """
     nodes_v = payload["nodes"]
     edges_v = payload["edges"]
+    range_edges_v = payload.get("range_edges")
     leaf_cls = payload.get("leaf_classification")
     if not isinstance(nodes_v, list) or not isinstance(edges_v, list):
         raise TypeError("graph nodes/edges must be lists")
+    if range_edges_v is not None and not isinstance(range_edges_v, list):
+        raise TypeError("graph range_edges must be a list")
 
     edges_materialized = payload.get("edges_materialized", True)
     if not isinstance(edges_materialized, bool):
@@ -807,6 +831,23 @@ def dependency_graph_from_json(payload: dict[str, Any]) -> DependencyGraph:
             if "provenance" in attrs:
                 provenance = _edge_provenance_from_json(attrs["provenance"])
             g.add_edge(from_key, to_key, guard=guard, provenance=provenance)
+
+        if range_edges_v:
+            for re_item in range_edges_v:
+                if not isinstance(re_item, dict):
+                    raise TypeError("range_edge must be dict")
+                from_key = cast(NodeKey, re_item["from"])
+                to_range = re_item["to"]
+                if not isinstance(to_range, str):
+                    raise TypeError("range_edge 'to' must be str")
+                guard = _guard_from_json(re_item.get("guard"))
+                attrs = re_item.get("attrs", {})
+                if not isinstance(attrs, dict):
+                    raise TypeError("range_edge attrs must be dict")
+                provenance = None
+                if "provenance" in attrs:
+                    provenance = _edge_provenance_from_json(attrs["provenance"])
+                g.add_range_edge(from_key, to_range, guard=guard, provenance=provenance)
 
         g.rebuild_adjacency()
     handle_payload = payload.get("domains_handle")

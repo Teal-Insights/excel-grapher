@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from excel_grapher.core.address_keys import normalize_key
+from excel_grapher.core.address_keys import RangeKey, normalize_key
 from excel_grapher.core.cell_types import CellTypeEnv
 from excel_grapher.grapher.compression import (
     FormulaRewrite,
@@ -34,7 +34,13 @@ from excel_grapher.grapher.compression import (
     OptimalCompressionRecord,
     ProjectedNodeSnapshot,
 )
-from excel_grapher.grapher.graph import CycleError, CycleReport, DependencyGraph, NodeKey
+from excel_grapher.grapher.graph import (
+    CycleError,
+    CycleReport,
+    DependencyGraph,
+    EdgeAttrs,
+    NodeKey,
+)
 from excel_grapher.grapher.guard import GuardExpr
 from excel_grapher.grapher.node import NodeView
 
@@ -549,13 +555,58 @@ class ProjectionResult:
     def get_dependents(self, address: NodeKey) -> frozenset[NodeKey]:
         return self.projected_graph.get_dependents(address)
 
+    def get_direct_dependencies(self, address: NodeKey) -> frozenset[NodeKey]:
+        return self.projected_graph.get_direct_dependencies(address)
+
+    def get_direct_dependents(self, address: NodeKey) -> frozenset[NodeKey]:
+        return self.projected_graph.get_direct_dependents(address)
+
+    def get_direct_edge_attrs(self, from_key: NodeKey, to_key: NodeKey) -> EdgeAttrs:
+        return self.projected_graph.get_direct_edge_attrs(from_key, to_key)
+
+    def get_range_dependencies(self, address: NodeKey) -> frozenset[RangeKey]:
+        return self.projected_graph.get_range_dependencies(address)
+
+    def get_range_dependents(self, range_key: RangeKey | str) -> frozenset[NodeKey]:
+        return self.projected_graph.get_range_dependents(range_key)
+
+    def get_range_edge_attrs(self, from_key: NodeKey, range_key: RangeKey | str) -> EdgeAttrs:
+        return self.projected_graph.get_range_edge_attrs(from_key, range_key)
+
+    def iter_direct_edges(self) -> Iterator[tuple[NodeKey, NodeKey, EdgeAttrs]]:
+        return self.projected_graph.iter_direct_edges()
+
+    def iter_range_edges(self) -> Iterator[tuple[NodeKey, RangeKey, EdgeAttrs]]:
+        return self.projected_graph.iter_range_edges()
+
+    def iter_ranges(self) -> Iterator[RangeKey]:
+        return self.projected_graph.iter_ranges()
+
+    def range_members(self, range_key: RangeKey | str) -> frozenset[NodeKey]:
+        return self.projected_graph.range_members(range_key)
+
+    def ranges_containing(self, address: NodeKey) -> frozenset[RangeKey]:
+        return self.projected_graph.ranges_containing(address)
+
+    def direct_edge_count(self) -> int:
+        return self.projected_graph.direct_edge_count()
+
+    def range_edge_count(self) -> int:
+        return self.projected_graph.range_edge_count()
+
+    def range_count(self) -> int:
+        return self.projected_graph.range_count()
+
+    def expanded_edge_count(self) -> int:
+        return self.projected_graph.expanded_edge_count()
+
     def resolve_endpoint(self, address: NodeKey) -> NodeKey | None:
         return self.projected_graph.resolve_endpoint(address)
 
     def get_dependency_nodes(self, address: NodeKey) -> frozenset[NodeKey]:
         return self.projected_graph.get_dependency_nodes(address)
 
-    def get_edge_attrs(self, from_key: NodeKey, to_key: NodeKey):
+    def get_edge_attrs(self, from_key: NodeKey, to_key: NodeKey) -> EdgeAttrs:
         return self.projected_graph.get_edge_attrs(from_key, to_key)
 
     def get_edge_guard(self, from_key: NodeKey, to_key: NodeKey) -> GuardExpr | None:

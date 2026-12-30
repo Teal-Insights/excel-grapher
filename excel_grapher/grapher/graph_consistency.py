@@ -155,7 +155,7 @@ def collect_graph_consistency_issues(
             sources.update(dests)
     for src in sources:
         src_missing = src not in nodes
-        for dst in graph._iter_dep_keys(src):
+        for dst in graph._iter_direct_dep_keys(src):
             if src_missing:
                 add(
                     GraphConsistencyIssue(
@@ -175,11 +175,24 @@ def collect_graph_consistency_issues(
                     )
                 )
 
+    if graph._staging and graph._range_edges:
+        for src, rks in graph._range_edges.items():
+            if src not in nodes:
+                for rk in rks:
+                    add(
+                        GraphConsistencyIssue(
+                            kind=GraphConsistencyKind.edge_from_missing_node,
+                            from_key=src,
+                            to_key=rk,
+                            message=f"edge from missing node {src} to {rk}",
+                        )
+                    )
+
     reverse_dests: set[NodeKey] = set(nodes)
     if graph._staging:
         reverse_dests.update(graph._reverse_edges)
     for dst in reverse_dests:
-        for src in graph._iter_dependent_keys(dst):
+        for src in graph._iter_direct_dependent_keys(dst):
             if graph._has_stored_edge(src, dst):
                 continue
             if src not in nodes:

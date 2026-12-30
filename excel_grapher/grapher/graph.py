@@ -22,26 +22,47 @@ if TYPE_CHECKING:
 
 from excel_grapher.core.address_keys import (
     CellKey,
+    RangeKey,
     normalize_key,
+    parse_address,
     parse_node_key,
     sort_node_keys,
 )
 from excel_grapher.core.cell_types import CellTypeEnv
 from excel_grapher.core.formula_ast import (
     AstNode,
+    BinaryOpNode,
+    FunctionCallNode,
+    RangeNode,
+    UnaryOpNode,
     bind_axes,
     parse_formula_text,
     parse_preserving_axes_optional,
     rebase_relative_axes,
     replace_resolved_cell_ref,
+    resolve_cell_ref,
     retarget_resolved_refs,
     unparse_normalized_formula,
 )
 from excel_grapher.core.formula_shape import FormulaShapeTable
+from excel_grapher.core.types import ExcelRange
 
-from .csr_adjacency import CsrCscArrays, build_csr_csc
+from .csr_adjacency import (
+    CsrCscArrays,
+    RangeCsrCscArrays,
+    build_csr_csc,
+    build_range_csr_csc,
+    empty_range_csr_csc,
+)
 from .dependency_provenance import DependencyCause, EdgeProvenance, merge_edge_provenance
-from .edge_meta import EdgeMetaArrays, EdgeMetaLookup, pack_edge_meta_ids
+from .edge_meta import (
+    DirectAndRangeMetaArrays,
+    EdgeMetaArrays,
+    EdgeMetaLookup,
+    RangeEdgeMetaLookup,
+    pack_direct_and_range_meta_ids,
+    pack_edge_meta_ids,
+)
 from .graph_pickle import dumps_graph_blob, loads_graph_blob
 from .guard import (
     And,
@@ -53,14 +74,22 @@ from .guard import (
     Neg,
     Not,
     Or,
+    RangeRef,
     guard_cell_keys,
     intern_guard,
     or_guard,
     rewrite_guard_aliases,
     rewrite_guard_keys,
 )
+from .guard import Literal as GuardLiteral
 from .may_cycle import GuardConeAbstraction, identity_alias_map
 from .node import Node, NodeKey, NodeView, copy_node, node_to_view
+from .range_index import (
+    RangeSpatialIndex,
+    parse_cell_key_coords,
+    parse_range_key_rect,
+    range_key_to_rect,
+)
 
 # Sentinel so `set_node_ast(..., formula=None)` can clear the raw audit string
 # while omitting `formula=` keeps the existing workbook formula.
@@ -69,6 +98,7 @@ _FORMULA_UNSET = object()
 NodeHook = Callable[[NodeKey, Node], None]
 
 EdgeKey = tuple[NodeKey, NodeKey]
+RangeEdgeKey = tuple[NodeKey, RangeKey]
 
 
 def _empty_uint32() -> array.array[int]:
@@ -101,6 +131,55 @@ def _discard_adjacency(
     neighbors.discard(neighbor)
     if not neighbors:
         del adjacency[key]
+
+
+def _discard_key_set(adjacency: dict[Any, set[Any]], key: Any, neighbor: Any) -> None:
+    """Remove `neighbor` from `key`'s set; drop the key when the set is empty."""
+    neighbors = adjacency.get(key)
+    if neighbors is None:
+        return
+    neighbors.discard(neighbor)
+    if not neighbors:
+        del adjacency[key]
+
+
+def _normalize_range_key_or_none(range_key: RangeKey | str) -> RangeKey | None:
+    """Canonicalize `range_key` to a `RangeKey`, or return `None` if not a range."""
+    try:
+        parsed = parse_node_key(range_key)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, RangeKey) else None
+
+
+def _guard_has_range_ref_covering_key(expr: GuardExpr, key: NodeKey) -> bool:
+    """Return whether `expr` contains a `RangeRef` whose rectangle covers `key`."""
+    coords = parse_cell_key_coords(key)
+    if coords is None:
+        return False
+    sheet, row, col = coords
+    stack: list[GuardExpr] = [expr]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, RangeRef):
+            try:
+                _parsed, rect = parse_range_key_rect(cur.key)
+            except ValueError:
+                return True
+            if (
+                rect.sheet == sheet
+                and rect.start_row <= row <= rect.end_row
+                and rect.start_col <= col <= rect.end_col
+            ):
+                return True
+        elif isinstance(cur, (Compare, Arith)):
+            stack.append(cur.left)
+            stack.append(cur.right)
+        elif isinstance(cur, (Not, Neg)):
+            stack.append(cur.operand)
+        elif isinstance(cur, (And, Or)):
+            stack.extend(cur.operands)
+    return False
 
 
 def _or_merge_optional_guards(parts: list[GuardExpr | None]) -> GuardExpr | None:
@@ -205,6 +284,36 @@ class GraphReadView(Protocol):
 
     def get_dependents(self, address: NodeKey) -> frozenset[NodeKey]: ...
 
+    def get_direct_dependencies(self, address: NodeKey) -> frozenset[NodeKey]: ...
+
+    def get_direct_dependents(self, address: NodeKey) -> frozenset[NodeKey]: ...
+
+    def get_direct_edge_attrs(self, from_key: NodeKey, to_key: NodeKey) -> EdgeAttrs: ...
+
+    def get_range_dependencies(self, address: NodeKey) -> frozenset[RangeKey]: ...
+
+    def get_range_dependents(self, range_key: RangeKey | str) -> frozenset[NodeKey]: ...
+
+    def get_range_edge_attrs(self, from_key: NodeKey, range_key: RangeKey | str) -> EdgeAttrs: ...
+
+    def iter_direct_edges(self) -> Iterator[tuple[NodeKey, NodeKey, EdgeAttrs]]: ...
+
+    def iter_range_edges(self) -> Iterator[tuple[NodeKey, RangeKey, EdgeAttrs]]: ...
+
+    def iter_ranges(self) -> Iterator[RangeKey]: ...
+
+    def range_members(self, range_key: RangeKey | str) -> frozenset[NodeKey]: ...
+
+    def ranges_containing(self, address: NodeKey) -> frozenset[RangeKey]: ...
+
+    def direct_edge_count(self) -> int: ...
+
+    def range_edge_count(self) -> int: ...
+
+    def range_count(self) -> int: ...
+
+    def expanded_edge_count(self) -> int: ...
+
     def resolve_endpoint(self, address: NodeKey) -> NodeKey | None: ...
 
     def get_dependency_nodes(self, address: NodeKey) -> frozenset[NodeKey]: ...
@@ -235,15 +344,20 @@ class DependencyGraph:
     Node identity is the canonical sheet-qualified cell address (`CellKey`).
     `get_node(key)` looks up that exact stored key.
 
-    `get_dependencies` / `get_dependents` / `get_edge_attrs` return endpoints
-    exactly as stored. Topology is uint32 CSR+CSC after `rebuild_adjacency`;
-    `_edges` / `_reverse_edges` are a mutation staging buffer and are empty
-    once compact. Edge guards and provenance are nnz-parallel intern-id
-    arrays beside CSR; `_guards` / `_edge_provenance` are the same kind of
-    staging buffer and are empty once compact. Missing adjacency is empty
-    (no per-node empty `set()`). `resolve_endpoint` / `get_dependency_nodes`
-    resolve to stored cell keys when present (evaluation order, export,
-    codegen). Rebuild drops non-node endpoints.
+    `get_dependencies` / `get_dependents` / `get_edge_attrs` return logical
+    cell-level topology (expanding compact range edges lazily over `_nodes`).
+    Stored direct edges and stored cell-to-range hyperedges remain independently
+    addressable via `get_direct_*` / `get_range_*` / `iter_direct_edges` /
+    `iter_range_edges`. Topology is uint32 CSR+CSC after `rebuild_adjacency`;
+    `_edges` / `_reverse_edges` and `_range_edges` / `_range_reverse_edges` are
+    mutation staging buffers and are empty once compact. Edge guards and
+    provenance are nnz-parallel intern-id arrays sharing `_guard_exprs` and
+    `_provenances` beside CSR; `_guards` / `_edge_provenance` and
+    `_range_guards` / `_range_provenance` are the same kind of staging buffers
+    and are empty once compact. Missing adjacency is empty (no per-node empty
+    `set()`). `resolve_endpoint` / `get_dependency_nodes` resolve to stored
+    cell keys when present (evaluation order, export, codegen). Rebuild drops
+    non-node endpoints.
 
     `formula_shapes` is an optional acceleration overlay from
     `warm_formula_shapes` (unset by default). `Node.formula_ast` is
@@ -279,6 +393,8 @@ class DependencyGraph:
     # means no neighbors. Emptied after `rebuild_adjacency`.
     _edges: dict[NodeKey, set[NodeKey]] = field(default_factory=dict)
     _reverse_edges: dict[NodeKey, set[NodeKey]] = field(default_factory=dict)
+    _range_edges: dict[NodeKey, set[RangeKey]] = field(default_factory=dict)
+    _range_reverse_edges: dict[RangeKey, set[NodeKey]] = field(default_factory=dict)
     _staging: bool = field(default=True, repr=False)
     _csr_keys: list[NodeKey] = field(default_factory=list, repr=False)
     _node_index: dict[NodeKey, int] = field(default_factory=dict, repr=False)
@@ -286,14 +402,26 @@ class DependencyGraph:
     _col_idx: array.array[int] = field(default_factory=_empty_uint32, repr=False)
     _col_ptr: array.array[int] = field(default_factory=_empty_uint32, repr=False)
     _row_idx: array.array[int] = field(default_factory=_empty_uint32, repr=False)
+    _range_keys: list[RangeKey] = field(default_factory=list, repr=False)
+    _range_rects: list[ExcelRange] = field(default_factory=list, repr=False)
+    _range_index: dict[RangeKey, int] = field(default_factory=dict, repr=False)
+    _cell_range_ptr: array.array[int] = field(default_factory=_empty_uint32, repr=False)
+    _cell_range_idx: array.array[int] = field(default_factory=_empty_uint32, repr=False)
+    _range_dep_ptr: array.array[int] = field(default_factory=_empty_uint32, repr=False)
+    _range_dep_idx: array.array[int] = field(default_factory=_empty_uint32, repr=False)
     _guard_id: array.array[int] = field(default_factory=_empty_uint32, repr=False)
     _prov_id: array.array[int] = field(default_factory=_empty_uint32, repr=False)
+    _range_guard_id: array.array[int] = field(default_factory=_empty_uint32, repr=False)
+    _range_prov_id: array.array[int] = field(default_factory=_empty_uint32, repr=False)
     _guard_exprs: list[GuardExpr | None] = field(default_factory=_empty_guard_intern, repr=False)
     _provenances: list[EdgeProvenance | None] = field(
         default_factory=_empty_prov_intern, repr=False
     )
     _guards: dict[EdgeKey, GuardExpr] = field(default_factory=dict)
     _edge_provenance: dict[EdgeKey, EdgeProvenance] = field(default_factory=dict)
+    _range_guards: dict[RangeEdgeKey, GuardExpr] = field(default_factory=dict)
+    _range_provenance: dict[RangeEdgeKey, EdgeProvenance] = field(default_factory=dict)
+    _spatial_index: RangeSpatialIndex | None = field(default=None, repr=False, compare=False)
     _hooks: list[NodeHook] = field(default_factory=list)
     leaf_classification: dict[str, str] | None = None
     sheet_order: list[str] | None = None
@@ -364,21 +492,43 @@ class DependencyGraph:
             cloned._reverse_edges = _copy_adjacency(self._reverse_edges)
             cloned._guards = dict(self._guards)
             cloned._edge_provenance = dict(self._edge_provenance)
+            cloned._range_edges = {
+                key: set(ranges) for key, ranges in self._range_edges.items() if ranges
+            }
+            cloned._range_reverse_edges = {
+                rk: set(deps) for rk, deps in self._range_reverse_edges.items() if deps
+            }
+            cloned._range_guards = dict(self._range_guards)
+            cloned._range_provenance = dict(self._range_provenance)
         else:
             cloned._edges = {}
             cloned._reverse_edges = {}
+            cloned._range_edges = {}
+            cloned._range_reverse_edges = {}
             cloned._csr_keys = list(cloned._nodes)
             cloned._node_index = {key: i for i, key in enumerate(cloned._csr_keys)}
             cloned._row_ptr = self._row_ptr[:]
             cloned._col_idx = self._col_idx[:]
             cloned._col_ptr = self._col_ptr[:]
             cloned._row_idx = self._row_idx[:]
+            cloned._range_keys = list(self._range_keys)
+            cloned._range_rects = list(self._range_rects)
+            cloned._range_index = dict(self._range_index)
+            cloned._cell_range_ptr = self._cell_range_ptr[:]
+            cloned._cell_range_idx = self._cell_range_idx[:]
+            cloned._range_dep_ptr = self._range_dep_ptr[:]
+            cloned._range_dep_idx = self._range_dep_idx[:]
             cloned._guard_id = self._guard_id[:]
             cloned._prov_id = self._prov_id[:]
+            cloned._range_guard_id = self._range_guard_id[:]
+            cloned._range_prov_id = self._range_prov_id[:]
             cloned._guard_exprs = list(self._guard_exprs)
             cloned._provenances = list(self._provenances)
             cloned._guards = {}
             cloned._edge_provenance = {}
+            cloned._range_guards = {}
+            cloned._range_provenance = {}
+        cloned._spatial_index = None
         cloned.leaf_classification = (
             dict(self.leaf_classification) if self.leaf_classification is not None else None
         )
@@ -424,14 +574,18 @@ class DependencyGraph:
         key = node.key
         is_new = key not in self._nodes
         self._nodes[key] = node
-        if is_new and not self._staging:
-            self._csr_keys.append(key)
-            self._node_index[key] = len(self._csr_keys) - 1
-            if not self._row_ptr:
-                self._row_ptr.append(0)
-                self._col_ptr.append(0)
-            self._row_ptr.append(self._row_ptr[-1])
-            self._col_ptr.append(self._col_ptr[-1])
+        if is_new:
+            self._spatial_index = None
+            if not self._staging:
+                self._csr_keys.append(key)
+                self._node_index[key] = len(self._csr_keys) - 1
+                if not self._row_ptr:
+                    self._row_ptr.append(0)
+                    self._col_ptr.append(0)
+                self._row_ptr.append(self._row_ptr[-1])
+                self._col_ptr.append(self._col_ptr[-1])
+                if self._cell_range_ptr:
+                    self._cell_range_ptr.append(self._cell_range_ptr[-1])
         for hook in self._hooks:
             hook(key, node)
 
@@ -568,13 +722,108 @@ class DependencyGraph:
         if not self.edges_materialized:
             self._require_materialized_edges("get_dependencies")
         if self._staging:
-            return bool(self._edges.get(key))
+            return bool(self._edges.get(key)) or bool(self._range_edges.get(key))
         i = self._node_index.get(key)
         if i is None:
             return False
-        return self._row_ptr[i] < self._row_ptr[i + 1]
+        if self._row_ptr[i] < self._row_ptr[i + 1]:
+            return True
+        return bool(self._cell_range_ptr) and self._cell_range_ptr[i] < self._cell_range_ptr[i + 1]
+
+    def add_range_edge(
+        self,
+        from_key: NodeKey,
+        range_key: RangeKey | str,
+        *,
+        guard: GuardExpr | None = None,
+        provenance: EdgeProvenance | None = None,
+    ) -> None:
+        """Add a compact cell-to-range dependency edge (`from_key -> range_key`).
+
+        Degenerate 1×1 ranges collapse to a normal direct cell edge via
+        `add_edge`. Re-adding an existing `(from_key, range_key)` edge merges
+        guards with `or_guard` (`None` unconditional wins) and merges
+        provenance via `merge_edge_provenance`. Omitting `provenance` on a
+        re-add leaves any existing provenance unchanged.
+
+        Raises:
+            MaterializedEdgesRequiredError: If `edges_materialized` is False.
+            ValueError: If `range_key` is a union or not a valid cell/range.
+        """
+        self._require_materialized_edges("add_range_edge")
+        fk = normalize_key(from_key)
+        parsed = parse_node_key(range_key)
+        if isinstance(parsed, CellKey):
+            self.add_edge(fk, parsed, guard=guard, provenance=provenance)
+            return
+        if not isinstance(parsed, RangeKey):
+            raise ValueError(
+                f"add_range_edge requires a single cell or rectangular range, got {range_key!r}"
+            )
+        rk: RangeKey = parsed
+        rek: RangeEdgeKey = (fk, rk)
+        self._ensure_staging()
+        self._spatial_index = None
+        rdeps_existing = self._range_edges.get(fk)
+        was_present = rdeps_existing is not None and rk in rdeps_existing
+
+        self._range_edges.setdefault(fk, set()).add(rk)
+        self._range_reverse_edges.setdefault(rk, set()).add(fk)
+
+        if not was_present:
+            merged_guard = guard
+            old_prov: EdgeProvenance | None = None
+        else:
+            existing_guard = self._range_guards.get(rek)
+            if existing_guard is None or guard is None:
+                merged_guard = None
+            elif existing_guard == guard:
+                merged_guard = guard
+            else:
+                merged_guard = or_guard(existing_guard, guard)
+            old_prov = self._range_provenance.get(rek)
+
+        if merged_guard is not None:
+            self._range_guards[rek] = intern_guard(merged_guard)
+        else:
+            self._range_guards.pop(rek, None)
+
+        if provenance is not None:
+            merged_prov = merge_edge_provenance(old_prov, provenance)
+            if merged_prov is not None:
+                self._range_provenance[rek] = merged_prov
+            else:
+                self._range_provenance.pop(rek, None)
+        elif not was_present:
+            self._range_provenance.pop(rek, None)
 
     # ---- public read API ----------------------------------------------------
+
+    def _has_range_edges(self) -> bool:
+        """Return whether the graph currently stores any range edges."""
+        if self._staging:
+            return bool(self._range_edges)
+        return bool(self._cell_range_idx)
+
+    def _get_spatial_index(self) -> RangeSpatialIndex:
+        """Return the lazily constructed geometric spatial index."""
+        idx = self._spatial_index
+        if idx is not None:
+            return idx
+        if self._staging:
+            range_keys = list(self._range_reverse_edges)
+            range_rects = [range_key_to_rect(rk) for rk in range_keys]
+            idx = RangeSpatialIndex(
+                (),
+                range_keys,
+                range_rects,
+                cell_keys_supplier=lambda: tuple(self._nodes),
+                defer_cell_keys=True,
+            )
+        else:
+            idx = RangeSpatialIndex(self._csr_keys, self._range_keys, self._range_rects)
+        self._spatial_index = idx
+        return idx
 
     def get_node(self, key: NodeKey) -> NodeView | None:
         """Return an immutable `NodeView` snapshot, or `None` if missing."""
@@ -583,13 +832,9 @@ class DependencyGraph:
             return None
         return node_to_view(node)
 
-    def get_dependencies(self, key: NodeKey) -> frozenset[NodeKey]:
-        """Return an immutable snapshot of `key`'s dependencies (cells it reads).
-
-        Endpoints are returned exactly as stored. Use `get_dependency_nodes`
-        when only endpoints that exist as graph nodes are required.
-        """
-        self._require_materialized_edges("get_dependencies")
+    def get_direct_dependencies(self, key: NodeKey) -> frozenset[NodeKey]:
+        """Return stored direct cell dependencies of `key` without range expansion."""
+        self._require_materialized_edges("get_direct_dependencies")
         nk = normalize_key(key)
         if self._staging:
             deps = self._edges.get(nk)
@@ -598,12 +843,9 @@ class DependencyGraph:
             return frozenset(deps)
         return frozenset(self._csr_dep_keys(nk))
 
-    def get_dependents(self, key: NodeKey) -> frozenset[NodeKey]:
-        """Return an immutable snapshot of cells that depend on `key`.
-
-        Endpoints are returned exactly as stored.
-        """
-        self._require_materialized_edges("get_dependents")
+    def get_direct_dependents(self, key: NodeKey) -> frozenset[NodeKey]:
+        """Return stored direct cell dependents of `key` without reverse range lookup."""
+        self._require_materialized_edges("get_direct_dependents")
         nk = normalize_key(key)
         if self._staging:
             deps = self._reverse_edges.get(nk)
@@ -611,6 +853,366 @@ class DependencyGraph:
                 return frozenset()
             return frozenset(deps)
         return frozenset(self._csr_dependent_keys(nk))
+
+    def get_direct_edge_attrs(self, from_key: NodeKey, to_key: NodeKey) -> EdgeAttrs:
+        """Return stored attributes on direct edge `from_key -> to_key` only."""
+        self._require_materialized_edges("get_direct_edge_attrs")
+        fk = normalize_key(from_key)
+        tk = normalize_key(to_key)
+        if self._staging:
+            if not self._has_stored_edge(fk, tk):
+                return EdgeAttrs()
+            return EdgeAttrs(
+                guard=self._guards.get((fk, tk)),
+                provenance=self._edge_provenance.get((fk, tk)),
+            )
+        k = self._csr_edge_slot(fk, tk)
+        if k is None:
+            return EdgeAttrs()
+        gid = self._guard_id[k]
+        pid = self._prov_id[k]
+        return EdgeAttrs(
+            guard=self._guard_exprs[gid] if gid else None,
+            provenance=self._provenances[pid] if pid else None,
+        )
+
+    def get_range_dependencies(self, key: NodeKey) -> frozenset[RangeKey]:
+        """Return stored `RangeKey` dependencies of `key`."""
+        self._require_materialized_edges("get_range_dependencies")
+        if not self._has_range_edges():
+            return frozenset()
+        nk = normalize_key(key)
+        if self._staging:
+            rdeps = self._range_edges.get(nk)
+            if not rdeps:
+                return frozenset()
+            return frozenset(rdeps)
+        return frozenset(self._csr_range_dep_keys(nk))
+
+    def get_range_dependents(self, range_key: RangeKey | str) -> frozenset[NodeKey]:
+        """Return cells with a stored range edge referencing `range_key`."""
+        self._require_materialized_edges("get_range_dependents")
+        if not self._has_range_edges():
+            return frozenset()
+        rk = _normalize_range_key_or_none(range_key)
+        if rk is None:
+            return frozenset()
+        if self._staging:
+            deps = self._range_reverse_edges.get(rk)
+            if not deps:
+                return frozenset()
+            return frozenset(deps)
+        r = self._range_index.get(rk)
+        if r is None:
+            return frozenset()
+        start, end = self._range_dep_ptr[r], self._range_dep_ptr[r + 1]
+        if start == end:
+            return frozenset()
+        keys = self._csr_keys
+        dep_idx = self._range_dep_idx
+        return frozenset(keys[dep_idx[k]] for k in range(start, end))
+
+    def get_range_edge_attrs(self, from_key: NodeKey, range_key: RangeKey | str) -> EdgeAttrs:
+        """Return stored attributes on range edge `from_key -> range_key`."""
+        self._require_materialized_edges("get_range_edge_attrs")
+        if not self._has_range_edges():
+            return EdgeAttrs()
+        fk = normalize_key(from_key)
+        rk = _normalize_range_key_or_none(range_key)
+        if rk is None:
+            return EdgeAttrs()
+        if self._staging:
+            rdeps = self._range_edges.get(fk)
+            if rdeps is None or rk not in rdeps:
+                return EdgeAttrs()
+            rek = (fk, rk)
+            return EdgeAttrs(
+                guard=self._range_guards.get(rek),
+                provenance=self._range_provenance.get(rek),
+            )
+        k = self._csr_range_edge_slot(fk, rk)
+        if k is None:
+            return EdgeAttrs()
+        gid = self._range_guard_id[k]
+        pid = self._range_prov_id[k]
+        return EdgeAttrs(
+            guard=self._guard_exprs[gid] if gid else None,
+            provenance=self._provenances[pid] if pid else None,
+        )
+
+    def iter_direct_edges(self) -> Iterator[tuple[NodeKey, NodeKey, EdgeAttrs]]:
+        """Yield `(from_key, to_key, EdgeAttrs)` for every stored direct edge."""
+        self._require_materialized_edges("iter_direct_edges")
+        return self._iter_direct_edges()
+
+    def _iter_direct_edges(self) -> Iterator[tuple[NodeKey, NodeKey, EdgeAttrs]]:
+        if self._staging:
+            guards = self._guards
+            provs = self._edge_provenance
+            for from_key, deps in self._edges.items():
+                for to_key in deps:
+                    ek = (from_key, to_key)
+                    yield (
+                        from_key,
+                        to_key,
+                        EdgeAttrs(
+                            guard=guards.get(ek),
+                            provenance=provs.get(ek),
+                        ),
+                    )
+            return
+        keys = self._csr_keys
+        row_ptr = self._row_ptr
+        col_idx = self._col_idx
+        guard_id = self._guard_id
+        prov_id = self._prov_id
+        guard_exprs = self._guard_exprs
+        provenances = self._provenances
+        for i, from_key in enumerate(keys):
+            for k in range(row_ptr[i], row_ptr[i + 1]):
+                to_key = keys[col_idx[k]]
+                gid = guard_id[k]
+                pid = prov_id[k]
+                yield (
+                    from_key,
+                    to_key,
+                    EdgeAttrs(
+                        guard=guard_exprs[gid] if gid else None,
+                        provenance=provenances[pid] if pid else None,
+                    ),
+                )
+
+    def iter_range_edges(self) -> Iterator[tuple[NodeKey, RangeKey, EdgeAttrs]]:
+        """Yield `(from_key, range_key, EdgeAttrs)` for every stored range edge."""
+        self._require_materialized_edges("iter_range_edges")
+        return self._iter_range_edges()
+
+    def _iter_range_edges(self) -> Iterator[tuple[NodeKey, RangeKey, EdgeAttrs]]:
+        if not self._has_range_edges():
+            return
+        if self._staging:
+            rguards = self._range_guards
+            rprovs = self._range_provenance
+            for from_key, rdeps in self._range_edges.items():
+                for rk in rdeps:
+                    rek = (from_key, rk)
+                    yield (
+                        from_key,
+                        rk,
+                        EdgeAttrs(
+                            guard=rguards.get(rek),
+                            provenance=rprovs.get(rek),
+                        ),
+                    )
+            return
+        keys = self._csr_keys
+        range_keys = self._range_keys
+        cell_range_ptr = self._cell_range_ptr
+        cell_range_idx = self._cell_range_idx
+        range_guard_id = self._range_guard_id
+        range_prov_id = self._range_prov_id
+        guard_exprs = self._guard_exprs
+        provenances = self._provenances
+        for i, from_key in enumerate(keys):
+            for k in range(cell_range_ptr[i], cell_range_ptr[i + 1]):
+                rk = range_keys[cell_range_idx[k]]
+                gid = range_guard_id[k]
+                pid = range_prov_id[k]
+                yield (
+                    from_key,
+                    rk,
+                    EdgeAttrs(
+                        guard=guard_exprs[gid] if gid else None,
+                        provenance=provenances[pid] if pid else None,
+                    ),
+                )
+
+    def iter_ranges(self) -> Iterator[RangeKey]:
+        """Yield distinct stored `RangeKey`s referenced by range edges."""
+        self._require_materialized_edges("iter_ranges")
+        return self._iter_ranges()
+
+    def _iter_ranges(self) -> Iterator[RangeKey]:
+        if not self._has_range_edges():
+            return
+        if self._staging:
+            for rk, deps in self._range_reverse_edges.items():
+                if deps:
+                    yield rk
+            return
+        yield from self._range_keys
+
+    def range_members(self, range_key: RangeKey | str) -> frozenset[NodeKey]:
+        """Return materialized `_nodes` cell keys inside `range_key`."""
+        parsed, rect = parse_range_key_rect(range_key)
+        if isinstance(parsed, CellKey):
+            return frozenset((parsed,)) if parsed in self._nodes else frozenset()
+        if not self._nodes:
+            return frozenset()
+        return frozenset(self._get_spatial_index().member_keys(rect))
+
+    def ranges_containing(self, key: NodeKey) -> frozenset[RangeKey]:
+        """Return stored `RangeKey`s whose rectangle geometrically contains `key`."""
+        self._require_materialized_edges("ranges_containing")
+        if not self._has_range_edges():
+            return frozenset()
+        nk = normalize_key(key)
+        return frozenset(self._get_spatial_index().containing_range_keys_for_key(nk))
+
+    def direct_edge_count(self) -> int:
+        """Return the number of stored direct cell-to-cell dependency edges."""
+        if not self.edges_materialized:
+            return 0
+        if self._staging:
+            return sum(len(deps) for deps in self._edges.values())
+        return len(self._col_idx)
+
+    def range_edge_count(self) -> int:
+        """Return the number of stored cell-to-range dependency hyperedges."""
+        if not self.edges_materialized:
+            return 0
+        if self._staging:
+            return sum(len(rdeps) for rdeps in self._range_edges.values())
+        return len(self._cell_range_idx)
+
+    def range_count(self) -> int:
+        """Return the number of distinct stored rectangles referenced by range edges."""
+        if not self.edges_materialized:
+            return 0
+        if self._staging:
+            return sum(1 for deps in self._range_reverse_edges.values() if deps)
+        return len(self._range_keys)
+
+    def edge_count(self) -> int:
+        """Return the number of stored dependency edges (direct + range)."""
+        return self.direct_edge_count() + self.range_edge_count()
+
+    def expanded_edge_count(self) -> int:
+        """Return the unique logical cell-to-cell dependency edge count."""
+        if not self.edges_materialized:
+            return 0
+        if not self._has_range_edges():
+            return self.direct_edge_count()
+        idx = self._get_spatial_index()
+        if self._staging:
+            total = 0
+            sources = self._edges.keys() | self._range_edges.keys()
+            for src in sources:
+                direct = self._edges.get(src)
+                rdeps = self._range_edges.get(src)
+                if not rdeps:
+                    total += len(direct) if direct else 0
+                    continue
+                expanded: set[NodeKey] = set(direct) if direct else set()
+                for rk in rdeps:
+                    expanded.update(idx.member_keys(range_key_to_rect(rk)))
+                total += len(expanded)
+            return total
+
+        row_ptr = self._row_ptr
+        col_idx = self._col_idx
+        cell_range_ptr = self._cell_range_ptr
+        cell_range_idx = self._cell_range_idx
+        rects = self._range_rects
+        total = 0
+        for i in range(len(self._csr_keys)):
+            r_start, r_end = cell_range_ptr[i], cell_range_ptr[i + 1]
+            d_start, d_end = row_ptr[i], row_ptr[i + 1]
+            if r_start == r_end:
+                total += d_end - d_start
+                continue
+            member_ids: set[int] = set(col_idx[d_start:d_end])
+            for k in range(r_start, r_end):
+                member_ids.update(idx.iter_member_cell_ids(rects[cell_range_idx[k]]))
+            total += len(member_ids)
+        return total
+
+    def get_dependencies(self, key: NodeKey) -> frozenset[NodeKey]:
+        """Return an immutable snapshot of `key`'s logical dependencies (cells it reads).
+
+        Unions stored direct dependencies with materialized `_nodes` members of
+        any stored range edges outgoing from `key`. Use `get_direct_dependencies`
+        or `get_range_dependencies` for stored topology without expansion.
+        """
+        self._require_materialized_edges("get_dependencies")
+        nk = normalize_key(key)
+        if not self._has_range_edges():
+            if self._staging:
+                deps = self._edges.get(nk)
+                return frozenset(deps) if deps else frozenset()
+            return frozenset(self._csr_dep_keys(nk))
+
+        if self._staging:
+            direct = self._edges.get(nk)
+            rdeps = self._range_edges.get(nk)
+            if not rdeps:
+                return frozenset(direct) if direct else frozenset()
+            idx = self._get_spatial_index()
+            out: set[NodeKey] = set(direct) if direct else set()
+            for rk in rdeps:
+                out.update(idx.member_keys(range_key_to_rect(rk)))
+            return frozenset(out)
+
+        i = self._node_index.get(nk)
+        if i is None:
+            return frozenset()
+        r_start, r_end = self._cell_range_ptr[i], self._cell_range_ptr[i + 1]
+        if r_start == r_end:
+            return frozenset(self._csr_dep_keys(nk))
+        idx = self._get_spatial_index()
+        keys = self._csr_keys
+        out_ids: set[int] = set(self._col_idx[self._row_ptr[i] : self._row_ptr[i + 1]])
+        rects = self._range_rects
+        cell_range_idx = self._cell_range_idx
+        for k in range(r_start, r_end):
+            out_ids.update(idx.iter_member_cell_ids(rects[cell_range_idx[k]]))
+        return frozenset(keys[cid] for cid in out_ids)
+
+    def get_dependents(self, key: NodeKey) -> frozenset[NodeKey]:
+        """Return an immutable snapshot of cells that logically depend on `key`.
+
+        Unions direct dependents with dependents of stored ranges containing
+        `key` (only when `key` is materialized in `_nodes`, keeping dependency
+        and dependent queries symmetric for missing or excluded cells).
+        """
+        self._require_materialized_edges("get_dependents")
+        nk = normalize_key(key)
+        if not self._has_range_edges():
+            if self._staging:
+                deps = self._reverse_edges.get(nk)
+                return frozenset(deps) if deps else frozenset()
+            return frozenset(self._csr_dependent_keys(nk))
+
+        if self._staging:
+            direct = self._reverse_edges.get(nk)
+            if nk not in self._nodes:
+                return frozenset(direct) if direct else frozenset()
+            containing = self._get_spatial_index().containing_range_keys_for_key(nk)
+            if not containing:
+                return frozenset(direct) if direct else frozenset()
+            out: set[NodeKey] = set(direct) if direct else set()
+            rrev = self._range_reverse_edges
+            for rk in containing:
+                rdeps = rrev.get(rk)
+                if rdeps:
+                    out.update(rdeps)
+            return frozenset(out)
+
+        if nk not in self._nodes:
+            return frozenset(self._csr_dependent_keys(nk))
+        containing_ids = self._get_spatial_index().containing_range_ids_for_key(nk)
+        if not containing_ids:
+            return frozenset(self._csr_dependent_keys(nk))
+        j = self._node_index.get(nk)
+        dep_ids: set[int] = (
+            set(self._row_idx[self._col_ptr[j] : self._col_ptr[j + 1]]) if j is not None else set()
+        )
+        range_dep_ptr = self._range_dep_ptr
+        range_dep_idx = self._range_dep_idx
+        for rid in containing_ids:
+            dep_ids.update(range_dep_idx[range_dep_ptr[rid] : range_dep_ptr[rid + 1]])
+        keys = self._csr_keys
+        return frozenset(keys[cid] for cid in dep_ids)
 
     def resolve_endpoint(self, key: NodeKey) -> NodeKey | None:
         """Map an edge endpoint to a stored node key when present.
@@ -632,92 +1234,188 @@ class DependencyGraph:
                 out.add(resolved)
         return frozenset(out)
 
-    def get_edge_attrs(self, from_key: NodeKey, to_key: NodeKey) -> EdgeAttrs:
-        """Return a typed snapshot of the attributes on edge `from_key -> to_key`.
+    def _matching_range_edge_meta(
+        self, fk: NodeKey, tk: NodeKey
+    ) -> list[tuple[GuardExpr | None, EdgeProvenance | None]]:
+        """Return `(guard, provenance)` for each stored range edge `(fk, R)` containing `tk`."""
+        if tk not in self._nodes:
+            return []
+        coords = parse_cell_key_coords(tk)
+        if coords is None:
+            return []
+        sheet, row, col = coords
+        matches: list[tuple[GuardExpr | None, EdgeProvenance | None]] = []
+        if self._staging:
+            rdeps = self._range_edges.get(fk)
+            if not rdeps:
+                return matches
+            rguards = self._range_guards
+            rprovs = self._range_provenance
+            for rk in sorted(rdeps):
+                rect = range_key_to_rect(rk)
+                if (
+                    rect.sheet == sheet
+                    and rect.start_row <= row <= rect.end_row
+                    and rect.start_col <= col <= rect.end_col
+                ):
+                    rek = (fk, rk)
+                    matches.append((rguards.get(rek), rprovs.get(rek)))
+            return matches
 
-        Lookup uses exact stored endpoints. When the edge does not exist,
-        returns an `EdgeAttrs` with all fields set to `None`.
+        i = self._node_index.get(fk)
+        if i is None:
+            return matches
+        start, end = self._cell_range_ptr[i], self._cell_range_ptr[i + 1]
+        if start == end:
+            return matches
+        rects = self._range_rects
+        cell_range_idx = self._cell_range_idx
+        rgid = self._range_guard_id
+        rpid = self._range_prov_id
+        guard_exprs = self._guard_exprs
+        provenances = self._provenances
+        for k in range(start, end):
+            rect = rects[cell_range_idx[k]]
+            if (
+                rect.sheet == sheet
+                and rect.start_row <= row <= rect.end_row
+                and rect.start_col <= col <= rect.end_col
+            ):
+                gid = rgid[k]
+                pid = rpid[k]
+                matches.append(
+                    (
+                        guard_exprs[gid] if gid else None,
+                        provenances[pid] if pid else None,
+                    )
+                )
+        return matches
+
+    def get_edge_attrs(self, from_key: NodeKey, to_key: NodeKey) -> EdgeAttrs:
+        """Return a typed snapshot of logical attributes on `from_key -> to_key`.
+
+        Merges any stored direct edge `(from_key, to_key)` with any stored
+        range edges `(from_key, R)` whose rectangle contains `to_key` (when
+        `to_key in _nodes`). Unconditional (`None`) guard wins; provenance
+        merges via `merge_edge_provenance`. Use `get_direct_edge_attrs` or
+        `get_range_edge_attrs` for unmerged stored metadata.
         """
         self._require_materialized_edges("get_edge_attrs")
         fk = normalize_key(from_key)
         tk = normalize_key(to_key)
-        if self._staging:
-            if not self._has_stored_edge(fk, tk):
-                return EdgeAttrs()
-            return EdgeAttrs(
-                guard=self._guards.get((fk, tk)),
-                provenance=self._edge_provenance.get((fk, tk)),
-            )
-        k = self._csr_edge_slot(fk, tk)
-        if k is None:
+        if not self._has_range_edges():
+            return self.get_direct_edge_attrs(fk, tk)
+
+        guards: list[GuardExpr | None] = []
+        provs: list[EdgeProvenance | None] = []
+        if self._has_stored_edge(fk, tk):
+            direct = self.get_direct_edge_attrs(fk, tk)
+            guards.append(direct.guard)
+            provs.append(direct.provenance)
+        for rg, rp in self._matching_range_edge_meta(fk, tk):
+            guards.append(rg)
+            provs.append(rp)
+        if not guards:
             return EdgeAttrs()
-        gid = self._guard_id[k]
-        pid = self._prov_id[k]
-        return EdgeAttrs(
-            guard=self._guard_exprs[gid] if gid else None,
-            provenance=self._provenances[pid] if pid else None,
-        )
+        merged_guard = _or_merge_optional_guards(guards)
+        merged_prov: EdgeProvenance | None = None
+        for p in provs:
+            merged_prov = merge_edge_provenance(merged_prov, p)
+        return EdgeAttrs(guard=merged_guard, provenance=merged_prov)
 
     def get_edge_guard(self, from_key: NodeKey, to_key: NodeKey) -> GuardExpr | None:
-        """Return the guard on edge `from_key -> to_key`, or `None` if none.
-
-        Lookup uses exact stored endpoints.
-        """
+        """Return the logical guard on edge `from_key -> to_key`, or `None`."""
         self._require_materialized_edges("get_edge_guard")
         fk = normalize_key(from_key)
         tk = normalize_key(to_key)
-        return self._stored_guard(fk, tk)
+        if not self._has_range_edges():
+            return self._stored_guard(fk, tk)
+        guards: list[GuardExpr | None] = []
+        if self._has_stored_edge(fk, tk):
+            guards.append(self._stored_guard(fk, tk))
+        for rg, _rp in self._matching_range_edge_meta(fk, tk):
+            guards.append(rg)
+        if not guards:
+            return None
+        return _or_merge_optional_guards(guards)
 
     def is_guarded(self, from_key: NodeKey, to_key: NodeKey) -> bool:
-        """Return whether edge `from_key -> to_key` carries a guard.
+        """Return whether logical edge `from_key -> to_key` carries a guard.
 
-        Membership-only: does not retrieve the guard AST. Prefer this over
-        `get_edge_guard(...) is not None` when the expression is unused.
+        When overlapping direct and range edges exist, returns `False` if any
+        contributing edge is unconditional (`None`).
         """
         self._require_materialized_edges("is_guarded")
         fk = normalize_key(from_key)
         tk = normalize_key(to_key)
-        if self._staging:
-            return (fk, tk) in self._guards
-        k = self._csr_edge_slot(fk, tk)
-        return k is not None and self._guard_id[k] != 0
+        if not self._has_range_edges():
+            if self._staging:
+                return (fk, tk) in self._guards
+            k = self._csr_edge_slot(fk, tk)
+            return k is not None and self._guard_id[k] != 0
 
-    def edge_count(self) -> int:
-        """Return the number of stored dependency edges."""
-        if not self.edges_materialized:
-            return 0
-        if self._staging:
-            return sum(len(deps) for deps in self._edges.values())
-        return len(self._col_idx)
+        found = False
+        if self._has_stored_edge(fk, tk):
+            found = True
+            if self._stored_guard(fk, tk) is None:
+                return False
+        for rg, _rp in self._matching_range_edge_meta(fk, tk):
+            found = True
+            if rg is None:
+                return False
+        return found
 
     def rebuild_adjacency(self) -> None:
-        """Materialize CSR+CSC from current topology and drop dict maps.
+        """Materialize direct and range CSR+CSC from current topology and drop staging maps.
 
         Index space is `_nodes` insertion order. Non-node endpoints are
         dropped. Scratch is `O(n)` uint32; a second Python edge index is not
-        built. After rebuild, `_edges`, `_reverse_edges`, `_guards`, and
-        `_edge_provenance` are empty. Edge metadata lives in nnz-parallel
-        intern-id arrays beside CSR. No-op when `edges_materialized` is False.
+        built. After rebuild, `_edges`, `_reverse_edges`, `_guards`,
+        `_edge_provenance`, `_range_edges`, `_range_reverse_edges`,
+        `_range_guards`, and `_range_provenance` are empty. Edge metadata lives
+        in nnz-parallel intern-id arrays sharing `_guard_exprs` and
+        `_provenances`. No-op when `edges_materialized` is False.
         """
+        self._spatial_index = None
         if not self.edges_materialized:
             return
         lookup = self._snapshot_edge_meta_lookup()
+        has_ranges = self._has_range_edges()
+        range_lookup = self._snapshot_range_edge_meta_lookup() if has_ranges else None
         nodes = self._nodes
         empty: tuple[NodeKey, ...] = ()
+        empty_ranges: tuple[RangeKey, ...] = ()
         if self._staging:
             edges = self._edges
+            range_edges = self._range_edges
 
             def neighbors_for(key: NodeKey) -> Iterable[NodeKey]:
                 return edges.get(key, empty)
+
+            def range_neighbors_for(key: NodeKey) -> Iterable[RangeKey]:
+                return range_edges.get(key, empty_ranges)
         else:
 
             def neighbors_for(key: NodeKey) -> Iterable[NodeKey]:
                 return self._csr_dep_keys(key)
 
-        built = build_csr_csc(tuple(nodes), neighbors_for, is_node=nodes.__contains__)
-        meta = pack_edge_meta_ids(built, lookup)
-        self._install_csr(built)
-        self._install_edge_meta(meta)
+            def range_neighbors_for(key: NodeKey) -> Iterable[RangeKey]:
+                return self._csr_range_dep_keys(key)
+
+        node_tuple = tuple(nodes)
+        built = build_csr_csc(node_tuple, neighbors_for, is_node=nodes.__contains__)
+        if has_ranges:
+            assert range_lookup is not None
+            range_built = build_range_csr_csc(node_tuple, range_neighbors_for)
+            meta = pack_direct_and_range_meta_ids(built, lookup, range_built, range_lookup)
+            self._install_csr(built)
+            self._install_range_csr(range_built)
+            self._install_direct_and_range_meta(meta)
+        else:
+            meta_direct = pack_edge_meta_ids(built, lookup)
+            self._install_csr(built)
+            self._install_range_csr(empty_range_csr_csc())
+            self._install_edge_meta(meta_direct)
 
     def _install_csr(self, built: CsrCscArrays) -> None:
         self._csr_keys = built.keys
@@ -730,14 +1428,42 @@ class DependencyGraph:
         self._reverse_edges = {}
         self._staging = False
 
+    def _install_range_csr(self, built: RangeCsrCscArrays) -> None:
+        self._range_keys = built.range_keys
+        self._range_rects = built.range_rects
+        self._range_index = built.range_index
+        self._cell_range_ptr = built.cell_range_ptr
+        self._cell_range_idx = built.cell_range_idx
+        self._range_dep_ptr = built.range_dep_ptr
+        self._range_dep_idx = built.range_dep_idx
+        self._range_edges = {}
+        self._range_reverse_edges = {}
+
     def _install_edge_meta(self, meta: EdgeMetaArrays) -> None:
         """Install nnz intern-id arrays and drop `EdgeKey` staging maps."""
         self._guard_id = meta.guard_id
         self._prov_id = meta.prov_id
+        self._range_guard_id = array.array("I")
+        self._range_prov_id = array.array("I")
         self._guard_exprs = meta.guard_exprs
         self._provenances = meta.provenances
         self._guards = {}
         self._edge_provenance = {}
+        self._range_guards = {}
+        self._range_provenance = {}
+
+    def _install_direct_and_range_meta(self, meta: DirectAndRangeMetaArrays) -> None:
+        """Install direct + range nnz intern-id arrays and drop staging meta maps."""
+        self._guard_id = meta.guard_id
+        self._prov_id = meta.prov_id
+        self._range_guard_id = meta.range_guard_id
+        self._range_prov_id = meta.range_prov_id
+        self._guard_exprs = meta.guard_exprs
+        self._provenances = meta.provenances
+        self._guards = {}
+        self._edge_provenance = {}
+        self._range_guards = {}
+        self._range_provenance = {}
 
     def _ensure_csr(self) -> None:
         if not self._staging:
@@ -748,8 +1474,11 @@ class DependencyGraph:
         if self._staging:
             return
         self._rehydrate_adjacency_maps()
+        self._rehydrate_range_adjacency_maps()
         self._rehydrate_edge_meta_maps()
+        self._rehydrate_range_meta_maps()
         self._clear_csr()
+        self._spatial_index = None
         self._staging = True
 
     def _clear_csr(self) -> None:
@@ -759,8 +1488,17 @@ class DependencyGraph:
         self._col_idx = array.array("I")
         self._col_ptr = array.array("I")
         self._row_idx = array.array("I")
+        self._range_keys = []
+        self._range_rects = []
+        self._range_index = {}
+        self._cell_range_ptr = array.array("I")
+        self._cell_range_idx = array.array("I")
+        self._range_dep_ptr = array.array("I")
+        self._range_dep_idx = array.array("I")
         self._guard_id = array.array("I")
         self._prov_id = array.array("I")
+        self._range_guard_id = array.array("I")
+        self._range_prov_id = array.array("I")
         self._guard_exprs = _empty_guard_intern()
         self._provenances = _empty_prov_intern()
 
@@ -782,6 +1520,27 @@ class DependencyGraph:
             edges[src] = deps
         self._edges = edges
         self._reverse_edges = reverse
+
+    def _rehydrate_range_adjacency_maps(self) -> None:
+        range_edges: dict[NodeKey, set[RangeKey]] = {}
+        range_reverse: dict[RangeKey, set[NodeKey]] = {}
+        if self._cell_range_idx:
+            keys = self._csr_keys
+            range_keys = self._range_keys
+            cell_range_ptr = self._cell_range_ptr
+            cell_range_idx = self._cell_range_idx
+            for i, src in enumerate(keys):
+                start, end = cell_range_ptr[i], cell_range_ptr[i + 1]
+                if start == end:
+                    continue
+                rdeps: set[RangeKey] = set()
+                for k in range(start, end):
+                    rk = range_keys[cell_range_idx[k]]
+                    rdeps.add(rk)
+                    range_reverse.setdefault(rk, set()).add(src)
+                range_edges[src] = rdeps
+        self._range_edges = range_edges
+        self._range_reverse_edges = range_reverse
 
     def _rehydrate_edge_meta_maps(self) -> None:
         """Rebuild `EdgeKey` staging maps from CSR intern-id arrays."""
@@ -811,6 +1570,37 @@ class DependencyGraph:
                         provenance[ek] = prov
         self._guards = guards
         self._edge_provenance = provenance
+
+    def _rehydrate_range_meta_maps(self) -> None:
+        """Rebuild `RangeEdgeKey` staging maps from range CSR intern-id arrays."""
+        rguards: dict[RangeEdgeKey, GuardExpr] = {}
+        rprov: dict[RangeEdgeKey, EdgeProvenance] = {}
+        if self._cell_range_idx:
+            keys = self._csr_keys
+            range_keys = self._range_keys
+            cell_range_ptr = self._cell_range_ptr
+            cell_range_idx = self._cell_range_idx
+            range_guard_id = self._range_guard_id
+            range_prov_id = self._range_prov_id
+            guard_exprs = self._guard_exprs
+            provenances = self._provenances
+            for i, src in enumerate(keys):
+                start, end = cell_range_ptr[i], cell_range_ptr[i + 1]
+                for k in range(start, end):
+                    rk = range_keys[cell_range_idx[k]]
+                    rek = (src, rk)
+                    gid = range_guard_id[k]
+                    if gid:
+                        expr = guard_exprs[gid]
+                        if isinstance(expr, GuardExpr):
+                            rguards[rek] = expr
+                    pid = range_prov_id[k]
+                    if pid:
+                        prov = provenances[pid]
+                        if isinstance(prov, EdgeProvenance):
+                            rprov[rek] = prov
+        self._range_guards = rguards
+        self._range_provenance = rprov
 
     def _snapshot_edge_meta_lookup(self) -> EdgeMetaLookup:
         """Return a `(src, dst)` metadata lookup that outlives rebuild mutation."""
@@ -851,6 +1641,46 @@ class DependencyGraph:
 
         return lookup
 
+    def _snapshot_range_edge_meta_lookup(self) -> RangeEdgeMetaLookup:
+        """Return a `(src, range_key)` metadata lookup that outlives rebuild mutation."""
+        if self._staging:
+            rguards = self._range_guards
+            rprov = self._range_provenance
+
+            def lookup(
+                src: NodeKey, rk: RangeKey
+            ) -> tuple[GuardExpr | None, EdgeProvenance | None]:
+                return rguards.get((src, rk)), rprov.get((src, rk))
+
+            return lookup
+
+        index = self._node_index
+        r_index = self._range_index
+        cell_range_ptr = self._cell_range_ptr
+        cell_range_idx = self._cell_range_idx
+        range_guard_id = self._range_guard_id
+        range_prov_id = self._range_prov_id
+        guard_exprs = self._guard_exprs
+        provenances = self._provenances
+
+        def lookup(src: NodeKey, rk: RangeKey) -> tuple[GuardExpr | None, EdgeProvenance | None]:
+            i = index.get(src)
+            r = r_index.get(rk)
+            if i is None or r is None:
+                return None, None
+            start, end = cell_range_ptr[i], cell_range_ptr[i + 1]
+            for k in range(start, end):
+                if cell_range_idx[k] == r:
+                    gid = range_guard_id[k]
+                    pid = range_prov_id[k]
+                    return (
+                        guard_exprs[gid] if gid else None,
+                        provenances[pid] if pid else None,
+                    )
+            return None, None
+
+        return lookup
+
     def _csr_edge_slot(self, from_key: NodeKey, to_key: NodeKey) -> int | None:
         """Return the CSR nnz index of `from_key -> to_key`, or `None`."""
         i = self._node_index.get(from_key)
@@ -864,8 +1694,23 @@ class DependencyGraph:
                 return k
         return None
 
+    def _csr_range_edge_slot(self, from_key: NodeKey, range_key: RangeKey) -> int | None:
+        """Return the range-CSR nnz index of `from_key -> range_key`, or `None`."""
+        if not self._cell_range_idx:
+            return None
+        i = self._node_index.get(from_key)
+        r = self._range_index.get(range_key)
+        if i is None or r is None:
+            return None
+        start, end = self._cell_range_ptr[i], self._cell_range_ptr[i + 1]
+        r_idx = self._cell_range_idx
+        for k in range(start, end):
+            if r_idx[k] == r:
+                return k
+        return None
+
     def _stored_guard(self, from_key: NodeKey, to_key: NodeKey) -> GuardExpr | None:
-        """Return the stored guard for `from_key -> to_key` in either storage mode."""
+        """Return the stored direct guard for `from_key -> to_key` in either mode."""
         if self._staging:
             v = self._guards.get((from_key, to_key))
             return v if isinstance(v, GuardExpr) else None
@@ -879,7 +1724,7 @@ class DependencyGraph:
         return expr if isinstance(expr, GuardExpr) else None
 
     def _stored_provenance(self, from_key: NodeKey, to_key: NodeKey) -> EdgeProvenance | None:
-        """Return stored provenance for `from_key -> to_key` in either storage mode."""
+        """Return stored direct provenance for `from_key -> to_key` in either mode."""
         if self._staging:
             return self._edge_provenance.get((from_key, to_key))
         k = self._csr_edge_slot(from_key, to_key)
@@ -892,9 +1737,10 @@ class DependencyGraph:
         return prov if isinstance(prov, EdgeProvenance) else None
 
     def _iter_guard_exprs(self) -> Iterator[GuardExpr]:
-        """Iterate interned guard trees (staging map values or compact intern table)."""
+        """Iterate interned guard trees across both direct and range edges."""
         if self._staging:
             yield from self._guards.values()
+            yield from self._range_guards.values()
             return
         for expr in self._guard_exprs:
             if isinstance(expr, GuardExpr):
@@ -922,38 +1768,166 @@ class DependencyGraph:
         rows = self._row_idx
         return tuple(keys[rows[k]] for k in range(start, end))
 
-    def _iter_dep_keys(self, key: NodeKey) -> Iterator[NodeKey]:
+    def _csr_range_dep_keys(self, key: NodeKey) -> tuple[RangeKey, ...]:
+        if not self._cell_range_idx:
+            return ()
+        i = self._node_index.get(key)
+        if i is None:
+            return ()
+        start, end = self._cell_range_ptr[i], self._cell_range_ptr[i + 1]
+        if start == end:
+            return ()
+        rkeys = self._range_keys
+        r_idx = self._cell_range_idx
+        return tuple(rkeys[r_idx[k]] for k in range(start, end))
+
+    def _iter_direct_dep_keys(self, key: NodeKey) -> Iterator[NodeKey]:
+        """Iterate stored direct cell dependency keys only (no range expansion)."""
         if self._staging:
             yield from self._edges.get(key, ())
             return
         yield from self._csr_dep_keys(key)
 
-    def _iter_dependent_keys(self, key: NodeKey) -> Iterator[NodeKey]:
+    def _iter_direct_dependent_keys(self, key: NodeKey) -> Iterator[NodeKey]:
+        """Iterate stored direct cell dependent keys only (no range reverse lookup)."""
         if self._staging:
             yield from self._reverse_edges.get(key, ())
             return
         yield from self._csr_dependent_keys(key)
 
+    def _iter_range_dep_keys(self, key: NodeKey) -> Iterator[RangeKey]:
+        """Iterate stored outgoing `RangeKey`s for `key`."""
+        if not self._has_range_edges():
+            return
+        if self._staging:
+            yield from self._range_edges.get(key, ())
+            return
+        yield from self._csr_range_dep_keys(key)
+
+    def _iter_range_member_keys(self, range_key: RangeKey) -> Iterator[NodeKey]:
+        """Iterate materialized `_nodes` keys inside `range_key` via forward spatial index."""
+        idx = self._get_spatial_index()
+        if not self._staging:
+            r = self._range_index.get(range_key)
+            rect = self._range_rects[r] if r is not None else range_key_to_rect(range_key)
+        else:
+            rect = range_key_to_rect(range_key)
+        return idx.iter_member_keys(rect)
+
+    def _iter_dep_keys(self, key: NodeKey) -> Iterator[NodeKey]:
+        """Iterate logical dependency keys (direct + materialized range members)."""
+        if not self._has_range_edges():
+            yield from self._iter_direct_dep_keys(key)
+            return
+        seen: set[NodeKey] = set()
+        for dep in self._iter_direct_dep_keys(key):
+            if dep not in seen:
+                seen.add(dep)
+                yield dep
+        for rk in self._iter_range_dep_keys(key):
+            for member in self._iter_range_member_keys(rk):
+                if member not in seen:
+                    seen.add(member)
+                    yield member
+
+    def _iter_dependent_keys(self, key: NodeKey) -> Iterator[NodeKey]:
+        """Iterate logical dependent keys (direct + containing-range dependents)."""
+        if not self._has_range_edges():
+            yield from self._iter_direct_dependent_keys(key)
+            return
+        seen: set[NodeKey] = set()
+        for dep in self._iter_direct_dependent_keys(key):
+            if dep not in seen:
+                seen.add(dep)
+                yield dep
+        if key not in self._nodes:
+            return
+        if self._staging:
+            rrev = self._range_reverse_edges
+            for rk in self._get_spatial_index().containing_range_keys_for_key(key):
+                for dep in rrev.get(rk, ()):
+                    if dep not in seen:
+                        seen.add(dep)
+                        yield dep
+            return
+        keys = self._csr_keys
+        range_dep_ptr = self._range_dep_ptr
+        range_dep_idx = self._range_dep_idx
+        for rid in self._get_spatial_index().containing_range_ids_for_key(key):
+            for k in range(range_dep_ptr[rid], range_dep_ptr[rid + 1]):
+                dep = keys[range_dep_idx[k]]
+                if dep not in seen:
+                    seen.add(dep)
+                    yield dep
+
     def _iter_unguarded_dep_keys(self, key: NodeKey) -> Iterator[NodeKey]:
+        """Iterate logical unguarded dependency keys resolved to `_nodes`."""
+        has_ranges = self._has_range_edges()
+        if not has_ranges:
+            if self._staging:
+                for dep in self._edges.get(key, ()):
+                    if (key, dep) in self._guards:
+                        continue
+                    resolved = self._resolve_graph_endpoint(dep)
+                    if resolved is not None:
+                        yield resolved
+                return
+            i = self._node_index.get(key)
+            if i is None:
+                return
+            keys = self._csr_keys
+            col = self._col_idx
+            guard_id = self._guard_id
+            start, end = self._row_ptr[i], self._row_ptr[i + 1]
+            for k in range(start, end):
+                if guard_id[k]:
+                    continue
+                yield keys[col[k]]
+            return
+
+        seen: set[NodeKey] = set()
         if self._staging:
             for dep in self._edges.get(key, ()):
                 if (key, dep) in self._guards:
                     continue
                 resolved = self._resolve_graph_endpoint(dep)
-                if resolved is not None:
+                if resolved is not None and resolved not in seen:
+                    seen.add(resolved)
                     yield resolved
+            for rk in self._range_edges.get(key, ()):
+                if (key, rk) in self._range_guards:
+                    continue
+                for member in self._iter_range_member_keys(rk):
+                    if member not in seen:
+                        seen.add(member)
+                        yield member
             return
+
         i = self._node_index.get(key)
         if i is None:
             return
         keys = self._csr_keys
         col = self._col_idx
         guard_id = self._guard_id
-        start, end = self._row_ptr[i], self._row_ptr[i + 1]
-        for k in range(start, end):
+        for k in range(self._row_ptr[i], self._row_ptr[i + 1]):
             if guard_id[k]:
                 continue
-            yield keys[col[k]]
+            dep = keys[col[k]]
+            if dep not in seen:
+                seen.add(dep)
+                yield dep
+        idx = self._get_spatial_index()
+        rects = self._range_rects
+        cell_range_idx = self._cell_range_idx
+        range_guard_id = self._range_guard_id
+        for k in range(self._cell_range_ptr[i], self._cell_range_ptr[i + 1]):
+            if range_guard_id[k]:
+                continue
+            for cid in idx.iter_member_cell_ids(rects[cell_range_idx[k]]):
+                dep = keys[cid]
+                if dep not in seen:
+                    seen.add(dep)
+                    yield dep
 
     def _csr_neighbor_ids(self, i: int, *, unguarded_only: bool = False) -> Iterator[int]:
         start, end = self._row_ptr[i], self._row_ptr[i + 1]
@@ -1151,14 +2125,15 @@ class DependencyGraph:
     def remove_node(self, key: NodeKey) -> None:
         """Remove a node and all of its incident edges.
 
-        Both outgoing dependency edges and incoming dependent edges are dropped,
-        along with their guards and provenance. Stored `data_validations` for
-        `key` are also dropped (`extracted_keys` continues to track the vacated
-        cell so in-place write-back clears it on disk). Dependent formulas are
-        not rewritten; callers collapsing nodes must update dependents
-        explicitly. Node hooks are not invoked. Absent keys are a no-op. Does
-        not validate remaining formulas; call `validate_consistency` after
-        collapsing nodes.
+        Both outgoing dependency edges (direct and range) and incoming direct
+        dependent edges are dropped, along with their guards and provenance.
+        Incoming range membership updates automatically via `_nodes`. Stored
+        `data_validations` for `key` are also dropped (`extracted_keys`
+        continues to track the vacated cell so in-place write-back clears it on
+        disk). Dependent formulas are not rewritten; callers collapsing nodes
+        must update dependents explicitly. Node hooks are not invoked. Absent
+        keys are a no-op. Does not validate remaining formulas; call
+        `validate_consistency` after collapsing nodes.
         """
         nk = normalize_key(key)
         if nk not in self._nodes:
@@ -1169,9 +2144,13 @@ class DependencyGraph:
                 self._remove_edge(nk, dep)
             for dependent in list(self._reverse_edges.get(nk, set())):
                 self._remove_edge(dependent, nk)
+            for rk in list(self._range_edges.get(nk, set())):
+                self._remove_range_edge(nk, rk)
             self._edges.pop(nk, None)
             self._reverse_edges.pop(nk, None)
+            self._range_edges.pop(nk, None)
         self._nodes.pop(nk, None)
+        self._spatial_index = None
         self._drop_validations_for((nk,))
         self.rebuild_adjacency()
 
@@ -1223,10 +2202,13 @@ class DependencyGraph:
 
         Incoming edges from occupancy (range expansion, whole-column/row
         members) are dropped when the dependent formula was not rewritten to
-        mention `new_key`. Remaining `GuardExpr` trees rewrite `CellRef` keys
-        and `RangeRef` endpoints. If the destination already has an incoming
-        edge from the same dependent, guards merge with `or_guard` (`None`
-        unconditional wins) and provenance merges with `merge_edge_provenance`.
+        mention `new_key`. For compact range edges, dependents whose AST was
+        rewritten have affected static range edges rederived from the rewritten
+        AST, while vacated interior occupancy drops automatically via `_nodes`.
+        Remaining `GuardExpr` trees rewrite `CellRef` keys and `RangeRef`
+        endpoints. If the destination already has an incoming edge from the
+        same dependent, guards merge with `or_guard` (`None` unconditional
+        wins) and provenance merges with `merge_edge_provenance`.
 
         Stored `data_validations` on `old_key` are relocated to `new_key` (and
         any stale entries at `new_key` are dropped). `ValidationDomainSuggestion`
@@ -1245,8 +2227,8 @@ class DependencyGraph:
         Raises:
             KeyError: If `old_key` is missing.
             ValueError: If `new_key` is not a single cell, already exists,
-                an affected formula is unparseable, or a range guard would
-                split across sheets.
+                an affected formula is unparseable, or a range edge / guard
+                would split across sheets.
         """
         self._require_materialized_edges("move_node")
         old_nk = normalize_key(old_key)
@@ -1262,7 +2244,7 @@ class DependencyGraph:
         if new_nk in self._nodes:
             raise ValueError(f"Cell {new_key} already exists in graph")
 
-        dependents = [key for key in self._iter_dependent_keys(old_nk) if key != old_nk]
+        dependents = [key for key in self.get_dependents(old_nk) if key != old_nk]
         self._require_rewritable_formula(node, old_nk)
         for dep_key in dependents:
             dep_node = self._nodes.get(dep_key)
@@ -1272,30 +2254,68 @@ class DependencyGraph:
         for guard in self._iter_guard_exprs():
             rewrite_guard_keys(guard, old_nk, new_nk)
 
+        has_ranges = self._has_range_edges()
+        range_rewrites: dict[
+            NodeKey,
+            dict[RangeKey, tuple[list[tuple[CellKey | RangeKey, GuardExpr | None]], bool]],
+        ] = {}
+
+        new_host_ast: AstNode | None = node.formula_ast
         if node.formula_ast is not None:
             rebased = rebase_relative_axes(node.formula_ast, old_anchor=old_nk, new_anchor=new_nk)
-            node.formula_ast = retarget_resolved_refs(
+            new_host_ast = retarget_resolved_refs(
                 rebased, old_key=old_nk, new_key=new_nk, anchor=new_nk
             )
+            if has_ranges and self.get_range_dependencies(old_nk):
+                host_rr = _collect_ast_range_targets(
+                    node.formula_ast,
+                    new_host_ast,
+                    old_anchor=old_nk,
+                    new_anchor=new_nk,
+                    named_ranges=self.named_ranges,
+                )
+                if host_rr:
+                    range_rewrites[old_nk] = host_rr
 
-        rewritten_dependents: list[NodeKey] = []
+        pending_dep_asts: list[tuple[NodeKey, Node, AstNode]] = []
         for dep_key in dependents:
             dep_node = self._nodes.get(dep_key)
             if dep_node is None or dep_node.formula_ast is None:
                 continue
+            dep_anchor = dep_node.address or dep_key
             new_ast = retarget_resolved_refs(
                 dep_node.formula_ast,
                 old_key=old_nk,
                 new_key=new_nk,
-                anchor=dep_node.address or dep_key,
+                anchor=dep_anchor,
             )
             if new_ast is dep_node.formula_ast:
                 continue
+            if has_ranges and self.get_range_dependencies(dep_key):
+                dep_rr = _collect_ast_range_targets(
+                    dep_node.formula_ast,
+                    new_ast,
+                    old_anchor=dep_anchor,
+                    new_anchor=dep_anchor,
+                    named_ranges=self.named_ranges,
+                )
+                if dep_rr:
+                    range_rewrites[dep_key] = dep_rr
+            pending_dep_asts.append((dep_key, dep_node, new_ast))
+
+        if node.formula_ast is not None:
+            node.formula_ast = new_host_ast
+        rewritten_dependents: list[NodeKey] = []
+        for dep_key, dep_node, new_ast in pending_dep_asts:
             dep_node.formula_ast = new_ast
             rewritten_dependents.append(dep_key)
 
         self._relocate_graph_identity(
-            old_nk, new_nk, node, rewritten_dependents=frozenset(rewritten_dependents)
+            old_nk,
+            new_nk,
+            node,
+            rewritten_dependents=frozenset(rewritten_dependents),
+            range_rewrites=range_rewrites,
         )
         if self.data_validations:
             from dataclasses import replace as dc_replace
@@ -1328,15 +2348,23 @@ class DependencyGraph:
         new_key: NodeKey,
         node: Node,
         rewritten_dependents: frozenset[NodeKey],
+        range_rewrites: Mapping[
+            NodeKey,
+            Mapping[RangeKey, tuple[list[tuple[CellKey | RangeKey, GuardExpr | None]], bool]],
+        ] = {},
     ) -> None:
         self._ensure_staging()
         old_edges = {src: set(dsts) for src, dsts in self._edges.items() if dsts}
         old_guards = dict(self._guards)
         old_prov = dict(self._edge_provenance)
+        old_range_edges = {src: set(rks) for src, rks in self._range_edges.items() if rks}
+        old_range_guards = dict(self._range_guards)
+        old_range_prov = dict(self._range_provenance)
 
         self._nodes.pop(old_key)
         node._relocate(new_key)
         self._nodes[new_key] = node
+        self._spatial_index = None
 
         def swap(key: NodeKey) -> NodeKey:
             return new_key if key == old_key else key
@@ -1358,17 +2386,60 @@ class DependencyGraph:
                 new_edges.setdefault(new_src, set()).add(new_dst)
                 new_reverse.setdefault(new_dst, set()).add(new_src)
                 new_ek = (new_src, new_dst)
-                guard_parts.setdefault(new_ek, []).append(old_guards.get((src, dst)))
+                g_old = old_guards.get((src, dst))
+                guard_parts.setdefault(new_ek, []).append(
+                    rewrite_guard_keys(g_old, old_key, new_key) if g_old is not None else None
+                )
                 prov_parts.setdefault(new_ek, []).append(old_prov.get((src, dst)))
+
+        range_guard_parts: dict[RangeEdgeKey, list[GuardExpr | None]] = {}
+        range_prov_parts: dict[RangeEdgeKey, list[EdgeProvenance | None]] = {}
+        new_range_edges: dict[NodeKey, set[RangeKey]] = {}
+        new_range_reverse: dict[RangeKey, set[NodeKey]] = {}
+        for src, rks in old_range_edges.items():
+            src_rewrites = range_rewrites.get(src)
+            new_src = swap(src)
+            for rk in sorted(rks):
+                rg_old = old_range_guards.get((src, rk))
+                rg_rewritten = (
+                    rewrite_guard_keys(rg_old, old_key, new_key) if rg_old is not None else None
+                )
+                rp = old_range_prov.get((src, rk))
+                rewrite_entry = src_rewrites.get(rk) if src_rewrites is not None else None
+                if rewrite_entry is None:
+                    emitted: list[tuple[CellKey | RangeKey, GuardExpr | None]] = [
+                        (rk, rg_rewritten)
+                    ]
+                else:
+                    target_entries, has_any_ast_guard = rewrite_entry
+                    if len(target_entries) > 1 and has_any_ast_guard:
+                        emitted = target_entries
+                    else:
+                        emitted = [(target, rg_rewritten) for target, _ in target_entries]
+                for target, target_guard in emitted:
+                    if isinstance(target, CellKey):
+                        new_edges.setdefault(new_src, set()).add(target)
+                        new_reverse.setdefault(target, set()).add(new_src)
+                        new_ek = (new_src, target)
+                        guard_parts.setdefault(new_ek, []).append(target_guard)
+                        prov_parts.setdefault(new_ek, []).append(rp)
+                    else:
+                        new_range_edges.setdefault(new_src, set()).add(target)
+                        new_range_reverse.setdefault(target, set()).add(new_src)
+                        new_rek = (new_src, target)
+                        range_guard_parts.setdefault(new_rek, []).append(target_guard)
+                        range_prov_parts.setdefault(new_rek, []).append(rp)
 
         self._edges = new_edges
         self._reverse_edges = new_reverse
+        self._range_edges = new_range_edges
+        self._range_reverse_edges = new_range_reverse
 
         self._guards = {}
         for ek, parts in guard_parts.items():
             merged = _or_merge_optional_guards(parts)
             if merged is not None:
-                self._guards[ek] = rewrite_guard_keys(merged, old_key, new_key)
+                self._guards[ek] = merged
 
         self._edge_provenance = {}
         for ek, parts in prov_parts.items():
@@ -1377,6 +2448,20 @@ class DependencyGraph:
                 merged_prov = merge_edge_provenance(merged_prov, part)
             if merged_prov is not None:
                 self._edge_provenance[ek] = merged_prov
+
+        self._range_guards = {}
+        for rek, parts in range_guard_parts.items():
+            merged = _or_merge_optional_guards(parts)
+            if merged is not None:
+                self._range_guards[rek] = merged
+
+        self._range_provenance = {}
+        for rek, parts in range_prov_parts.items():
+            merged_prov = None
+            for part in parts:
+                merged_prov = merge_edge_provenance(merged_prov, part)
+            if merged_prov is not None:
+                self._range_provenance[rek] = merged_prov
 
         if self.leaf_classification is not None and old_key in self.leaf_classification:
             self.leaf_classification[new_key] = self.leaf_classification.pop(old_key)
@@ -1390,7 +2475,7 @@ class DependencyGraph:
             if node is None:
                 continue
             normalized = node.normalized_formula
-            for dep in self._iter_dep_keys(key):
+            for dep in self._iter_direct_dep_keys(key):
                 prov = self._edge_provenance.get((key, dep))
                 if prov is None or DependencyCause.direct_ref not in prov.causes:
                     continue
@@ -1513,14 +2598,24 @@ class DependencyGraph:
         )
 
     def roots(self) -> Iterator[NodeKey]:
-        """Iterate keys with no in-graph dependents."""
+        """Iterate keys with no in-graph dependents (direct or via ranges)."""
         self._require_materialized_edges("roots")
         return self._iter_roots()
 
     def _iter_roots(self) -> Iterator[NodeKey]:
+        if not self._has_range_edges():
+            for key in self._nodes:
+                if not any(self._iter_direct_dependent_keys(key)):
+                    yield key
+            return
+        idx = self._get_spatial_index()
         for key in self._nodes:
-            if not any(self._iter_dependent_keys(key)):
-                yield key
+            if any(self._iter_direct_dependent_keys(key)):
+                continue
+            coords = parse_cell_key_coords(key)
+            if coords is not None and idx.has_containing_range(coords[0], coords[1], coords[2]):
+                continue
+            yield key
 
     # ---- adjacency helpers for cycle/order analysis ------------------------
 
@@ -1559,38 +2654,98 @@ class DependencyGraph:
         self._ensure_csr()
         n = len(self._csr_keys)
         keys = self._csr_keys
+        r_count = len(self._range_keys)
+        total_v = n + r_count
 
-        def all_neighbors(i: int) -> Iterator[int]:
-            return self._csr_neighbor_ids(i)
+        if r_count == 0:
 
-        def uncond_neighbors(i: int) -> Iterator[int]:
-            return self._csr_neighbor_ids(i, unguarded_only=True)
+            def members_for_range(r: int) -> Iterator[int]:
+                return iter(())
 
-        must_id_sccs = _scc_cycle_ids(n, uncond_neighbors)
-        must_sccs = [{keys[i] for i in scc} for scc in must_id_sccs]
-        example_must = _find_cycle_path_ids(uncond_neighbors, keys, must_id_sccs)
+            def all_neighbors(v: int) -> Iterator[int]:
+                return self._csr_neighbor_ids(v)
 
+            def uncond_neighbors(v: int) -> Iterator[int]:
+                return self._csr_neighbor_ids(v, unguarded_only=True)
+        else:
+            idx = self._get_spatial_index()
+            range_rects = self._range_rects
+            cell_range_ptr = self._cell_range_ptr
+            cell_range_idx = self._cell_range_idx
+            range_guard_id = self._range_guard_id
+            row_ptr = self._row_ptr
+            col_idx = self._col_idx
+            guard_id = self._guard_id
+
+            def members_for_range(r: int) -> Iterator[int]:
+                return idx.iter_member_cell_ids(range_rects[r])
+
+            def all_neighbors(v: int) -> Iterator[int]:
+                if v < n:
+                    for k in range(row_ptr[v], row_ptr[v + 1]):
+                        yield col_idx[k]
+                    for k in range(cell_range_ptr[v], cell_range_ptr[v + 1]):
+                        yield n + cell_range_idx[k]
+                    return
+                yield from idx.iter_member_cell_ids(range_rects[v - n])
+
+            def uncond_neighbors(v: int) -> Iterator[int]:
+                if v < n:
+                    for k in range(row_ptr[v], row_ptr[v + 1]):
+                        if not guard_id[k]:
+                            yield col_idx[k]
+                    for k in range(cell_range_ptr[v], cell_range_ptr[v + 1]):
+                        if not range_guard_id[k]:
+                            yield n + cell_range_idx[k]
+                    return
+                yield from idx.iter_member_cell_ids(range_rects[v - n])
+
+        must_id_sccs = _scc_cycle_ids(total_v, uncond_neighbors)
+        must_sccs = [{keys[i] for i in scc if i < n} for scc in must_id_sccs]
+        example_must = _find_cycle_path_ids(uncond_neighbors, keys, must_id_sccs, n_cells=n)
+
+        may_vid_sccs: list[set[int]] = []
         may_sccs: list[set[NodeKey]] = []
         example_may: list[NodeKey] | None = None
-        for scc_ids in _scc_cycle_ids(n, all_neighbors):
-            scc = {keys[i] for i in scc_ids}
-            if _subgraph_has_cycle_ids(set(scc_ids), uncond_neighbors):
-                continue
-            seed = _seed_guard_constraints(env, _scc_guard_keys(self, scc, aliases))
-            # Report the residual components that still carry a feasible cycle.
-            may_sccs.extend(
-                sub
-                for sub in _edge_refuted_sub_sccs(
-                    self, scc, seed, cell_type_env=env, aliases=aliases, cone=cone
+        if len(self._guard_exprs) > 1:
+            for scc_vids in _scc_cycle_ids(total_v, all_neighbors):
+                scc_vid_set = set(scc_vids)
+                if _subgraph_has_cycle_ids(scc_vid_set, uncond_neighbors):
+                    continue
+                seed = _seed_guard_constraints(
+                    env,
+                    _scc_guard_keys(self, scc_vid_set, aliases),
                 )
-                if _subgraph_has_feasible_cycle(
-                    self, sub, cell_type_env=env, aliases=aliases, cone=cone, seed=seed
-                )
-            )
+                # Report the residual components that still carry a feasible cycle.
+                for sub_vids in _edge_refuted_sub_sccs(
+                    self,
+                    scc_vid_set,
+                    seed,
+                    cell_type_env=env,
+                    aliases=aliases,
+                    cone=cone,
+                    members_for_range=members_for_range,
+                ):
+                    if _subgraph_has_feasible_cycle(
+                        self,
+                        sub_vids,
+                        cell_type_env=env,
+                        aliases=aliases,
+                        cone=cone,
+                        seed=seed,
+                        members_for_range=members_for_range,
+                    ):
+                        may_vid_sccs.append(sub_vids)
+                        may_sccs.append({keys[v] for v in sub_vids if v < n})
 
-        if may_sccs:
+        if may_vid_sccs:
             example_may = _find_feasible_cycle_path(
-                self, may_sccs[0], cell_type_env=env, aliases=aliases, cone=cone
+                self,
+                may_vid_sccs[0],
+                cell_type_env=env,
+                aliases=aliases,
+                cone=cone,
+                members_for_range=members_for_range,
             )
 
         return CycleReport(
@@ -1673,30 +2828,115 @@ class DependencyGraph:
             )
 
         self._ensure_csr()
+        keys = self._csr_keys
+        n = len(keys)
+        r_count = len(self._range_keys)
+        node_index = self._node_index
+        sorted_keys = self._workbook_sorted_keys(keys)
+        rank = [0] * n
+        for pos_idx, k in enumerate(sorted_keys):
+            rank[node_index[k]] = pos_idx
+        exclude_ids = {node_index[k] for k in exclude if k in node_index}
+
+        row_ptr = self._row_ptr
+        col_idx = self._col_idx
+        guard_id = self._guard_id
+        cell_range_ptr = self._cell_range_ptr
+        cell_range_idx = self._cell_range_idx
+        range_guard_id = self._range_guard_id
+        range_rects = self._range_rects
+        idx = self._get_spatial_index() if r_count > 0 else None
+        range_rank: list[int] = []
+        if r_count > 0:
+            if self.sheet_order:
+                sheet_pos = {s: i for i, s in enumerate(self.sheet_order)}
+                fallback_pos = len(sheet_pos)
+                range_order = sorted(
+                    range(r_count),
+                    key=lambda r: (
+                        sheet_pos.get(range_rects[r].sheet, fallback_pos),
+                        range_rects[r].sheet,
+                        range_rects[r].start_row,
+                        range_rects[r].start_col,
+                        range_rects[r].end_row,
+                        range_rects[r].end_col,
+                    ),
+                )
+            else:
+                range_order = sorted(
+                    range(r_count),
+                    key=lambda r: (
+                        range_rects[r].sheet,
+                        range_rects[r].start_row,
+                        range_rects[r].start_col,
+                        range_rects[r].end_row,
+                        range_rects[r].end_col,
+                    ),
+                )
+            range_rank = [0] * r_count
+            for pos_idx, r in enumerate(range_order):
+                range_rank[r] = pos_idx
+
         order: list[NodeKey] = []
-        perm: set[NodeKey] = set()
-        temp: set[NodeKey] = set()
+        perm = bytearray(n + r_count)
+        temp = bytearray(n + r_count)
 
-        def visit(n: NodeKey) -> None:
-            if n in perm:
+        def iter_children(v: int) -> Iterator[int]:
+            if v < n:
+                direct = [
+                    col_idx[k]
+                    for k in range(row_ptr[v], row_ptr[v + 1])
+                    if not guard_id[k] and col_idx[k] not in exclude_ids
+                ]
+                if len(direct) > 1:
+                    direct.sort(key=rank.__getitem__)
+                yield from direct
+                if r_count == 0:
+                    return
+                r_start, r_end = cell_range_ptr[v], cell_range_ptr[v + 1]
+                if r_start == r_end:
+                    return
+                hubs = [
+                    n + cell_range_idx[k] for k in range(r_start, r_end) if not range_guard_id[k]
+                ]
+                if len(hubs) > 1:
+                    hubs.sort(key=lambda h: range_rank[h - n])
+                yield from hubs
                 return
-            if n in temp:
-                raise CycleError(f"Cycle detected involving {n}", [n], is_must_cycle=True)
-            temp.add(n)
-            for dep in self._workbook_sorted_keys(self._iter_unguarded_dep_keys(n)):
-                if dep in exclude:
-                    continue
-                if dep in self._nodes and dep not in exclude:
-                    visit(dep)
-            temp.remove(n)
-            perm.add(n)
-            order.append(n)
+            assert idx is not None
+            if exclude_ids:
+                for cid in idx.iter_member_cell_ids(range_rects[v - n]):
+                    if cid not in exclude_ids:
+                        yield cid
+            else:
+                yield from idx.iter_member_cell_ids(range_rects[v - n])
 
-        for key in self._workbook_sorted_keys(self._nodes.keys()):
-            if key in exclude:
+        for root_key in sorted_keys:
+            root = node_index[root_key]
+            if root in exclude_ids or perm[root]:
                 continue
-            if key not in perm:
-                visit(key)
+            temp[root] = 1
+            stack: list[tuple[int, Iterator[int]]] = [(root, iter_children(root))]
+            while stack:
+                v, it = stack[-1]
+                try:
+                    w = next(it)
+                except StopIteration:
+                    stack.pop()
+                    temp[v] = 0
+                    perm[v] = 1
+                    if v < n:
+                        order.append(keys[v])
+                    continue
+                if perm[w]:
+                    continue
+                if temp[w]:
+                    bad_key = keys[w] if w < n else (keys[v] if v < n else root_key)
+                    raise CycleError(
+                        f"Cycle detected involving {bad_key}", [bad_key], is_must_cycle=True
+                    )
+                temp[w] = 1
+                stack.append((w, iter_children(w)))
 
         return order
 
@@ -1738,6 +2978,7 @@ class DependencyGraph:
         """
         self._require_materialized_edges("compress_identity_transits")
         from .compression import (
+            candidate_blocked_by_range_membership,
             clear_identity_singleton_ref_cache,
             compression_safe_provenance,
             identity_rewrite_sites_are_cell_refs,
@@ -1763,6 +3004,8 @@ class DependencyGraph:
                     continue
                 if t_key in collapse_preserve:
                     continue
+                if candidate_blocked_by_range_membership(self, t_key):
+                    continue
                 r_key = is_identity_transit(self, t_key)
                 if r_key is None:
                     continue
@@ -1778,6 +3021,8 @@ class DependencyGraph:
                 if not ok:
                     continue
                 if not identity_rewrite_sites_are_cell_refs(self, t_key, dependents_t):
+                    continue
+                if not self._can_rewrite_transit_guards(dependents_t, t_key, r_key):
                     continue
 
                 dependents_before = list(dependents_t)
@@ -1825,6 +3070,7 @@ class DependencyGraph:
         from .compression import (
             IdentityTransitCompressionRecord,
             _incoming_edge_substitutable,
+            candidate_blocked_by_range_membership,
             clear_identity_singleton_ref_cache,
             compression_safe_provenance,
             dependent_context_substitutable,
@@ -1853,6 +3099,8 @@ class DependencyGraph:
                     continue
                 if t_key in collapse_preserve:
                     continue
+                if candidate_blocked_by_range_membership(self, t_key):
+                    continue
 
                 r_key = is_identity_transit(self, t_key)
                 if r_key is not None:
@@ -1868,6 +3116,8 @@ class DependencyGraph:
                     if not ok:
                         continue
                     if not identity_rewrite_sites_are_cell_refs(self, t_key, dependents_t):
+                        continue
+                    if not self._can_rewrite_transit_guards(dependents_t, t_key, r_key):
                         continue
 
                     dependents_before = list(dependents_t)
@@ -1941,6 +3191,45 @@ class DependencyGraph:
         self._guards.pop(ek, None)
         self._edge_provenance.pop(ek, None)
 
+    def _remove_range_edge(self, from_key: NodeKey, range_key: RangeKey) -> None:
+        self._ensure_staging()
+        _discard_key_set(self._range_edges, from_key, range_key)
+        _discard_key_set(self._range_reverse_edges, range_key, from_key)
+        rek = (from_key, range_key)
+        self._range_guards.pop(rek, None)
+        self._range_provenance.pop(rek, None)
+        self._spatial_index = None
+
+    def _can_rewrite_transit_guards(
+        self,
+        dependents: Iterable[NodeKey],
+        t_key: NodeKey,
+        r_key: NodeKey,
+    ) -> bool:
+        """Return whether all guards on `dependents`' outgoing edges can safely rewrite `t_key -> r_key`."""
+        for d_key in dependents:
+            for dep in self._edges.get(d_key, ()):
+                g = self._guards.get((d_key, dep))
+                if g is None:
+                    continue
+                if _guard_has_range_ref_covering_key(g, t_key):
+                    return False
+                try:
+                    rewrite_guard_keys(g, t_key, r_key)
+                except ValueError:
+                    return False
+            for rk in self._range_edges.get(d_key, ()):
+                rg = self._range_guards.get((d_key, rk))
+                if rg is None:
+                    continue
+                if _guard_has_range_ref_covering_key(rg, t_key):
+                    return False
+                try:
+                    rewrite_guard_keys(rg, t_key, r_key)
+                except ValueError:
+                    return False
+        return True
+
     def _compress_one_transit(
         self,
         t_key: NodeKey,
@@ -1958,6 +3247,8 @@ class DependencyGraph:
         for d_key in list(self._reverse_edges.get(t_key, set())):
             prov = self._edge_provenance.get((d_key, t_key))
             guard = self._guards.get((d_key, t_key))
+            if guard is not None:
+                guard = rewrite_guard_keys(guard, t_key, r_key)
             d_node = self._nodes.get(d_key)
             if d_node is None:
                 continue
@@ -1997,6 +3288,20 @@ class DependencyGraph:
                 self._invalidate_formula_shapes()
 
             self._remove_edge(d_key, t_key)
+
+            # Rewrite guards mentioning `t_key` on all surviving direct and range
+            # edges of `d_key` before merging the forwarded edge `(d_key, r_key)`.
+            for dep in list(self._edges.get(d_key, set())):
+                ek = (d_key, dep)
+                existing_guard = self._guards.get(ek)
+                if existing_guard is not None:
+                    self._guards[ek] = rewrite_guard_keys(existing_guard, t_key, r_key)
+            for rk in list(self._range_edges.get(d_key, set())):
+                rek = (d_key, rk)
+                existing_rguard = self._range_guards.get(rek)
+                if existing_rguard is not None:
+                    self._range_guards[rek] = rewrite_guard_keys(existing_rguard, t_key, r_key)
+
             new_prov = direct_provenance_for_key_in_normalized(new_norm, r_key)
             self.add_edge(d_key, r_key, guard=guard, provenance=new_prov)
 
@@ -2019,21 +3324,36 @@ class DependencyGraph:
         self._nodes.pop(t_key, None)
         self._edges.pop(t_key, None)
         self._reverse_edges.pop(t_key, None)
+        if self._spatial_index is not None:
+            self._spatial_index.invalidate_forward()
 
     def _is_dependency_reachable(self, start: NodeKey, target: NodeKey) -> bool:
         """Return whether `target` is reachable from `start` along dependency edges."""
         if start == target:
             return True
-        seen: set[NodeKey] = {start}
-        stack = list(self._iter_dep_keys(start))
+        seen_cells: set[NodeKey] = {start}
+        seen_ranges: set[RangeKey] = set()
+        stack: list[NodeKey] = [start]
+        has_ranges = self._has_range_edges()
         while stack:
             key = stack.pop()
-            if key == target:
-                return True
-            if key in seen:
-                continue
-            seen.add(key)
-            stack.extend(self._iter_dep_keys(key))
+            for dep in self._iter_direct_dep_keys(key):
+                if dep == target:
+                    return True
+                if dep not in seen_cells:
+                    seen_cells.add(dep)
+                    stack.append(dep)
+            if has_ranges:
+                for rk in self._iter_range_dep_keys(key):
+                    if rk in seen_ranges:
+                        continue
+                    seen_ranges.add(rk)
+                    for member in self._iter_range_member_keys(rk):
+                        if member == target:
+                            return True
+                        if member not in seen_cells:
+                            seen_cells.add(member)
+                            stack.append(member)
         return False
 
     def _inline_one_node(
@@ -2105,7 +3425,7 @@ class DependencyGraph:
         t_dep_guards = {dep: self._guards.get((t_key, dep)) for dep in t_deps}
         old_dependent_provenance: dict[NodeKey, EdgeProvenance] = {}
         for dep in d_other_deps:
-            prov = self.get_edge_attrs(d_key, dep).provenance
+            prov = self.get_direct_edge_attrs(d_key, dep).provenance
             if isinstance(prov, EdgeProvenance):
                 old_dependent_provenance[dep] = prov
 
@@ -2139,6 +3459,223 @@ class DependencyGraph:
         self._nodes.pop(t_key, None)
         self._edges.pop(t_key, None)
         self._reverse_edges.pop(t_key, None)
+        if self._spatial_index is not None:
+            self._spatial_index.invalidate_forward()
+
+
+def _conjoin_optional_guards(a: GuardExpr | None, b: GuardExpr | None) -> GuardExpr | None:
+    """Conjoin two optional branch guards (`None` is unconditional/opaque)."""
+    if a is None:
+        return b
+    if b is None:
+        return a
+    if a == b:
+        return a
+    return intern_guard(And((a, b)))
+
+
+def _collect_ast_range_targets(
+    old_ast: AstNode,
+    new_ast: AstNode,
+    *,
+    old_anchor: CellKey | str,
+    new_anchor: CellKey | str,
+    named_ranges: dict[str, tuple[str, str]] | None = None,
+) -> dict[RangeKey, tuple[list[tuple[CellKey | RangeKey, GuardExpr | None]], bool]]:
+    """Return `{old_range_key: ([(new_target, branch_guard), ...], has_ast_guard)}`.
+
+    Walks `(old_ast, new_ast)` in lockstep while tracking enclosing conditional
+    branch guards (`IF`, `IFS`, `CHOOSE`, `SWITCH`) parsed from `new_ast`. When
+    multiple differently oriented references canonicalize to the same
+    `old_range_key` (for example `IF(Z1=1,SUM(A1:B2),0)+SUM(B1:A2)`), moving
+    one corner (`A1 -> D1`) splits them into distinct rectangles and preserves
+    each target's exact branch guard rather than copying the pre-move merged
+    guard onto every split target.
+    """
+    from .parser import parse_guard_expr
+
+    try:
+        new_sheet, _ = parse_address(str(new_anchor))
+    except ValueError:
+        new_sheet = ""
+
+    def _parse_cond(node: AstNode) -> GuardExpr | None:
+        rendered = unparse_normalized_formula(node, anchor=new_anchor)
+        expr_text = rendered[1:] if rendered.startswith("=") else rendered
+        return parse_guard_expr(expr_text, current_sheet=new_sheet, named_ranges=named_ranges)
+
+    # old_rk -> target -> list of occurrence branch guards
+    all_target_guards: dict[RangeKey, dict[CellKey | RangeKey, list[GuardExpr | None]]] = {}
+    changed_keys: set[RangeKey] = set()
+    ast_guarded_keys: set[RangeKey] = set()
+
+    def walk(old_cur: AstNode, new_cur: AstNode, branch_guard: GuardExpr | None) -> None:
+        if isinstance(old_cur, RangeNode) and isinstance(new_cur, RangeNode):
+            old_s = resolve_cell_ref(old_cur.start_ref, old_anchor)
+            old_e = resolve_cell_ref(old_cur.end_ref, old_anchor)
+            new_s = resolve_cell_ref(new_cur.start_ref, new_anchor)
+            new_e = resolve_cell_ref(new_cur.end_ref, new_anchor)
+            try:
+                old_parsed = parse_node_key(f"{old_s}:{old_e}")
+            except ValueError:
+                return
+            if not isinstance(old_parsed, RangeKey):
+                return
+            if old_s == new_s and old_e == new_e:
+                new_parsed: CellKey | RangeKey = old_parsed
+            else:
+                try:
+                    parsed = parse_node_key(f"{new_s}:{new_e}")
+                except ValueError as exc:
+                    raise ValueError(
+                        f"move_node would split range {old_parsed} across sheets ({new_s}:{new_e})"
+                    ) from exc
+                if not isinstance(parsed, (CellKey, RangeKey)):
+                    return
+                new_parsed = parsed
+                if new_parsed != old_parsed:
+                    changed_keys.add(old_parsed)
+            if branch_guard is not None:
+                ast_guarded_keys.add(old_parsed)
+            all_target_guards.setdefault(old_parsed, {}).setdefault(new_parsed, []).append(
+                branch_guard
+            )
+            return
+
+        if isinstance(old_cur, FunctionCallNode) and isinstance(new_cur, FunctionCallNode):
+            fn = new_cur.name.upper()
+            n_args = len(new_cur.args)
+            if fn == "IF" and n_args in (2, 3):
+                walk(old_cur.args[0], new_cur.args[0], branch_guard)
+                cond_guard = _parse_cond(new_cur.args[0])
+                walk(
+                    old_cur.args[1],
+                    new_cur.args[1],
+                    _conjoin_optional_guards(branch_guard, cond_guard),
+                )
+                if n_args == 3:
+                    else_cond = None if cond_guard is None else intern_guard(Not(cond_guard))
+                    walk(
+                        old_cur.args[2],
+                        new_cur.args[2],
+                        _conjoin_optional_guards(branch_guard, else_cond),
+                    )
+                return
+            if fn == "IFS" and n_args >= 2:
+                pair_count = n_args // 2
+                prev_negs: list[GuardExpr] = []
+                for idx_p in range(pair_count):
+                    c_i = idx_p * 2
+                    v_i = c_i + 1
+                    walk(old_cur.args[c_i], new_cur.args[c_i], branch_guard)
+                    cond_guard = _parse_cond(new_cur.args[c_i])
+                    if cond_guard is None:
+                        step_guard: GuardExpr | None = None
+                    else:
+                        ops: list[GuardExpr] = [cond_guard, *prev_negs]
+                        step_guard = ops[0] if len(ops) == 1 else intern_guard(And(tuple(ops)))
+                        prev_negs.append(intern_guard(Not(cond_guard)))
+                    walk(
+                        old_cur.args[v_i],
+                        new_cur.args[v_i],
+                        _conjoin_optional_guards(branch_guard, step_guard),
+                    )
+                if n_args % 2 == 1:
+                    default_guard: GuardExpr | None = (
+                        None
+                        if not prev_negs
+                        else (
+                            prev_negs[0]
+                            if len(prev_negs) == 1
+                            else intern_guard(And(tuple(prev_negs)))
+                        )
+                    )
+                    walk(
+                        old_cur.args[-1],
+                        new_cur.args[-1],
+                        _conjoin_optional_guards(branch_guard, default_guard),
+                    )
+                return
+            if fn == "CHOOSE" and n_args >= 2:
+                walk(old_cur.args[0], new_cur.args[0], branch_guard)
+                index_expr = _parse_cond(new_cur.args[0])
+                for choice_idx in range(1, n_args):
+                    choice_guard = (
+                        None
+                        if index_expr is None
+                        else intern_guard(Compare(index_expr, "=", GuardLiteral(choice_idx)))
+                    )
+                    walk(
+                        old_cur.args[choice_idx],
+                        new_cur.args[choice_idx],
+                        _conjoin_optional_guards(branch_guard, choice_guard),
+                    )
+                return
+            if fn == "SWITCH" and n_args >= 3:
+                walk(old_cur.args[0], new_cur.args[0], branch_guard)
+                expr_ge = _parse_cond(new_cur.args[0])
+                rem = n_args - 1
+                pair_count = rem // 2
+                match_negs: list[GuardExpr] = []
+                for idx_p in range(pair_count):
+                    v_i = 1 + idx_p * 2
+                    r_i = v_i + 1
+                    walk(old_cur.args[v_i], new_cur.args[v_i], branch_guard)
+                    val_ge = _parse_cond(new_cur.args[v_i])
+                    match_g = (
+                        None
+                        if expr_ge is None or val_ge is None
+                        else intern_guard(Compare(expr_ge, "=", val_ge))
+                    )
+                    if match_g is None:
+                        case_g: GuardExpr | None = None
+                    else:
+                        ops2: list[GuardExpr] = [match_g, *match_negs]
+                        case_g = ops2[0] if len(ops2) == 1 else intern_guard(And(tuple(ops2)))
+                        match_negs.append(intern_guard(Not(match_g)))
+                    walk(
+                        old_cur.args[r_i],
+                        new_cur.args[r_i],
+                        _conjoin_optional_guards(branch_guard, case_g),
+                    )
+                if rem % 2 == 1:
+                    default_sw: GuardExpr | None = (
+                        None
+                        if not match_negs
+                        else (
+                            match_negs[0]
+                            if len(match_negs) == 1
+                            else intern_guard(And(tuple(match_negs)))
+                        )
+                    )
+                    walk(
+                        old_cur.args[-1],
+                        new_cur.args[-1],
+                        _conjoin_optional_guards(branch_guard, default_sw),
+                    )
+                return
+            for oa, na in zip(old_cur.args, new_cur.args, strict=True):
+                walk(oa, na, branch_guard)
+            return
+
+        if isinstance(old_cur, BinaryOpNode) and isinstance(new_cur, BinaryOpNode):
+            walk(old_cur.left, new_cur.left, branch_guard)
+            walk(old_cur.right, new_cur.right, branch_guard)
+            return
+        if isinstance(old_cur, UnaryOpNode) and isinstance(new_cur, UnaryOpNode):
+            walk(old_cur.operand, new_cur.operand, branch_guard)
+
+    walk(old_ast, new_ast, None)
+    out: dict[RangeKey, tuple[list[tuple[CellKey | RangeKey, GuardExpr | None]], bool]] = {}
+    for rk in all_target_guards:
+        if rk not in changed_keys:
+            continue
+        entries = [
+            (target, _or_merge_optional_guards(guards))
+            for target, guards in all_target_guards[rk].items()
+        ]
+        out[rk] = (entries, rk in ast_guarded_keys)
+    return out
 
 
 def _collect_graph_keys(g: DependencyGraph) -> list[str]:
@@ -2149,9 +3686,9 @@ def _collect_graph_keys(g: DependencyGraph) -> list[str]:
 
     for k in g._nodes:
         add(k)
-        for d in g._iter_dep_keys(k):
+        for d in g._iter_direct_dep_keys(k):
             add(d)
-        for d in g._iter_dependent_keys(k):
+        for d in g._iter_direct_dependent_keys(k):
             add(d)
     for a, b in g._guards:
         add(a)
@@ -2159,6 +3696,12 @@ def _collect_graph_keys(g: DependencyGraph) -> list[str]:
     for a, b in g._edge_provenance:
         add(a)
         add(b)
+    for a in g._range_edges:
+        add(a)
+    for a, _rk in g._range_guards:
+        add(a)
+    for a, _rk in g._range_provenance:
+        add(a)
     for guard in g._iter_guard_exprs():
         _guard_collect_cellref_keys(guard, add)
     if g.leaf_classification:
@@ -2213,60 +3756,67 @@ def _scc_cycle_ids(
     neighbors: Callable[[int], Iterable[int]],
 ) -> list[list[int]]:
     """Return cyclic SCCs as lists of node ids (size>1 or self-loop)."""
-    sccs = _tarjan_scc_ids(n, neighbors)
-    out: list[list[int]] = []
-    for scc in sccs:
-        if len(scc) > 1:
-            out.append(scc)
-            continue
-        (v,) = scc
-        if any(w == v for w in neighbors(v)):
-            out.append(scc)
-    return out
+    sccs, self_loop = _tarjan_scc_ids(n, neighbors)
+    return [scc for scc in sccs if len(scc) > 1 or self_loop[scc[0]]]
 
 
 def _tarjan_scc_ids(
     n: int,
     neighbors: Callable[[int], Iterable[int]],
-) -> list[list[int]]:
+) -> tuple[list[list[int]], bytearray]:
+    """Iterative Tarjan's strongly connected components over `0 .. n - 1`."""
     index = 0
     stack: list[int] = []
-    on_stack = [False] * n
+    on_stack = bytearray(n)
+    self_loop = bytearray(n)
     indices = [-1] * n
     lowlinks = [0] * n
     result: list[list[int]] = []
 
-    def strongconnect(v: int) -> None:
-        nonlocal index
-        indices[v] = index
-        lowlinks[v] = index
+    for root in range(n):
+        if indices[root] >= 0:
+            continue
+        indices[root] = index
+        lowlinks[root] = index
         index += 1
-        stack.append(v)
-        on_stack[v] = True
+        stack.append(root)
+        on_stack[root] = 1
+        call_stack: list[tuple[int, Iterator[int]]] = [(root, iter(neighbors(root)))]
 
-        for w in neighbors(v):
+        while call_stack:
+            v, it = call_stack[-1]
+            try:
+                w = next(it)
+            except StopIteration:
+                call_stack.pop()
+                if lowlinks[v] == indices[v]:
+                    scc: list[int] = []
+                    while True:
+                        node = stack.pop()
+                        on_stack[node] = 0
+                        scc.append(node)
+                        if node == v:
+                            break
+                    result.append(scc)
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    if lowlinks[v] < lowlinks[parent]:
+                        lowlinks[parent] = lowlinks[v]
+                continue
+
+            if w == v:
+                self_loop[v] = 1
             if indices[w] < 0:
-                strongconnect(w)
-                if lowlinks[w] < lowlinks[v]:
-                    lowlinks[v] = lowlinks[w]
+                indices[w] = index
+                lowlinks[w] = index
+                index += 1
+                stack.append(w)
+                on_stack[w] = 1
+                call_stack.append((w, iter(neighbors(w))))
             elif on_stack[w] and indices[w] < lowlinks[v]:
                 lowlinks[v] = indices[w]
 
-        if lowlinks[v] == indices[v]:
-            scc: list[int] = []
-            while True:
-                w = stack.pop()
-                on_stack[w] = False
-                scc.append(w)
-                if w == v:
-                    break
-            result.append(scc)
-
-    for v in range(n):
-        if indices[v] < 0:
-            strongconnect(v)
-
-    return result
+    return result, self_loop
 
 
 def _subgraph_has_cycle_ids(
@@ -2287,42 +3837,60 @@ def _subgraph_has_cycle_ids(
     return bool(_scc_cycle_ids(len(ordered), local_neighbors))
 
 
+def _project_virtual_cycle_path(
+    path: list[int],
+    keys: Sequence[NodeKey],
+    n_cells: int,
+) -> list[NodeKey]:
+    """Strip virtual range hub vertices (`>= n_cells`) from a closed cycle path."""
+    body = [keys[v] for v in path[:-1] if v < n_cells]
+    if not body:
+        return []
+    body.append(body[0])
+    return body
+
+
 def _find_cycle_path_ids(
     neighbors: Callable[[int], Iterable[int]],
     keys: Sequence[NodeKey],
     cyclic_sccs: list[list[int]],
+    *,
+    n_cells: int | None = None,
 ) -> list[NodeKey] | None:
-    """Find one cycle path within the cyclic SCCs (best-effort)."""
+    """Find one cycle path within the cyclic SCCs (best-effort, iterative)."""
     allowed = {node for scc in cyclic_sccs for node in scc}
     if not allowed:
         return None
+    cell_limit = len(keys) if n_cells is None else n_cells
     visited: set[int] = set()
-    stack: list[int] = []
     in_stack: set[int] = set()
 
-    def dfs(v: int) -> list[int] | None:
-        visited.add(v)
-        stack.append(v)
-        in_stack.add(v)
-        for w in neighbors(v):
+    for start in allowed:
+        if start in visited:
+            continue
+        visited.add(start)
+        path_stack: list[int] = [start]
+        in_stack.add(start)
+        call_stack: list[tuple[int, Iterator[int]]] = [(start, iter(neighbors(start)))]
+        while call_stack:
+            v, it = call_stack[-1]
+            try:
+                w = next(it)
+            except StopIteration:
+                call_stack.pop()
+                path_stack.pop()
+                in_stack.remove(v)
+                continue
             if w not in allowed:
                 continue
             if w in in_stack:
-                i = stack.index(w)
-                return stack[i:] + [w]
+                i = path_stack.index(w)
+                return _project_virtual_cycle_path(path_stack[i:] + [w], keys, cell_limit)
             if w not in visited:
-                out = dfs(w)
-                if out is not None:
-                    return out
-        stack.pop()
-        in_stack.remove(v)
-        return None
-
-    for start in allowed:
-        if start not in visited:
-            path = dfs(start)
-            if path is not None:
-                return [keys[i] for i in path]
+                visited.add(w)
+                path_stack.append(w)
+                in_stack.add(w)
+                call_stack.append((w, iter(neighbors(w))))
     return None
 
 
@@ -2368,34 +3936,98 @@ def _apply_guard_constraints(
     return [] if nxt is None else [nxt]
 
 
-def _intra_scc_edges(
-    graph: DependencyGraph, nodes: set[NodeKey]
-) -> Iterator[tuple[NodeKey, NodeKey, GuardExpr | None]]:
-    """Yield `(v, w, guard)` for every edge with both endpoints in `nodes`."""
-    for v in nodes:
-        for raw_w in graph._iter_dep_keys(v):
-            w = graph._resolve_graph_endpoint(raw_w)
-            if w is None or w not in nodes:
-                continue
-            guard = graph._stored_guard(v, raw_w)
-            if guard is None:
-                guard = graph._stored_guard(v, w)
-            yield v, w, guard
+def _default_range_members(graph: DependencyGraph) -> Callable[[int], Iterable[int]]:
+    """Build a streaming `range_id -> member cell_ids` lookup over `graph`."""
+    r_count = len(graph._range_keys)
+    if r_count == 0:
+        return lambda _r: ()
+    idx = graph._get_spatial_index()
+    rects = graph._range_rects
+
+    def lookup(r: int) -> Iterator[int]:
+        return idx.iter_member_cell_ids(rects[r])
+
+    return lookup
+
+
+def _iter_intra_scc_outgoing(
+    graph: DependencyGraph,
+    vids: set[int],
+    v: int,
+    *,
+    members_for_range: Callable[[int], Iterable[int]],
+) -> Iterator[tuple[int, GuardExpr | None]]:
+    """Yield `(w, guard)` for every virtual edge `v -> w` with `w in vids`.
+
+    Cell vertices are `0 .. N - 1`, virtual range hubs are `N .. N + R - 1`.
+    Guards on `(u -> N + r)` come from `_range_guard_id`, while hub-to-member
+    edges `(N + r -> v)` are unconditional (`None`).
+    """
+    n = len(graph._csr_keys)
+    if v < n:
+        row_ptr = graph._row_ptr
+        col_idx = graph._col_idx
+        guard_id = graph._guard_id
+        guard_exprs = graph._guard_exprs
+        for k in range(row_ptr[v], row_ptr[v + 1]):
+            w = col_idx[k]
+            if w in vids:
+                gid = guard_id[k]
+                expr = guard_exprs[gid] if gid else None
+                yield w, expr if isinstance(expr, GuardExpr) else None
+        if graph._cell_range_idx:
+            cell_range_ptr = graph._cell_range_ptr
+            cell_range_idx = graph._cell_range_idx
+            range_guard_id = graph._range_guard_id
+            for k in range(cell_range_ptr[v], cell_range_ptr[v + 1]):
+                hub = n + cell_range_idx[k]
+                if hub in vids:
+                    gid = range_guard_id[k]
+                    expr = guard_exprs[gid] if gid else None
+                    yield hub, expr if isinstance(expr, GuardExpr) else None
+    else:
+        for w in members_for_range(v - n):
+            if w in vids:
+                yield w, None
 
 
 def _scc_guard_keys(
     graph: DependencyGraph,
-    nodes: set[NodeKey],
+    vids: set[int],
     aliases: Mapping[NodeKey, NodeKey] | None,
 ) -> set[NodeKey]:
-    """Return cells mentioned by intra-SCC edge guards, before and after aliasing."""
+    """Return cells mentioned by intra-SCC virtual edge guards, before and after aliasing."""
+    n = len(graph._csr_keys)
+    row_ptr = graph._row_ptr
+    col_idx = graph._col_idx
+    guard_id = graph._guard_id
+    guard_exprs = graph._guard_exprs
+    has_ranges = bool(graph._cell_range_idx)
+    cell_range_ptr = graph._cell_range_ptr
+    cell_range_idx = graph._cell_range_idx
+    range_guard_id = graph._range_guard_id
+
     keys: set[NodeKey] = set()
-    for _, _, guard in _intra_scc_edges(graph, nodes):
-        if guard is None:
+    for v in vids:
+        if v >= n:
             continue
-        keys |= guard_cell_keys(guard)
-        if aliases:
-            keys |= guard_cell_keys(rewrite_guard_aliases(guard, aliases))
+        for k in range(row_ptr[v], row_ptr[v + 1]):
+            if col_idx[k] in vids:
+                gid = guard_id[k]
+                expr = guard_exprs[gid] if gid else None
+                if isinstance(expr, GuardExpr):
+                    keys |= guard_cell_keys(expr)
+                    if aliases:
+                        keys |= guard_cell_keys(rewrite_guard_aliases(expr, aliases))
+        if has_ranges:
+            for k in range(cell_range_ptr[v], cell_range_ptr[v + 1]):
+                if (n + cell_range_idx[k]) in vids:
+                    gid = range_guard_id[k]
+                    expr = guard_exprs[gid] if gid else None
+                    if isinstance(expr, GuardExpr):
+                        keys |= guard_cell_keys(expr)
+                        if aliases:
+                            keys |= guard_cell_keys(rewrite_guard_aliases(expr, aliases))
     return keys
 
 
@@ -2412,123 +4044,145 @@ def _seed_guard_constraints(
 
 def _edge_refuted_sub_sccs(
     graph: DependencyGraph,
-    nodes: set[NodeKey],
+    vids: set[int],
     seed: GuardConstraints,
     *,
     cell_type_env: CellTypeEnv | None,
     aliases: Mapping[NodeKey, NodeKey] | None,
     cone: GuardConeAbstraction | None,
-) -> list[set[NodeKey]]:
-    """Drop edges whose guard alone is infeasible, then return the cyclic sub-SCCs.
+    members_for_range: Callable[[int], Iterable[int]] | None = None,
+) -> list[set[int]]:
+    """Drop edges whose guard alone is infeasible, then return the cyclic virtual sub-SCCs.
 
-    Any feasible cycle in `nodes` lies inside one of the returned sets, since
+    Any feasible cycle in `vids` lies inside one of the returned sets, since
     constraints only grow along a path.
     """
-    ordered = list(nodes)
-    local = {key: i for i, key in enumerate(ordered)}
-    adj: list[list[int]] = [[] for _ in ordered]
-    for v, w, guard in _intra_scc_edges(graph, nodes):
-        if _apply_guard_constraints(
-            seed, guard, cell_type_env=cell_type_env, aliases=aliases, cone=cone
-        ):
-            adj[local[v]].append(local[w])
-    return [{ordered[i] for i in scc} for scc in _scc_cycle_ids(len(ordered), adj.__getitem__)]
+    ordered = list(vids)
+    local = {vid: i for i, vid in enumerate(ordered)}
+    range_lookup = (
+        members_for_range if members_for_range is not None else _default_range_members(graph)
+    )
+
+    def feasible_local_neighbors(local_i: int) -> Iterator[int]:
+        v = ordered[local_i]
+        for w, guard in _iter_intra_scc_outgoing(graph, vids, v, members_for_range=range_lookup):
+            if guard is None or _apply_guard_constraints(
+                seed, guard, cell_type_env=cell_type_env, aliases=aliases, cone=cone
+            ):
+                yield local[w]
+
+    return [
+        {ordered[i] for i in scc} for scc in _scc_cycle_ids(len(ordered), feasible_local_neighbors)
+    ]
+
+
+def _search_feasible_cycle_vids(
+    graph: DependencyGraph,
+    vids: set[int],
+    *,
+    cell_type_env: CellTypeEnv | None = None,
+    aliases: Mapping[NodeKey, NodeKey] | None = None,
+    cone: GuardConeAbstraction | None = None,
+    seed: GuardConstraints | None = None,
+    members_for_range: Callable[[int], Iterable[int]] | None = None,
+) -> list[int] | None:
+    """Iterative DFS finding one guard-feasible cycle of virtual ids in `vids`."""
+    range_lookup = (
+        members_for_range if members_for_range is not None else _default_range_members(graph)
+    )
+    if seed is None:
+        seed = _seed_guard_constraints(cell_type_env, _scc_guard_keys(graph, vids, aliases))
+
+    def transitions(v: int, c: GuardConstraints) -> Iterator[tuple[int, GuardConstraints]]:
+        for w, guard in _iter_intra_scc_outgoing(graph, vids, v, members_for_range=range_lookup):
+            for c2 in _apply_guard_constraints(
+                c, guard, cell_type_env=cell_type_env, aliases=aliases, cone=cone
+            ):
+                yield w, c2
+
+    visited: set[tuple[int, GuardConstraints]] = set()
+    for start in vids:
+        start_state = (start, seed)
+        if start_state in visited:
+            continue
+        visited.add(start_state)
+        path_stack: list[int] = [start]
+        on_stack: set[int] = {start}
+        call_stack: list[tuple[int, Iterator[tuple[int, GuardConstraints]]]] = [
+            (start, transitions(start, seed))
+        ]
+        while call_stack:
+            v, it = call_stack[-1]
+            try:
+                w, c2 = next(it)
+            except StopIteration:
+                call_stack.pop()
+                path_stack.pop()
+                on_stack.remove(v)
+                continue
+            if w in on_stack:
+                i = path_stack.index(w)
+                return path_stack[i:] + [w]
+            next_state = (w, c2)
+            if next_state in visited:
+                continue
+            visited.add(next_state)
+            path_stack.append(w)
+            on_stack.add(w)
+            call_stack.append((w, transitions(w, c2)))
+    return None
 
 
 def _subgraph_has_feasible_cycle(
     graph: DependencyGraph,
-    nodes: set[NodeKey],
+    vids: set[int],
     *,
     cell_type_env: CellTypeEnv | None = None,
     aliases: Mapping[NodeKey, NodeKey] | None = None,
     cone: GuardConeAbstraction | None = None,
     seed: GuardConstraints | None = None,
+    members_for_range: Callable[[int], Iterable[int]] | None = None,
 ) -> bool:
-    """Return whether `nodes` contains a guard-feasible cycle.
+    """Return whether virtual SCC `vids` contains a guard-feasible cycle.
 
-    True when at least one cycle within `nodes` has jointly consistent
+    True when at least one cycle within `vids` has jointly consistent
     accumulated edge guards (symbolic, no evaluation).
     """
-    visited: set[tuple[NodeKey, GuardConstraints]] = set()
-    on_stack: set[NodeKey] = set()
-
-    def dfs(v: NodeKey, c: GuardConstraints) -> bool:
-        state = (v, c)
-        if state in visited:
-            return False
-        visited.add(state)
-        on_stack.add(v)
-
-        for raw_w in graph._iter_dep_keys(v):
-            w = graph._resolve_graph_endpoint(raw_w)
-            if w is None or w not in nodes:
-                continue
-            guard = graph._stored_guard(v, raw_w)
-            if guard is None:
-                guard = graph._stored_guard(v, w)
-            for c2 in _apply_guard_constraints(
-                c, guard, cell_type_env=cell_type_env, aliases=aliases, cone=cone
-            ):
-                if w in on_stack:
-                    return True
-                if dfs(w, c2):
-                    return True
-
-        on_stack.remove(v)
-        return False
-
-    if seed is None:
-        seed = _seed_guard_constraints(cell_type_env, _scc_guard_keys(graph, nodes, aliases))
-    return any(dfs(n, seed) for n in nodes)
+    return (
+        _search_feasible_cycle_vids(
+            graph,
+            vids,
+            cell_type_env=cell_type_env,
+            aliases=aliases,
+            cone=cone,
+            seed=seed,
+            members_for_range=members_for_range,
+        )
+        is not None
+    )
 
 
 def _find_feasible_cycle_path(
     graph: DependencyGraph,
-    nodes: set[NodeKey],
+    vids: set[int],
     *,
     cell_type_env: CellTypeEnv | None = None,
     aliases: Mapping[NodeKey, NodeKey] | None = None,
     cone: GuardConeAbstraction | None = None,
     seed: GuardConstraints | None = None,
+    members_for_range: Callable[[int], Iterable[int]] | None = None,
 ) -> list[NodeKey] | None:
-    """Best-effort: find one feasible cycle path within `nodes` (symbolic constraints)."""
-    visited: set[tuple[NodeKey, GuardConstraints]] = set()
-    stack: list[NodeKey] = []
-    on_stack: set[NodeKey] = set()
-
-    def dfs(v: NodeKey, c: GuardConstraints) -> list[NodeKey] | None:
-        state = (v, c)
-        if state in visited:
-            return None
-        visited.add(state)
-        stack.append(v)
-        on_stack.add(v)
-
-        for raw_w in graph._iter_dep_keys(v):
-            w = graph._resolve_graph_endpoint(raw_w)
-            if w is None or w not in nodes:
-                continue
-            guard = graph._stored_guard(v, raw_w)
-            if guard is None:
-                guard = graph._stored_guard(v, w)
-            for c2 in _apply_guard_constraints(
-                c, guard, cell_type_env=cell_type_env, aliases=aliases, cone=cone
-            ):
-                if w in on_stack:
-                    i = stack.index(w)
-                    return stack[i:] + [w]
-                out = dfs(w, c2)
-                if out is not None:
-                    return out
-
-        stack.pop()
-        on_stack.remove(v)
+    """Best-effort: find one feasible cell cycle path within virtual SCC `vids`."""
+    raw = _search_feasible_cycle_vids(
+        graph,
+        vids,
+        cell_type_env=cell_type_env,
+        aliases=aliases,
+        cone=cone,
+        seed=seed,
+        members_for_range=members_for_range,
+    )
+    if raw is None:
         return None
-
-    if seed is None:
-        seed = _seed_guard_constraints(cell_type_env, _scc_guard_keys(graph, nodes, aliases))
-    for n in nodes:
-        out = dfs(n, seed)
-        if out is not None:
-            return out
-    return None
+    keys = graph._csr_keys
+    return _project_virtual_cycle_path(raw, keys, len(keys))

@@ -21,16 +21,26 @@ import pickle
 from pathlib import Path
 from typing import Any, BinaryIO, cast
 
-from .csr_adjacency import CsrCscArrays, build_csr_csc
+from excel_grapher.core.address_keys import RangeKey
+
+from .csr_adjacency import (
+    CsrCscArrays,
+    RangeCsrCscArrays,
+    build_csr_csc,
+    build_range_csr_csc,
+    empty_range_csr_csc,
+)
 from .dependency_provenance import EdgeProvenance
-from .edge_meta import pack_edge_meta_ids
+from .edge_meta import pack_direct_and_range_meta_ids, pack_edge_meta_ids
 from .node import Node, NodeKey
+from .range_index import range_key_to_rect
 
 # Logical payload: magic + little-endian version + two pickle frames.
 # v9 adds `edges_materialized` and `sheet_bounds` to Frame 1.
+# v10 adds compact range-edge CSR+CSC arrays and range metadata to Frame 2.
 # `dumps_graph_blob` gzip-compresses that payload for the pickle reduce path.
 _GRAPH_BLOB_MAGIC = b"EGDG"
-_GRAPH_BLOB_VERSION = 9
+_GRAPH_BLOB_VERSION = 10
 _GRAPH_BLOB_MIN_VERSION = 5
 _GRAPH_BLOB_HEADER = _GRAPH_BLOB_MAGIC + _GRAPH_BLOB_VERSION.to_bytes(4, "little")
 _GZIP_MAGIC = b"\x1f\x8b"
@@ -118,13 +128,41 @@ def _load_header_and_frames(buf: BinaryIO) -> Any:
     return _read_graph_frames(buf, version=version)
 
 
-def _csr_payload(
+def _csr_and_meta_payload(
     graph: Any,
-) -> tuple[list[NodeKey], array.array[int], array.array[int], array.array[int], array.array[int]]:
-    """Return `(csr_keys, row_ptr, col_idx, col_ptr, row_idx)` without mutating `graph`."""
+) -> tuple[
+    list[NodeKey],
+    array.array[int],
+    array.array[int],
+    array.array[int],
+    array.array[int],
+    array.array[int],
+    array.array[int],
+    list[Any],
+    list[Any],
+    list[str],
+    array.array[int],
+    array.array[int],
+    array.array[int],
+    array.array[int],
+    array.array[int],
+    array.array[int],
+]:
+    """Return compact direct + range CSR+CSC and shared metadata without mutating `graph`."""
     if not getattr(graph, "edges_materialized", True):
         return (
             list(graph._nodes),
+            array.array("I"),
+            array.array("I"),
+            array.array("I"),
+            array.array("I"),
+            array.array("I"),
+            array.array("I"),
+            [],
+            [],
+            [],
+            array.array("I"),
+            array.array("I"),
             array.array("I"),
             array.array("I"),
             array.array("I"),
@@ -137,55 +175,85 @@ def _csr_payload(
             graph._col_idx,
             graph._col_ptr,
             graph._row_idx,
-        )
-    empty: tuple[NodeKey, ...] = ()
-    edges = graph._edges
-    built = build_csr_csc(
-        tuple(graph._nodes),
-        lambda key: edges.get(key, empty),
-        is_node=graph._nodes.__contains__,
-    )
-    return built.keys, built.row_ptr, built.col_idx, built.col_ptr, built.row_idx
-
-
-def _edge_meta_payload(
-    graph: Any,
-    csr_keys: list[NodeKey],
-    row_ptr: array.array[int],
-    col_idx: array.array[int],
-    col_ptr: array.array[int],
-    row_idx: array.array[int],
-) -> tuple[array.array[int], array.array[int], list[Any], list[Any]]:
-    """Return `(guard_id, prov_id, guard_exprs, provenances)` without mutating `graph`."""
-    if not getattr(graph, "edges_materialized", True):
-        return (
-            array.array("I"),
-            array.array("I"),
-            [],
-            [],
-        )
-    if not graph._staging:
-        return (
             graph._guard_id,
             graph._prov_id,
             graph._guard_exprs[1:],
             graph._provenances[1:],
+            [str(rk) for rk in graph._range_keys],
+            graph._cell_range_ptr,
+            graph._cell_range_idx,
+            graph._range_dep_ptr,
+            graph._range_dep_idx,
+            graph._range_guard_id,
+            graph._range_prov_id,
         )
-    built = CsrCscArrays(
-        keys=list(csr_keys),
-        index={key: i for i, key in enumerate(csr_keys)},
-        row_ptr=row_ptr,
-        col_idx=col_idx,
-        col_ptr=col_ptr,
-        row_idx=row_idx,
-        dropped_endpoints=0,
+
+    empty: tuple[NodeKey, ...] = ()
+    empty_ranges: tuple[RangeKey, ...] = ()
+    edges = graph._edges
+    node_tuple = tuple(graph._nodes)
+    built = build_csr_csc(
+        node_tuple,
+        lambda key: edges.get(key, empty),
+        is_node=graph._nodes.__contains__,
     )
     guards = graph._guards
     provenance = graph._edge_provenance
-    meta = pack_edge_meta_ids(
+    range_edges = graph._range_edges
+    if range_edges:
+        range_built: RangeCsrCscArrays = build_range_csr_csc(
+            node_tuple,
+            lambda key: range_edges.get(key, empty_ranges),
+        )
+        rguards = graph._range_guards
+        rprov = graph._range_provenance
+        meta = pack_direct_and_range_meta_ids(
+            built,
+            lambda src, dst: (guards.get((src, dst)), provenance.get((src, dst))),
+            range_built,
+            lambda src, rk: (rguards.get((src, rk)), rprov.get((src, rk))),
+        )
+        return (
+            built.keys,
+            built.row_ptr,
+            built.col_idx,
+            built.col_ptr,
+            built.row_idx,
+            meta.guard_id,
+            meta.prov_id,
+            meta.guard_exprs[1:],
+            meta.provenances[1:],
+            [str(rk) for rk in range_built.range_keys],
+            range_built.cell_range_ptr,
+            range_built.cell_range_idx,
+            range_built.range_dep_ptr,
+            range_built.range_dep_idx,
+            meta.range_guard_id,
+            meta.range_prov_id,
+        )
+
+    empty_r = empty_range_csr_csc()
+    direct_meta = pack_edge_meta_ids(
         built, lambda src, dst: (guards.get((src, dst)), provenance.get((src, dst)))
     )
-    return meta.guard_id, meta.prov_id, meta.guard_exprs[1:], meta.provenances[1:]
+    return (
+        built.keys,
+        built.row_ptr,
+        built.col_idx,
+        built.col_ptr,
+        built.row_idx,
+        direct_meta.guard_id,
+        direct_meta.prov_id,
+        direct_meta.guard_exprs[1:],
+        direct_meta.provenances[1:],
+        [],
+        empty_r.cell_range_ptr,
+        empty_r.cell_range_idx,
+        empty_r.range_dep_ptr,
+        empty_r.range_dep_idx,
+        array.array("I"),
+        array.array("I"),
+    )
 
 
 def _domains_handle_payload(graph: Any) -> dict[str, str] | None:
@@ -206,12 +274,26 @@ def _write_graph_frames(graph: Any, buf: BinaryIO) -> None:
     from .graph import _collect_graph_keys
 
     keys_sorted = _collect_graph_keys(graph)
-    csr_keys, row_ptr, col_idx, col_ptr, row_idx = _csr_payload(graph)
+    (
+        csr_keys,
+        row_ptr,
+        col_idx,
+        col_ptr,
+        row_idx,
+        guard_id,
+        prov_id,
+        guard_exprs,
+        provenances,
+        range_keys,
+        cell_range_ptr,
+        cell_range_idx,
+        range_dep_ptr,
+        range_dep_idx,
+        range_guard_id,
+        range_prov_id,
+    ) = _csr_and_meta_payload(graph)
     node_keys = csr_keys
     nodes = [graph._nodes[k] for k in node_keys]
-    guard_id, prov_id, guard_exprs, provenances = _edge_meta_payload(
-        graph, csr_keys, row_ptr, col_idx, col_ptr, row_idx
-    )
 
     # Frame 1: nodes + graph-level metadata (no adjacency).
     pickle.dump(
@@ -250,6 +332,13 @@ def _write_graph_frames(graph: Any, buf: BinaryIO) -> None:
             "prov_id": prov_id,
             "guard_exprs": guard_exprs,
             "provenances": provenances,
+            "range_keys": range_keys,
+            "cell_range_ptr": cell_range_ptr,
+            "cell_range_idx": cell_range_idx,
+            "range_dep_ptr": range_dep_ptr,
+            "range_dep_idx": range_dep_idx,
+            "range_guard_id": range_guard_id,
+            "range_prov_id": range_prov_id,
         },
         buf,
         protocol=pickle.HIGHEST_PROTOCOL,
@@ -306,6 +395,7 @@ def _read_graph_frames(buf: BinaryIO, *, version: int) -> Any:
             tuple(stored_validations) if stored_validations is not None else None
         )
     graph.edges_materialized = bool(part1.get("edges_materialized", True))
+    graph.lookup_index_context = None
     graph.preparsed_formulas = None
     graph.formula_shapes = None
     graph.cell_type_env = None
@@ -315,6 +405,8 @@ def _read_graph_frames(buf: BinaryIO, *, version: int) -> Any:
     domains_handle = part1.get("domains_handle")
     graph._edges = {}
     graph._reverse_edges = {}
+    graph._range_edges = {}
+    graph._range_reverse_edges = {}
     graph._staging = True
     graph._csr_keys = []
     graph._node_index = {}
@@ -322,12 +414,24 @@ def _read_graph_frames(buf: BinaryIO, *, version: int) -> Any:
     graph._col_idx = array.array("I")
     graph._col_ptr = array.array("I")
     graph._row_idx = array.array("I")
+    graph._range_keys = []
+    graph._range_rects = []
+    graph._range_index = {}
+    graph._cell_range_ptr = array.array("I")
+    graph._cell_range_idx = array.array("I")
+    graph._range_dep_ptr = array.array("I")
+    graph._range_dep_idx = array.array("I")
     graph._guard_id = array.array("I")
     graph._prov_id = array.array("I")
+    graph._range_guard_id = array.array("I")
+    graph._range_prov_id = array.array("I")
     graph._guard_exprs = [None]
     graph._provenances = [None]
     graph._guards = {}
     graph._edge_provenance = {}
+    graph._range_guards = {}
+    graph._range_provenance = {}
+    graph._spatial_index = None
     del part1, nodes
 
     part2 = pickle.load(buf)
@@ -351,6 +455,19 @@ def _read_graph_frames(buf: BinaryIO, *, version: int) -> Any:
         graph._provenances = [None]
         for prov in part2["provenances"]:
             graph._provenances.append(cast(EdgeProvenance, prov))
+        if version >= 10:
+            raw_range_keys = part2.get("range_keys") or []
+            if raw_range_keys:
+                rkeys = [RangeKey(s) for s in raw_range_keys]
+                graph._range_keys = rkeys
+                graph._range_rects = [range_key_to_rect(rk) for rk in rkeys]
+                graph._range_index = {rk: i for i, rk in enumerate(rkeys)}
+                graph._cell_range_ptr = part2["cell_range_ptr"]
+                graph._cell_range_idx = part2["cell_range_idx"]
+                graph._range_dep_ptr = part2["range_dep_ptr"]
+                graph._range_dep_idx = part2["range_dep_idx"]
+                graph._range_guard_id = part2["range_guard_id"]
+                graph._range_prov_id = part2["range_prov_id"]
         graph._staging = False
         del part2
         _hydrate_domains(graph, domains_handle)

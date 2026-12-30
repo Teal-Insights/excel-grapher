@@ -15,7 +15,10 @@ import array
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 
+from excel_grapher.core.address_keys import RangeKey
+from excel_grapher.core.types import ExcelRange
 from excel_grapher.grapher.node import NodeKey
+from excel_grapher.grapher.range_index import range_key_to_rect
 
 _UINT32_MAX = 0xFFFFFFFF
 _ZERO = array.array("I", [0])
@@ -67,28 +70,78 @@ class CsrCscArrays:
         return len(self.col_idx)
 
 
-def csr_to_csc(
+@dataclass(frozen=True, slots=True)
+class RangeCsrCscArrays:
+    """Unweighted bipartite CSR + CSC arrays from cells (`0..N-1`) to ranges (`0..R-1`).
+
+    When there are no stored range edges, all arrays and tables are empty so
+    cell-only graphs pay zero per-node range-CSR overhead.
+    """
+
+    range_keys: list[RangeKey]
+    range_rects: list[ExcelRange]
+    range_index: dict[RangeKey, int]
+    cell_range_ptr: array.array[int]
+    cell_range_idx: array.array[int]
+    range_dep_ptr: array.array[int]
+    range_dep_idx: array.array[int]
+
+    @property
+    def range_count(self) -> int:
+        """Number of distinct interned ranges."""
+        return len(self.range_keys)
+
+    @property
+    def nnz(self) -> int:
+        """Number of stored cell-to-range hyperedges."""
+        return len(self.cell_range_idx)
+
+
+def empty_range_csr_csc() -> RangeCsrCscArrays:
+    """Return an empty `RangeCsrCscArrays` with zero allocated arrays."""
+    return RangeCsrCscArrays(
+        range_keys=[],
+        range_rects=[],
+        range_index={},
+        cell_range_ptr=array.array("I"),
+        cell_range_idx=array.array("I"),
+        range_dep_ptr=array.array("I"),
+        range_dep_idx=array.array("I"),
+    )
+
+
+def bipartite_csr_to_csc(
     row_ptr: array.array[int],
     col_idx: array.array[int],
-    n: int,
+    n_rows: int,
+    n_cols: int,
 ) -> tuple[array.array[int], array.array[int]]:
-    """Return `(col_ptr, row_idx)` for the transpose of CSR, using `O(n)` scratch."""
+    """Return `(col_ptr, row_idx)` for an `n_rows x n_cols` CSR matrix."""
     nnz = len(col_idx)
-    col_deg = uint32_zeros(n)
+    col_deg = uint32_zeros(n_cols)
     for j in col_idx:
         col_deg[j] += 1
-    col_ptr = uint32_zeros(n + 1)
-    for j in range(n):
+    col_ptr = uint32_zeros(n_cols + 1)
+    for j in range(n_cols):
         col_ptr[j + 1] = col_ptr[j] + col_deg[j]
     row_idx = uint32_zeros(nnz)
     next_slot = col_ptr * 1
-    for i in range(n):
+    for i in range(n_rows):
         for k in range(row_ptr[i], row_ptr[i + 1]):
             j = col_idx[k]
             slot = next_slot[j]
             row_idx[slot] = i
             next_slot[j] = slot + 1
     return col_ptr, row_idx
+
+
+def csr_to_csc(
+    row_ptr: array.array[int],
+    col_idx: array.array[int],
+    n: int,
+) -> tuple[array.array[int], array.array[int]]:
+    """Return `(col_ptr, row_idx)` for the transpose of CSR, using `O(n)` scratch."""
+    return bipartite_csr_to_csc(row_ptr, col_idx, n, n)
 
 
 def build_csr_csc(
@@ -145,4 +198,62 @@ def build_csr_csc(
         col_ptr=col_ptr,
         row_idx=row_idx,
         dropped_endpoints=dropped,
+    )
+
+
+def build_range_csr_csc(
+    cell_keys: Sequence[NodeKey],
+    range_neighbors_for: Callable[[NodeKey], Iterable[RangeKey]],
+) -> RangeCsrCscArrays:
+    """Build bipartite cell -> range CSR+CSC over `cell_keys` (`0..N-1`).
+
+    Interns only ranges referenced by at least one cell in `cell_keys`. When
+    there are no range edges, returns `empty_range_csr_csc()` with zero
+    allocated pointer arrays.
+    """
+    n = len(cell_keys)
+    require_uint32(n, what="node count")
+    range_keys: list[RangeKey] = []
+    range_index: dict[RangeKey, int] = {}
+    degrees = uint32_zeros(n)
+    nnz = 0
+
+    for i, key in enumerate(cell_keys):
+        count = 0
+        for rk in range_neighbors_for(key):
+            if rk not in range_index:
+                range_index[rk] = len(range_keys)
+                range_keys.append(rk)
+            count += 1
+        degrees[i] = count
+        nnz += count
+
+    if nnz == 0:
+        return empty_range_csr_csc()
+
+    r_count = len(range_keys)
+    require_uint32(r_count, what="range count")
+    require_uint32(nnz, what="range edge count")
+
+    cell_range_ptr = uint32_zeros(n + 1)
+    for i in range(n):
+        cell_range_ptr[i + 1] = cell_range_ptr[i] + degrees[i]
+
+    cell_range_idx = uint32_zeros(nnz)
+    for i, key in enumerate(cell_keys):
+        slot = cell_range_ptr[i]
+        for rk in range_neighbors_for(key):
+            cell_range_idx[slot] = range_index[rk]
+            slot += 1
+
+    range_rects = [range_key_to_rect(rk) for rk in range_keys]
+    range_dep_ptr, range_dep_idx = bipartite_csr_to_csc(cell_range_ptr, cell_range_idx, n, r_count)
+    return RangeCsrCscArrays(
+        range_keys=range_keys,
+        range_rects=range_rects,
+        range_index=range_index,
+        cell_range_ptr=cell_range_ptr,
+        cell_range_idx=cell_range_idx,
+        range_dep_ptr=range_dep_ptr,
+        range_dep_idx=range_dep_idx,
     )

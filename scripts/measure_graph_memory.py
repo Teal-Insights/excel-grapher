@@ -257,6 +257,12 @@ class GraphMemoryReport:
     formula_ast_intern_count: int
     formula_ast_intern_bytes: int
     formula_nodes_with_ast: int
+    direct_edge_count: int = 0
+    range_edge_count: int = 0
+    range_count: int = 0
+    guarded_range_edge_count: int = 0
+    spatial_index_forward_built: bool = False
+    spatial_index_reverse_built: bool = False
 
     @property
     def bytes_per_node(self) -> float:
@@ -284,6 +290,9 @@ class GraphMemoryReport:
         return {
             "node_count": self.node_count,
             "edge_count": self.edge_count,
+            "direct_edge_count": self.direct_edge_count,
+            "range_edge_count": self.range_edge_count,
+            "range_count": self.range_count,
             "total_bytes": self.total_bytes,
             "shared_bytes": self.shared_bytes,
             "singleton_bytes": self.singleton_bytes,
@@ -296,6 +305,7 @@ class GraphMemoryReport:
             "empty_forward_bytes": self.empty_forward_bytes,
             "empty_reverse_bytes": self.empty_reverse_bytes,
             "guarded_edge_count": self.guarded_edge_count,
+            "guarded_range_edge_count": self.guarded_range_edge_count,
             "guard_intern_pool_size": self.guard_intern_pool_size,
             "identity_distinct_guards": self.identity_distinct_guards,
             "edges_with_provenance": self.edges_with_provenance,
@@ -303,12 +313,60 @@ class GraphMemoryReport:
             "formula_ast_intern_count": self.formula_ast_intern_count,
             "formula_ast_intern_bytes": self.formula_ast_intern_bytes,
             "formula_nodes_with_ast": self.formula_nodes_with_ast,
+            "spatial_index_forward_built": self.spatial_index_forward_built,
+            "spatial_index_reverse_built": self.spatial_index_reverse_built,
             "components": [component.to_dict() for component in self.components],
         }
 
     def render(self) -> str:
         """Return a human-readable table of the breakdown."""
         return _render(self)
+
+
+@dataclass(frozen=True, slots=True)
+class ColdWarmMemoryReport:
+    """Memory snapshots before (cold) and after (warm) building the spatial index."""
+
+    cold: GraphMemoryReport
+    warm_forward: GraphMemoryReport
+    warm: GraphMemoryReport
+
+    @property
+    def forward_index_delta_bytes(self) -> int:
+        """Additional graph bytes after warming the forward spatial index."""
+        return self.warm_forward.total_bytes - self.cold.total_bytes
+
+    @property
+    def reverse_index_delta_bytes(self) -> int:
+        """Additional graph bytes after warming the reverse spatial index."""
+        return self.warm.total_bytes - self.warm_forward.total_bytes
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable view of cold, warm-forward, and warm reports."""
+        return {
+            "cold": self.cold.to_dict(),
+            "warm_forward": self.warm_forward.to_dict(),
+            "warm": self.warm.to_dict(),
+            "forward_index_delta_bytes": self.forward_index_delta_bytes,
+            "reverse_index_delta_bytes": self.reverse_index_delta_bytes,
+        }
+
+    def render(self) -> str:
+        """Return a human-readable cold vs warm summary."""
+        lines = [
+            "=== Cold (pre-spatial-index) ===",
+            self.cold.render(),
+            "",
+            "=== Warm (forward + reverse spatial indices built) ===",
+            self.warm.render(),
+            "",
+            "spatial index memory delta:",
+            f"  cold total           {self.cold.total_bytes:>14,} B ({_human(self.cold.total_bytes)})",
+            f"  + forward index      {self.forward_index_delta_bytes:>14,} B ({_human(self.forward_index_delta_bytes)})",
+            f"  + reverse index      {self.reverse_index_delta_bytes:>14,} B ({_human(self.reverse_index_delta_bytes)})",
+            f"  warm total           {self.warm.total_bytes:>14,} B ({_human(self.warm.total_bytes)})",
+        ]
+        return "\n".join(lines)
 
 
 @dataclass(frozen=True, slots=True)
@@ -368,15 +426,45 @@ def _component_specs(graph: DependencyGraph) -> list[_ComponentSpec]:
                     (graph._reverse_edges,),
                     empty_adj=graph._reverse_edges,
                 ),
+            ]
+        )
+        if graph._range_edges:
+            specs.append(
+                _ComponentSpec(
+                    "range_edges_forward",
+                    "_range_edges: staging node -> RangeKey set",
+                    (graph._range_edges,),
+                    empty_adj=graph._range_edges,
+                )
+            )
+        if graph._range_reverse_edges:
+            specs.append(
+                _ComponentSpec(
+                    "range_edges_reverse",
+                    "_range_reverse_edges: staging RangeKey -> dependent node set",
+                    (graph._range_reverse_edges,),
+                    empty_adj=graph._range_reverse_edges,
+                )
+            )
+        guard_roots: tuple[object, ...] = (
+            (graph._guards, graph._range_guards) if graph._range_guards else (graph._guards,)
+        )
+        prov_roots: tuple[object, ...] = (
+            (graph._edge_provenance, graph._range_provenance)
+            if graph._range_provenance
+            else (graph._edge_provenance,)
+        )
+        specs.extend(
+            [
                 _ComponentSpec(
                     "guards",
-                    "_guards: staging edge key -> interned GuardExpr tree (trees are often shared)",
-                    (graph._guards,),
+                    "_guards/_range_guards: staging edge key -> interned GuardExpr tree",
+                    guard_roots,
                 ),
                 _ComponentSpec(
                     "provenance",
-                    "_edge_provenance: staging edge key -> EdgeProvenance (causes + normalized site offsets)",
-                    (graph._edge_provenance,),
+                    "_edge_provenance/_range_provenance: staging edge key -> EdgeProvenance",
+                    prov_roots,
                 ),
             ]
         )
@@ -393,18 +481,72 @@ def _component_specs(graph: DependencyGraph) -> list[_ComponentSpec]:
                     "NodeKey -> row-id table plus CSR key list (keys shared with _nodes)",
                     (graph._node_index, graph._csr_keys),
                 ),
+            ]
+        )
+        if graph._range_keys or graph._cell_range_idx:
+            specs.extend(
+                [
+                    _ComponentSpec(
+                        "range_adjacency_csr",
+                        "uint32 range CSR+CSC arrays (_cell_range_ptr/idx + _range_dep_ptr/idx)",
+                        (
+                            graph._cell_range_ptr,
+                            graph._cell_range_idx,
+                            graph._range_dep_ptr,
+                            graph._range_dep_idx,
+                        ),
+                    ),
+                    _ComponentSpec(
+                        "range_index",
+                        "RangeKey list, ExcelRange rects, and RangeKey -> range-id table",
+                        (graph._range_keys, graph._range_rects, graph._range_index),
+                    ),
+                ]
+            )
+        guard_csr_roots: tuple[object, ...] = (
+            (graph._guard_id, graph._range_guard_id, graph._guard_exprs)
+            if graph._range_guard_id
+            else (graph._guard_id, graph._guard_exprs)
+        )
+        prov_csr_roots: tuple[object, ...] = (
+            (graph._prov_id, graph._range_prov_id, graph._provenances)
+            if graph._range_prov_id
+            else (graph._prov_id, graph._provenances)
+        )
+        specs.extend(
+            [
                 _ComponentSpec(
                     "guards",
-                    "uint32 guard_id[nnz] plus interned GuardExpr table (0 = unguarded)",
-                    (graph._guard_id, graph._guard_exprs),
+                    "uint32 guard_id/range_guard_id plus shared interned GuardExpr table (0 = unguarded)",
+                    guard_csr_roots,
                 ),
                 _ComponentSpec(
                     "provenance",
-                    "uint32 prov_id[nnz] plus interned EdgeProvenance table (0 = none)",
-                    (graph._prov_id, graph._provenances),
+                    "uint32 prov_id/range_prov_id plus shared interned EdgeProvenance table (0 = none)",
+                    prov_csr_roots,
                 ),
             ]
         )
+    spatial = graph._spatial_index
+    if spatial is not None:
+        fwd_roots = spatial._forward_memory_roots()
+        if fwd_roots:
+            specs.append(
+                _ComponentSpec(
+                    "spatial_index_forward",
+                    "lazy forward RangeSpatialIndex (by_col, by_row, populated axis keys)",
+                    fwd_roots,
+                )
+            )
+        rev_roots = spatial._reverse_memory_roots()
+        if rev_roots:
+            specs.append(
+                _ComponentSpec(
+                    "spatial_index_reverse",
+                    "lazy reverse RangeSpatialIndex (1D col/row and 2D rect interval buckets)",
+                    rev_roots,
+                )
+            )
     metadata_roots = tuple(
         value
         for value in (
@@ -449,31 +591,41 @@ def edge_count(graph: DependencyGraph) -> int:
     return graph.edge_count()
 
 
-def _guarded_edge_count(graph: DependencyGraph) -> int:
-    """Return the number of edges that carry a guard."""
+def _guarded_range_edge_count(graph: DependencyGraph) -> int:
+    """Return the number of stored range edges that carry a guard."""
     if graph._staging:
-        return len(graph._guards)
-    return sum(1 for gid in graph._guard_id if gid)
+        return len(graph._range_guards)
+    return sum(1 for gid in graph._range_guard_id if gid)
+
+
+def _guarded_edge_count(graph: DependencyGraph) -> int:
+    """Return the number of stored edges (direct + range) that carry a guard."""
+    if graph._staging:
+        return len(graph._guards) + len(graph._range_guards)
+    return sum(1 for gid in graph._guard_id if gid) + sum(1 for gid in graph._range_guard_id if gid)
 
 
 def _identity_distinct_guards(graph: DependencyGraph) -> int:
     """Return the number of distinct interned `GuardExpr` trees stored on `graph`."""
     if graph._staging:
-        return len({id(expr) for expr in graph._guards.values()})
+        return len(
+            {id(expr) for expr in graph._guards.values()}
+            | {id(expr) for expr in graph._range_guards.values()}
+        )
     return sum(expr is not None for expr in graph._guard_exprs)
 
 
 def _edges_with_provenance(graph: DependencyGraph) -> int:
-    """Return the number of edges that carry provenance."""
+    """Return the number of stored edges (direct + range) that carry provenance."""
     if graph._staging:
-        return len(graph._edge_provenance)
-    return sum(1 for pid in graph._prov_id if pid)
+        return len(graph._edge_provenance) + len(graph._range_provenance)
+    return sum(1 for pid in graph._prov_id if pid) + sum(1 for pid in graph._range_prov_id if pid)
 
 
 def _identity_distinct_provenances(graph: DependencyGraph) -> int:
     """Return the number of distinct interned `EdgeProvenance` values on `graph`."""
     if graph._staging:
-        return len(set(graph._edge_provenance.values()))
+        return len(set(graph._edge_provenance.values()) | set(graph._range_provenance.values()))
     return sum(prov is not None for prov in graph._provenances)
 
 
@@ -529,7 +681,8 @@ def measure_graph_memory(graph: DependencyGraph) -> GraphMemoryReport:
     object ids, not a second walk) so their exclusive bytes stay visible.
 
     Args:
-        graph: The graph to measure.
+        graph: The graph to measure (not mutated; reflects current cold or warm
+            spatial-index state).
 
     Returns:
         A `GraphMemoryReport` with per-component and whole-graph figures.
@@ -596,10 +749,14 @@ def measure_graph_memory(graph: DependencyGraph) -> GraphMemoryReport:
         1 for node in graph._nodes.values() if node.formula_ast is not None
     )
     formula_ast_intern_bytes = deep_size(*unique_asts) if unique_asts else 0
+    spatial = graph._spatial_index
 
     return GraphMemoryReport(
         node_count=nodes,
         edge_count=edges,
+        direct_edge_count=graph.direct_edge_count(),
+        range_edge_count=graph.range_edge_count(),
+        range_count=graph.range_count(),
         components=tuple(components),
         total_bytes=total_bytes,
         shared_bytes=shared_bytes,
@@ -611,6 +768,7 @@ def measure_graph_memory(graph: DependencyGraph) -> GraphMemoryReport:
         empty_forward_bytes=empty_forward_bytes,
         empty_reverse_bytes=empty_reverse_bytes,
         guarded_edge_count=_guarded_edge_count(graph),
+        guarded_range_edge_count=_guarded_range_edge_count(graph),
         guard_intern_pool_size=guard_intern_pool_size(),
         identity_distinct_guards=_identity_distinct_guards(graph),
         edges_with_provenance=_edges_with_provenance(graph),
@@ -618,7 +776,25 @@ def measure_graph_memory(graph: DependencyGraph) -> GraphMemoryReport:
         formula_ast_intern_count=len(unique_asts),
         formula_ast_intern_bytes=formula_ast_intern_bytes,
         formula_nodes_with_ast=formula_nodes_with_ast,
+        spatial_index_forward_built=bool(spatial is not None and spatial.forward_built),
+        spatial_index_reverse_built=bool(spatial is not None and spatial.reverse_built),
     )
+
+
+def measure_graph_memory_cold_and_warm(graph: DependencyGraph) -> ColdWarmMemoryReport:
+    """Measure cold (pre-index), warm-forward, and warm (forward+reverse) memory.
+
+    Does not mutate `graph`: clones via `_copy_for_projection` (which starts
+    with `_spatial_index = None`) before warming the spatial sub-indices.
+    """
+    probe = graph._copy_for_projection()
+    cold = measure_graph_memory(probe)
+    idx = probe._get_spatial_index()
+    idx.build_forward()
+    warm_forward = measure_graph_memory(probe)
+    idx.build_reverse()
+    warm = measure_graph_memory(probe)
+    return ColdWarmMemoryReport(cold=cold, warm_forward=warm_forward, warm=warm)
 
 
 # ---- rendering ------------------------------------------------------------
@@ -652,8 +828,14 @@ def _human(value: int) -> str:
 
 
 def _render(report: GraphMemoryReport) -> str:
+    header_line = f"DependencyGraph: {report.node_count:,} nodes, {report.edge_count:,} edges"
+    if report.range_edge_count:
+        header_line += (
+            f" ({report.direct_edge_count:,} direct, "
+            f"{report.range_edge_count:,} range across {report.range_count:,} ranges)"
+        )
     lines = [
-        f"DependencyGraph: {report.node_count:,} nodes, {report.edge_count:,} edges",
+        header_line,
         "",
         _HEADER,
         "-" * len(_HEADER),
@@ -688,6 +870,7 @@ def _render(report: GraphMemoryReport) -> str:
         "",
         "guards:",
         f"  guarded edges          {report.guarded_edge_count:,}",
+        f"  guarded range edges    {report.guarded_range_edge_count:,}",
         f"  identity-distinct trees{report.identity_distinct_guards:,}",
         f"  guard intern pool      {report.guard_intern_pool_size:,} live entries"
         " (process-wide WeakValueDictionary)",
@@ -772,6 +955,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Keep Node.formula audit strings (off by default; matches extract)",
     )
+    parser.add_argument(
+        "--cold-warm",
+        action="store_true",
+        help="Report both cold (pre-index) and warm (post-spatial-index) graph memory",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON instead of a table")
     args = parser.parse_args(argv)
 
@@ -779,6 +967,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"workbook not found: {args.workbook}")
 
     graph = _build_graph(args)
+    if args.cold_warm:
+        cw_report = measure_graph_memory_cold_and_warm(graph)
+        if args.json:
+            print(json.dumps(cw_report.to_dict(), indent=2))
+        else:
+            print(f"workbook: {args.workbook}")
+            print(cw_report.render())
+        return 0
+
     report = measure_graph_memory(graph)
     if args.json:
         print(json.dumps(report.to_dict(), indent=2))
