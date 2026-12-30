@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.10.0 (2026-12-30)
+
+### Bug Fixes
+
+- **grapher**: Recompute split-range guards, defer index refresh, and stabilize hub order
+  ([#1182](https://github.com/Teal-Insights/excel-grapher/pull/1182),
+  [`64145ed`](https://github.com/Teal-Insights/excel-grapher/commit/64145edd696ebacb60c48d12d39074f4fcfa3362))
+
+### Continuous Integration
+
+- **release**: Retry GitHub release publishing and recover unpublished tags
+  ([#1183](https://github.com/Teal-Insights/excel-grapher/pull/1183),
+  [`4ccbdb2`](https://github.com/Teal-Insights/excel-grapher/commit/4ccbdb2e763cb4da0ba80abe19644757c2b24f4d))
+
+### Features
+
+- **grapher**: Add compact range-edge storage and lazy spatial index
+  ([#1182](https://github.com/Teal-Insights/excel-grapher/pull/1182),
+  [`64145ed`](https://github.com/Teal-Insights/excel-grapher/commit/64145edd696ebacb60c48d12d39074f4fcfa3362))
+
+- **grapher**: Add compact range-edge storage and spatial index
+  ([#1182](https://github.com/Teal-Insights/excel-grapher/pull/1182),
+  [`64145ed`](https://github.com/Teal-Insights/excel-grapher/commit/64145edd696ebacb60c48d12d39074f4fcfa3362))
+
+
 ## v25.9.0 (2026-12-30)
 
 ### Bug Fixes
