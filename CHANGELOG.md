@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.7.3 (2026-12-30)
+
+### Bug Fixes
+
+- **core**: Return 0.0 from NPV over non-numeric ranges
+  ([#1169](https://github.com/Teal-Insights/excel-grapher/pull/1169),
+  [`ae3dda6`](https://github.com/Teal-Insights/excel-grapher/commit/ae3dda620941231cc5bb3d57803bd2c3d0f264b2))
+
+### Documentation
+
+- **core**: Document NPV rate -1 error precedence
+  ([#1169](https://github.com/Teal-Insights/excel-grapher/pull/1169),
+  [`ae3dda6`](https://github.com/Teal-Insights/excel-grapher/commit/ae3dda620941231cc5bb3d57803bd2c3d0f264b2))
+
+
 ## v25.7.2 (2026-12-29)
 
 ### Bug Fixes
