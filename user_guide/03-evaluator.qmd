@@ -90,14 +90,15 @@ assert ev.evaluate("Sheet1!E3", overrides={"Sheet1!B3": 0}) == 20
 assert ev.evaluate("Sheet1!E3") == 10
 ```
 
-Use sheet-qualified addresses of existing, non-formula leaves. Values must be
+Use sheet-qualified addresses of existing, non-formula leaves (or, on an edge-less graph, any valid absent A1 cell on a known worksheet that was not removed via `remove_node`). Values must be
 scalars; `None` means a blank cell. Date-formatted leaves may be overridden
 with `date` or `datetime`. NumPy 0-d scalars such as `np.int64` and `np.bool_`
 coerce to Python scalars; arrays and other non-scalars raise `TypeError`. The
 evaluator checks every override before evaluating any target, even if the
-target won't read that input. Missing cells raise `KeyError`. Formula cells,
-cells masked by `blank_ranges`, and duplicate addresses such as `Sheet1!B3`
-and `Sheet1!$B$3` raise `ValueError`.
+target won't read that input. Missing cells (on standard graphs), unknown
+sheets, invalid coordinates, and deleted extracted nodes raise `KeyError`.
+Formula cells, cells masked by `blank_ranges`, and duplicate addresses such as
+`Sheet1!B3` and `Sheet1!$B$3` raise `ValueError`.
 
 The scenario reuses compiled formula shapes and copies the baseline result
 cache, then recomputes only the overridden leaves and their dependents. All
@@ -106,6 +107,43 @@ original cache and inputs, even if the scenario raised an exception.
 Use `graph.set_node_value(...)` to change the baseline for all evaluators
 sharing the graph. Exported inverted-tree packages take inputs as
 `compute_*` / `Model` arguments; those calls do not edit the graph.
+
+### Evaluating edge-less graphs (`materialize_edges=False`) {#edgeless-evaluation}
+
+`FormulaEvaluator` runs lazily over `Node.formula_ast` and tracks runtime
+dependencies internally, so it works directly on node-only graphs built with
+`create_dependency_graph(..., materialize_edges=False)` (see
+[Edge-less node collection](01-dependency-graphs.qmd#edgeless-node-collection)):
+
+```python
+from excel_grapher import FormulaEvaluator, create_dependency_graph
+
+graph = create_dependency_graph("large_model.xlsx", materialize_edges=False)
+ev = FormulaEvaluator(graph)
+value = ev.evaluate("Outputs!B10")
+what_if = ev.evaluate("Outputs!B10", overrides={"Inputs!B2": 42})
+```
+
+Contract details on edge-less graphs (`graph.edges_materialized is False`):
+
+- **Sparse blanks**: Because empty cells are not materialized into `_nodes`,
+  any valid A1 address within Excel's grid (`A1:XFD1048576`) on a known
+  worksheet evaluates as blank (`None`) and can be targeted in `overrides`.
+- **Fail-closed misses**: Unknown sheet names (e.g. `NoSuchSheet!A1`),
+  malformed or out-of-bounds A1 coordinates (e.g. `Sheet1!NOTACELL`,
+  `Sheet1!A0`, `Sheet1!XFE1`, `Sheet1!A1048577`), and nodes that were originally
+  extracted from the workbook and later deleted with `graph.remove_node(...)`
+  still raise `KeyError`, matching standard graphs.
+- **`blank_ranges`**: On a standard graph, cells omitted via `blank_ranges`
+  raise `KeyError` unless `FormulaEvaluator(..., blank_ranges=...)` is also
+  passed. On an edge-less graph, those omitted cells already evaluate as blank
+  (`None`) even without passing `blank_ranges` to `FormulaEvaluator`. Still
+  pass `blank_ranges` to `FormulaEvaluator` if you want `overrides` inside
+  those ranges rejected with `ValueError` and to keep parity with standard
+  graphs and exported packages.
+- **Invalidation and overlays**: `graph.set_node_value(...)` invalidates
+  dependents through the evaluator's runtime dependency edges (both eager and
+  lazy invalidation), and `warm_formula_shapes=True` works identically.
 
 ### Formula-shape overlay
 

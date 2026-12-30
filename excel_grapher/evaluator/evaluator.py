@@ -19,6 +19,8 @@ from excel_grapher.core.address_keys import (
     normalize_key as normalize_address,
 )
 from excel_grapher.core.addressing import (
+    EXCEL_MAX_COL,
+    EXCEL_MAX_ROW,
     index_excel_range,
     indirect_text_to_range,
     resize_criteria_target_range,
@@ -292,6 +294,8 @@ class FormulaEvaluator:
         """
         entries: dict[str, AstNode] = {}
         for key, node in self.graph.formula_nodes():
+            if len(entries) >= self.ast_cache_maxsize:
+                break
             ast = node.formula_ast
             nf = node.normalized_formula
             if ast is None or not isinstance(nf, str):
@@ -305,6 +309,36 @@ class FormulaEvaluator:
         preparsed = getattr(self.graph, "preparsed_formulas", None)
         if preparsed:
             self._ast_cache.seed(preparsed)
+
+    def _is_sparse_blank_cell(self, norm: str) -> bool:
+        """Return whether an absent node should evaluate as Excel blank (`None`).
+
+        Edge-less workbook graphs (`edges_materialized=False`) collect
+        populated cells without materializing empty cells referenced by ranges.
+        Any absent, valid A1 cell address within Excel grid bounds on a known
+        worksheet is therefore structurally blank, unless that cell was
+        originally extracted into the graph and later removed via `remove_node`
+        (tracked by `extracted_keys`).
+        """
+        if getattr(self.graph, "edges_materialized", True):
+            return False
+        extracted = getattr(self.graph, "extracted_keys", None)
+        if extracted is not None and norm in extracted:
+            return False
+        bounds = getattr(self.graph, "sheet_bounds", None)
+        order = getattr(self.graph, "sheet_order", None)
+        if bounds is None and order is None:
+            return False
+        try:
+            sheet, row, col = parse_cell_coords(norm)
+        except ValueError:
+            return False
+        if not (1 <= row <= EXCEL_MAX_ROW and 1 <= col <= EXCEL_MAX_COL):
+            return False
+        if bounds is not None:
+            return sheet in bounds
+        assert order is not None
+        return sheet in order
 
     def _parse_cached(self, normalized_formula: str) -> AstNode:
         return self._ast_cache.get(normalized_formula, parse_fn=parse)
@@ -374,8 +408,9 @@ class FormulaEvaluator:
                 raise ValueError(f"Duplicate override for {key}")
             node = self.graph.get_node(key)
             if node is None:
-                raise KeyError(f"Cell {address} not found in graph")
-            if not node.is_leaf or node.has_formula or node.formula is not None:
+                if not self._is_sparse_blank_cell(key):
+                    raise KeyError(f"Cell {address} not found in graph")
+            elif not node.is_leaf or node.has_formula or node.formula is not None:
                 raise ValueError(f"Override requires a leaf cell without a formula: {key}")
             if self._blank_range_rects and address_in_blank_ranges(key, self._blank_range_rects):
                 raise ValueError(f"Cannot override {key} inside blank_ranges")
@@ -617,10 +652,17 @@ class FormulaEvaluator:
 
         node = self.graph.get_node(norm)
         if node is None:
-            raise KeyError(f"Cell {address} not found in graph")
+            if not self._is_sparse_blank_cell(norm):
+                raise KeyError(f"Cell {address} not found in graph")
+            sparse_value = cast(FormulaValue, self._overrides.get(norm, None))
+            self._cache[norm] = sparse_value
+            self._leaf_values[norm] = None
+            if self.on_cell_evaluated is not None:
+                self.on_cell_evaluated(norm, sparse_value)
+            return sparse_value
 
-        nf = node.normalized_formula
         formula_ast = getattr(node, "formula_ast", None)
+        nf = None if formula_ast is not None else node.normalized_formula
         if formula_ast is None and nf is None:
             # A raw formula without AST or normalized text is malformed, not a leaf.
             if node.formula is not None:

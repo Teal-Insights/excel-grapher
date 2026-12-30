@@ -422,7 +422,9 @@ def to_web_viz_payload(
         WebVizLayoutContext,
         run_web_viz_layout,
     )
+    from excel_grapher.grapher.graph import require_materialized_edges
 
+    require_materialized_edges(graph, "to_web_viz_payload")
     dep_graph, nx_slot = _nx_graph_slot_for_source(
         graph,
         include_formula_on_nodes=include_formula_on_nodes,

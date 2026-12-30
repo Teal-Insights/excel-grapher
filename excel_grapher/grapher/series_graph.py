@@ -20,7 +20,7 @@ from typing import Any
 from excel_grapher.core.address_keys import as_canonical, parse_address
 from excel_grapher.semantic_model import CatalogOccupancy as SeriesGraphOccupancy
 
-from .graph import DependencyGraph, GraphReadView
+from .graph import DependencyGraph, GraphReadView, require_materialized_edges
 
 MIXED_SHEET = "mixed"
 
@@ -120,6 +120,7 @@ def to_series_graph(
         present; otherwise ids sort lexicographically. Edges follow the same
         order on `(source, target)`.
     """
+    require_materialized_edges(graph, "to_series_graph")
     cell_count: dict[str, int] = defaultdict(int)
     formula_count: dict[str, int] = defaultdict(int)
     leaf_count: dict[str, int] = defaultdict(int)

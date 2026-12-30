@@ -6,7 +6,7 @@ import fastpyxl.utils.cell
 
 from excel_grapher.core.address_keys import NodeShape, parse_address
 from excel_grapher.grapher.dependency_provenance import DependencyCause
-from excel_grapher.grapher.graph import DependencyGraph
+from excel_grapher.grapher.graph import DependencyGraph, require_materialized_edges
 from excel_grapher.grapher.node import NodeKey
 
 from .boundaries import (
@@ -67,9 +67,12 @@ def build_taco_index(
     """Build a TACO compressed index from `graph` without mutating it.
 
     Raises:
+        MaterializedEdgesRequiredError: If `graph` was built with
+            `materialize_edges=False`.
         RawFormulasRequiredError: If `graph` has formula cells but was built
             without `store_raw_formula=True`.
     """
+    require_materialized_edges(graph, "build_taco_index")
     _require_raw_formulas(graph)
     cfg = config or TacoBuildConfig()
     index = TacoIndex()

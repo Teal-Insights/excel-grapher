@@ -53,6 +53,9 @@ def derive_series_for_direction(
     build_series: Callable[[SeriesResolution, dict[str, Any], list[InputSeriesCell]], T],
 ) -> list[T]:
     """Resolve and materialize one typed series object per manifest entry."""
+    from excel_grapher.grapher.graph import require_materialized_edges
+
+    require_materialized_edges(graph, f"derive_{direction}_series")
     report = resolve_series_bindings(graph, bindings, workbook=workbook, direction=direction)
     series_by_id = series_entries_by_id(bindings, has_direction=has_direction)
 
