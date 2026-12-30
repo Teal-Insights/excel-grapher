@@ -26,11 +26,13 @@ from .dynamic_refs import (
     infer_dynamic_offset_targets,
     prepare_dynamic_selector_expr,
 )
+from .lookup_index import LookupIndexResolver
 from .parser import (
     FormulaNormalizer,
     _find_function_calls_with_spans,
     _split_function_args,
     criteria_resized_ranges,
+    expand_lookup_table_range_ref,
     expand_range,
     expand_range_ref,
     format_key,
@@ -139,6 +141,7 @@ def _flat_provenance_one_string(
     ref_walk: DynamicRefWalkContext | None = None,
     sheet_bounds: dict[str, tuple[int, int]] | None = None,
     blank_rects: Sequence[BlankRangeRect] | None = None,
+    lookup_index_resolver: LookupIndexResolver | None = None,
 ) -> dict[str, EdgeProvenance]:
     """Mirror extract_expr_deps masking pipeline; accumulate provenance for one formula string starting with '='."""
     if normalizer is None:
@@ -357,8 +360,8 @@ def _flat_provenance_one_string(
                         EdgeProvenance(causes=DependencyCause.dynamic_index),
                     )
 
-    masked = mask_spans(masked, dyn_spans)
-    masked = mask_ref_only_function_calls(masked)
+    masked_dyn = mask_spans(masked, dyn_spans)
+    masked = mask_ref_only_function_calls(masked_dyn)
     masked = mask_string_literals(masked)
 
     if expand_ranges:
@@ -385,14 +388,69 @@ def _flat_provenance_one_string(
                 ):
                     k = format_key(dep_sheet, dep_a1)
                     _merge_into(acc, k, EdgeProvenance(causes=DependencyCause.static_range))
-        for start, end, _span in parse_range_refs_with_spans(masked):
-            for dep_sheet, dep_a1 in expand_range_ref(
-                start=start,
-                end=end,
-                default_sheet=current_sheet,
-                max_cells=max_range_cells,
-                sheet_bounds=bounds,
-            ):
+        lookup_tables: dict[tuple[int, int], tuple[str, frozenset[int]]] = {}
+        if "LOOKUP(" in masked_dyn.upper():
+            resolver = lookup_index_resolver
+            if resolver is None:
+                from fastpyxl.worksheet.formula import ArrayFormula
+
+                from excel_grapher.core.address_keys import parse_address
+
+                sheet_names_set = set(wb_formulas.sheetnames)
+
+                def _prov_is_formula_cell(addr: str) -> bool:
+                    try:
+                        sh, cell_a1 = parse_address(addr)
+                    except ValueError:
+                        return False
+                    if sh not in sheet_names_set:
+                        return False
+                    raw = wb_formulas[sh][cell_a1].value
+                    return isinstance(raw, ArrayFormula) or (
+                        isinstance(raw, str) and raw.startswith("=")
+                    )
+
+                resolver = LookupIndexResolver(
+                    get_cell_ast=ref_walk.cell_ast if ref_walk is not None else None,
+                    is_formula_cell=_prov_is_formula_cell,
+                    dynamic_refs=dynamic_refs,
+                    use_cached_dynamic_refs=use_cached_dynamic_refs,
+                    resolve_cached_value=resolve_cached_value,
+                    ref_walk=ref_walk,
+                    normalizer=normalizer,
+                    named_ranges=named_ranges,
+                    named_range_ranges=named_range_ranges,
+                    max_range_cells=max_range_cells,
+                    type_analysis_cache=type_analysis_cache,
+                    workbook_sha256=workbook_sha256,
+                    blank_rects=blank_rects,
+                )
+            lookup_tables = resolver.resolve_table_arg_spans(
+                masked_dyn,
+                current_sheet=current_sheet,
+                current_a1=current_a1,
+            )
+        for start, end, span in parse_range_refs_with_spans(masked):
+            lookup = lookup_tables.get(span)
+            if lookup is not None:
+                range_cells = expand_lookup_table_range_ref(
+                    start=start,
+                    end=end,
+                    default_sheet=current_sheet,
+                    fn=lookup[0],
+                    indices=lookup[1],
+                    max_cells=max_range_cells,
+                    sheet_bounds=bounds,
+                )
+            else:
+                range_cells = expand_range_ref(
+                    start=start,
+                    end=end,
+                    default_sheet=current_sheet,
+                    max_cells=max_range_cells,
+                    sheet_bounds=bounds,
+                )
+            for dep_sheet, dep_a1 in range_cells:
                 k = format_key(dep_sheet, dep_a1)
                 _merge_into(acc, k, EdgeProvenance(causes=DependencyCause.static_range))
 
@@ -471,6 +529,7 @@ def _flat_provenance_formula_and_normalized(
     ref_walk: DynamicRefWalkContext | None = None,
     sheet_bounds: dict[str, tuple[int, int]] | None = None,
     blank_rects: Sequence[BlankRangeRect] | None = None,
+    lookup_index_resolver: LookupIndexResolver | None = None,
 ) -> dict[str, EdgeProvenance]:
     # When the extraction string already is the `normalized_formula` dialect
     # (AST render, or regex fallback when the AST parser failed), the single
@@ -500,6 +559,7 @@ def _flat_provenance_formula_and_normalized(
         ref_walk=ref_walk,
         sheet_bounds=sheet_bounds,
         blank_rects=blank_rects,
+        lookup_index_resolver=lookup_index_resolver,
     )
     if not normalized or normalized_matches_raw:
         return raw_map
@@ -525,6 +585,7 @@ def _flat_provenance_formula_and_normalized(
         ref_walk=ref_walk,
         sheet_bounds=sheet_bounds,
         blank_rects=blank_rects,
+        lookup_index_resolver=lookup_index_resolver,
     )
     out: dict[str, EdgeProvenance] = {}
     all_keys = set(raw_map) | set(norm_map)
@@ -575,6 +636,7 @@ def collect_provenance_for_formula(
     ref_walk: DynamicRefWalkContext | None = None,
     sheet_bounds: dict[str, tuple[int, int]] | None = None,
     blank_rects: Sequence[BlankRangeRect] | None = None,
+    lookup_index_resolver: LookupIndexResolver | None = None,
 ) -> dict[str, EdgeProvenance]:
     """Build a dependency-key to `EdgeProvenance` map for one formula.
 
@@ -624,6 +686,7 @@ def collect_provenance_for_formula(
             ref_walk=ref_walk,
             sheet_bounds=sheet_bounds,
             blank_rects=blank_rects,
+            lookup_index_resolver=lookup_index_resolver,
         )
 
     if_parts = split_top_level_if(f)
@@ -694,4 +757,5 @@ def collect_provenance_for_formula(
         ref_walk=ref_walk,
         sheet_bounds=sheet_bounds,
         blank_rects=blank_rects,
+        lookup_index_resolver=lookup_index_resolver,
     )

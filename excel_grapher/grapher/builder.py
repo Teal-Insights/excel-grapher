@@ -76,6 +76,13 @@ from .dynamic_refs import (
     infer_dynamic_offset_targets,
     prepare_dynamic_selector_expr,
 )
+from .edge_budget import (
+    DEFAULT_MAX_EDGES,
+    EdgeBudgetExceededError,
+    build_streaming_budget_report,
+    estimate_static_edges_from_workbook,
+    validate_max_edges,
+)
 from .graph import DependencyGraph, NodeHook
 from .guard import (
     And,
@@ -89,6 +96,7 @@ from .guard import (
     or_guard,
 )
 from .guard import CellRef as GuardCellRef
+from .lookup_index import LookupIndexContext, LookupIndexResolver
 from .node import Node
 from .parser import (
     DEFAULT_MAX_RANGE_CELLS,
@@ -98,11 +106,10 @@ from .parser import (
     _split_function_args,
     criteria_resized_ranges,
     element_aligned_range_cells,
+    expand_lookup_table_range_ref,
     expand_range,
     expand_range_ref,
     format_key,
-    lookup_table_arg_spans,
-    lookup_table_line_cells,
     mask_ref_only_function_calls,
     mask_spans,
     mask_string_literals,
@@ -631,6 +638,7 @@ def create_dependency_graph(
     max_depth: int = _DEFAULT_MAX_DEPTH,
     expand_ranges: bool = True,
     max_range_cells: int = DEFAULT_MAX_RANGE_CELLS,
+    max_edges: int | None = DEFAULT_MAX_EDGES,
     hooks: list[NodeHook] | None = None,
     load_values: bool = True,
     dynamic_refs: DynamicRefConfig | None = None,
@@ -691,7 +699,9 @@ def create_dependency_graph(
     - BFS- and edge-only options (`capture_dependency_provenance=True`,
       `expand_ranges=False`, `use_cached_dynamic_refs=True`,
       `type_analysis_cache` set, or non-default `max_depth`) raise `ValueError`,
-      as does any `formula_overrides` key targeting an unknown sheet.
+      as does any `formula_overrides` key targeting an unknown sheet. `max_edges`
+      is still validated, while edge-budget pre-check and streaming enforcement
+      are skipped because zero edges are materialized.
 
     When `load_values` is True (default), the workbook is loaded once with
     `keep_formula_cache=True` so formula text and Excel's last-calculated
@@ -839,6 +849,20 @@ def create_dependency_graph(
     rest of the BFS still reads the workbook. Used by
     `DependencyGraph.replace_node_formula` to re-extract a cell whose in-memory
     formula has changed.
+
+    `max_edges` sets an edge budget (default `DEFAULT_MAX_EDGES`, 5,000,000;
+    pass `None` to disable). Before materializing edges, a lightweight static
+    reachability pre-check counts per-formula range union areas without
+    expanding ranges and aborts early with `EdgeBudgetExceededError` if that
+    static lower bound exceeds `max_edges`. Dynamic references
+    (`OFFSET`/`INDIRECT`/`INDEX`, including literal-argument forms) are masked
+    in the pre-check so constrained dynamic refs never trigger false positives;
+    a streaming guard inside the BFS loop enforces the exact rebuilt-edge
+    budget (including dynamic-ref edges and respecting `max_depth` and
+    `blank_ranges`) before adding overflowing edges to the graph.
+    `EdgeBudgetExceededError` subclasses `ValueError` and reports the
+    observed/estimated edge count, top contributing sheets, formula/range
+    patterns, largest expanded ranges, and actionable remediation guidance.
     """
     if not isinstance(workbook, (str, Path)):
         raise TypeError(
@@ -864,6 +888,7 @@ def create_dependency_graph(
         if type_analysis_cache is not None:
             raise ValueError("`type_analysis_cache` requires `materialize_edges=True`")
 
+    validate_max_edges(max_edges)
     blank_rects = normalize_blank_range_specs(blank_ranges)
     formula_override_map = (
         {normalize_key(k): v for k, v in formula_overrides.items()} if formula_overrides else {}
@@ -1011,6 +1036,34 @@ def create_dependency_graph(
             wb_values = load_wb(data_only=True)
         return _get_ws_v(sheet)[a1].value
 
+    _sheet_names_set = set(wb_formulas.sheetnames)
+
+    def _is_formula_cell_addr(addr: str) -> bool:
+        try:
+            sh, cell_a1 = parse_address(addr)
+        except ValueError:
+            return False
+        if sh not in _sheet_names_set:
+            return False
+        raw = _cell_value(sh, cell_a1)
+        return isinstance(raw, ArrayFormula) or (isinstance(raw, str) and raw.startswith("="))
+
+    lookup_index_resolver = LookupIndexResolver(
+        get_cell_ast=ref_walk.cell_ast,
+        is_formula_cell=_is_formula_cell_addr,
+        dynamic_refs=dynamic_refs,
+        use_cached_dynamic_refs=use_cached_dynamic_refs,
+        resolve_cached_value=resolve_cached_value,
+        ref_walk=ref_walk,
+        normalizer=normalizer,
+        named_ranges=named_ranges,
+        named_range_ranges=named_range_ranges,
+        max_range_cells=max_range_cells,
+        type_analysis_cache=type_analysis_cache,
+        workbook_sha256=_wb_sha256,
+        blank_rects=blank_rects or None,
+    )
+
     def _contains_volatile_function(formula_or_expr: str) -> bool:
         formula_text = formula_or_expr if formula_or_expr.startswith("=") else "=" + formula_or_expr
         upper_formula = formula_text.upper()
@@ -1142,7 +1195,11 @@ def create_dependency_graph(
             prev = prov_acc.get(key)
             prov_acc[key] = prev.merge(new) if prev is not None else new
 
-        def extract_expr_deps(expr: str) -> list[tuple[str, str]]:
+        def extract_expr_deps(
+            expr: str,
+            *,
+            unmasked_for_lookup: str | None = None,
+        ) -> list[tuple[str, str]]:
             """Extract dependencies from an expression fragment (no leading '=')."""
             f = "=" + expr if not expr.startswith("=") else expr
             deps: list[tuple[str, str]] = []
@@ -1570,30 +1627,43 @@ def create_dependency_graph(
                         ):
                             deps.append((dep_sheet, dep_a1))
                             _note_prov(dep_sheet, dep_a1, DependencyCause.static_range)
-                lookup_tables = lookup_table_arg_spans(masked)
+                lookup_base = (
+                    (
+                        "=" + unmasked_for_lookup
+                        if not unmasked_for_lookup.startswith("=")
+                        else unmasked_for_lookup
+                    )
+                    if unmasked_for_lookup is not None
+                    else f
+                )
+                lookup_source = mask_spans(lookup_base, dyn_spans)
+                lookup_tables = lookup_index_resolver.resolve_table_arg_spans(
+                    lookup_source,
+                    current_sheet=current_sheet,
+                    current_a1=current_a1,
+                )
                 for start, end, span in parse_range_refs_with_spans(masked):
                     sheet = start.sheet if start.sheet is not None else current_sheet
                     _ensure_sheet_bounds(sheet)
-                    range_cells = expand_range_ref(
-                        start=start,
-                        end=end,
-                        default_sheet=sheet,
-                        max_cells=max_range_cells,
-                        sheet_bounds=sheet_bounds,
-                    )
                     lookup = lookup_tables.get(span)
                     if lookup is not None:
-                        # Literal-index H/VLOOKUP reads only the key and result lines (#1027).
-                        range_cells = lookup_table_line_cells(
-                            range_cells,
-                            lookup[0],
-                            lookup[1],
-                            origin_col=(
-                                fastpyxl.utils.cell.column_index_from_string(start.column)
-                                if start.column
-                                else 1
-                            ),
-                            origin_row=start.row or 1,
+                        # Narrow H/VLOOKUP table geometry before expanding cells (#1027, #1171).
+                        range_cells = expand_lookup_table_range_ref(
+                            start=start,
+                            end=end,
+                            default_sheet=sheet,
+                            fn=lookup[0],
+                            indices=lookup[1],
+                            max_cells=max_range_cells,
+                            sheet_bounds=sheet_bounds,
+                        )
+                    else:
+                        range_cells = expand_range_ref(
+                            start=start,
+                            end=end,
+                            default_sheet=sheet,
+                            max_cells=max_range_cells,
+                            sheet_bounds=sheet_bounds,
                         )
                     for dep_sheet, dep_a1 in range_cells:
                         deps.append((dep_sheet, dep_a1))
@@ -1881,7 +1951,10 @@ def create_dependency_graph(
                         f[start:end], array_context=nested_array_context
                     ).items():
                         _merge_guarded_dep(out, key, guard)
-                for sh, a1 in extract_expr_deps(mask_spans(f, embedded_spans)):
+                for sh, a1 in extract_expr_deps(
+                    mask_spans(f, embedded_spans),
+                    unmasked_for_lookup=f,
+                ):
                     _merge_guarded_dep(out, (sh, a1), None)
                 return out
 
@@ -1903,6 +1976,7 @@ def create_dependency_graph(
 
     visited: set[str] = set()
     q: deque[tuple[str, str, int]] = deque()
+    wb_sheetname_set = set(wb_formulas.sheetnames)
     target_roots: list[tuple[str, str]] = (
         _expand_targets_to_roots(
             targets,
@@ -1915,13 +1989,22 @@ def create_dependency_graph(
         else []
     )
     target_root_keys = {format_key(sh, a1) for sh, a1 in target_roots}
+    materialized_or_queued: set[str] = set()
     if materialize_edges:
         for sh, a1 in target_roots:
             q.append((sh, a1, 0))
+            if max_depth >= 0 and sh in wb_sheetname_set:
+                if blank_rects:
+                    t_col_s, t_row_i = fastpyxl.utils.cell.coordinate_from_string(a1)
+                    t_col_i = fastpyxl.utils.cell.column_index_from_string(t_col_s)
+                    if cell_in_blank_ranges(sh, int(t_row_i), t_col_i, blank_rects):
+                        continue
+                materialized_or_queued.add(format_key(sh, a1))
 
     _bfs_t0 = time.perf_counter()
     _bfs_count = 0
     _bfs_next_log = 5000
+    _edges_added = 0
     formula_ast_intern: dict[AstNode, AstNode] = {}
     ast_has_deps_cache: dict[AstNode, bool] = {}
 
@@ -1933,7 +2016,7 @@ def create_dependency_graph(
         cell: object,
         *,
         need_extraction_formula: bool,
-    ) -> tuple[Node, bool, bool, str | None, AstNode | None]:
+    ) -> tuple[Node, bool, bool, str | None, AstNode | None, str | None]:
         override = formula_override_map.get(key)
         if override is not None:
             raw: object = override
@@ -1955,6 +2038,7 @@ def create_dependency_graph(
         is_formula = isinstance(raw, str) and raw.startswith("=")
 
         extraction_formula: str | None = None
+        formula_str: str | None = None
         if is_formula:
             formula_str = str(raw)
             formula = formula_str if store_raw_formula else None
@@ -2006,15 +2090,14 @@ def create_dependency_graph(
             is_array_formula=is_array_formula,
             array_formula_ref=array_formula_ref,
         )
-        return node, is_formula, is_array_formula, extraction_formula, formula_ast
+        return node, is_formula, is_array_formula, extraction_formula, formula_ast, formula_str
 
     try:
         if not materialize_edges:
             if formula_override_map:
-                worksheet_names = {ws.title for ws in wb_formulas.worksheets}
                 for override_key in formula_override_map:
                     sh, _a1 = parse_address(override_key)
-                    if sh not in worksheet_names:
+                    if sh not in wb_sheetname_set:
                         raise ValueError(f"Sheet not found in formula_overrides: {sh}")
 
             col_letters: dict[int, str] = {}
@@ -2037,7 +2120,7 @@ def create_dependency_graph(
                         and key not in target_root_keys
                     ):
                         continue
-                    node, _is_f, _is_arr, _ext_f, _ast = _build_node_from_cell(
+                    node, _is_f, _is_arr, _ext_f, _ast, _f_str = _build_node_from_cell(
                         sheet,
                         col,
                         row_i,
@@ -2056,7 +2139,7 @@ def create_dependency_graph(
                 if blank_rects and cell_in_blank_ranges(sh, int(row_num), col_idx, blank_rects):
                     continue
                 cell = _get_ws_f(sh)[a1]
-                node, _is_f, _is_arr, _ext_f, _ast = _build_node_from_cell(
+                node, _is_f, _is_arr, _ext_f, _ast, _f_str = _build_node_from_cell(
                     sh,
                     col_str,
                     int(row_num),
@@ -2076,7 +2159,7 @@ def create_dependency_graph(
                     if blank_rects and cell_in_blank_ranges(sh, int(row_num), col_idx, blank_rects):
                         continue
                     cell = _get_ws_f(sh)[a1]
-                    node, _is_f, _is_arr, _ext_f, _ast = _build_node_from_cell(
+                    node, _is_f, _is_arr, _ext_f, _ast, _f_str = _build_node_from_cell(
                         sh,
                         col_str,
                         int(row_num),
@@ -2086,6 +2169,42 @@ def create_dependency_graph(
                     )
                     graph.add_node(node)
         else:
+            if max_edges is not None:
+                precheck = estimate_static_edges_from_workbook(
+                    wb_formulas,
+                    target_roots,
+                    normalizer=normalizer,
+                    named_ranges=named_ranges,
+                    named_range_ranges=named_range_ranges,
+                    sheet_bounds=sheet_bounds,
+                    get_ws_f=_get_ws_f,
+                    ensure_sheet_bounds=_ensure_sheet_bounds,
+                    max_depth=max_depth,
+                    expand_ranges=expand_ranges,
+                    max_range_cells=max_range_cells,
+                    max_edges=max_edges,
+                    blank_rects=blank_rects,
+                    formula_override_map=formula_override_map,
+                    lookup_index_resolver=lookup_index_resolver,
+                    collect_diagnostics=False,
+                )
+                if precheck.exceeded:
+                    _emit_trace(
+                        DynamicRefTraceEvent(
+                            kind="edge-budget-exceeded",
+                            name="create_dependency_graph",
+                            elapsed_s=time.perf_counter() - _bfs_t0,
+                            detail={
+                                "phase": "precheck",
+                                "estimated_edges": precheck.estimated_edges,
+                                "max_edges": max_edges,
+                                "scanned_formulas": precheck.scanned_formulas,
+                                "queued": precheck.queued_formulas,
+                            },
+                        )
+                    )
+                    raise EdgeBudgetExceededError(precheck)
+
             while q:
                 sheet, a1, depth = q.popleft()
                 key = format_key(sheet, a1)
@@ -2126,7 +2245,7 @@ def create_dependency_graph(
                 ws_f = _get_ws_f(sheet)
                 cell = ws_f[a1]
                 col, row = fastpyxl.utils.cell.coordinate_from_string(a1)
-                node, is_formula, is_array_formula, extraction_formula, formula_ast = (
+                node, is_formula, is_array_formula, extraction_formula, formula_ast, formula_str = (
                     _build_node_from_cell(
                         sheet,
                         col,
@@ -2141,6 +2260,7 @@ def create_dependency_graph(
                 if not is_formula:
                     continue
                 assert extraction_formula is not None
+                assert formula_str is not None
 
                 # Run extraction first so that the constraint-based dynamic-ref expansion
                 # (_dyn_cache) is populated before provenance collection reads from it.
@@ -2154,8 +2274,70 @@ def create_dependency_graph(
                     formula_ast=formula_ast,
                 )
 
+                # Only dependencies whose target cell will be materialized as a node
+                # survive `rebuild_adjacency()` (excluding unknown sheets, `blank_ranges`,
+                # and depth `max_depth + 1` cells not already materialized/queued).
+                if depth < max_depth and not blank_rects:
+                    surviving_deps = [
+                        (dep_sheet, dep_a1, guard, format_key(dep_sheet, dep_a1))
+                        for dep_sheet, dep_a1, guard in deps_and_guards
+                        if dep_sheet in wb_sheetname_set
+                    ]
+                else:
+                    surviving_deps = []
+                    for dep_sheet, dep_a1, guard in deps_and_guards:
+                        if dep_sheet not in wb_sheetname_set:
+                            continue
+                        if blank_rects:
+                            d_col_s, d_row_i = fastpyxl.utils.cell.coordinate_from_string(dep_a1)
+                            d_col_i = fastpyxl.utils.cell.column_index_from_string(d_col_s)
+                            if cell_in_blank_ranges(dep_sheet, int(d_row_i), d_col_i, blank_rects):
+                                continue
+                        dep_key = format_key(dep_sheet, dep_a1)
+                        if depth >= max_depth and dep_key not in materialized_or_queued:
+                            continue
+                        surviving_deps.append((dep_sheet, dep_a1, guard, dep_key))
+
+                if max_edges is not None:
+                    next_edges = _edges_added + len(surviving_deps)
+                    if next_edges > max_edges:
+                        report = build_streaming_budget_report(
+                            graph=graph,
+                            overflow_sheet=sheet,
+                            overflow_a1=a1,
+                            overflow_formula=formula_str,
+                            overflow_edge_count=len(surviving_deps),
+                            total_edges=next_edges,
+                            max_edges=max_edges,
+                            queued_cells=len(q),
+                            normalizer=normalizer,
+                            named_ranges=named_ranges,
+                            named_range_ranges=named_range_ranges,
+                            sheet_bounds=sheet_bounds,
+                            ensure_sheet_bounds=_ensure_sheet_bounds,
+                            expand_ranges=expand_ranges,
+                            max_range_cells=max_range_cells,
+                            overflow_formula_ast=formula_ast,
+                        )
+                        _emit_trace(
+                            DynamicRefTraceEvent(
+                                kind="edge-budget-exceeded",
+                                name="create_dependency_graph",
+                                elapsed_s=time.perf_counter() - _bfs_t0,
+                                detail={
+                                    "phase": "build",
+                                    "estimated_edges": next_edges,
+                                    "max_edges": max_edges,
+                                    "scanned_formulas": report.scanned_formulas,
+                                    "queued": len(q),
+                                },
+                            )
+                        )
+                        raise EdgeBudgetExceededError(report)
+                    _edges_added = next_edges
+
                 prov_map: dict[str, EdgeProvenance] | None = None
-                if capture_dependency_provenance:
+                if capture_dependency_provenance and surviving_deps:
                     provenance_cache_key = _dynamic_ref_cache_key(extraction_formula, sheet, a1)
                     prov_map = _provenance_cache.get(provenance_cache_key)
                     if prov_map is None:
@@ -2183,24 +2365,23 @@ def create_dependency_graph(
                                 ref_walk=ref_walk,
                                 sheet_bounds=sheet_bounds,
                                 blank_rects=blank_rects,
+                                lookup_index_resolver=lookup_index_resolver,
                             )
                         _provenance_cache[provenance_cache_key] = prov_map
 
-                for dep_sheet, dep_a1, guard in deps_and_guards:
-                    dep_key = format_key(dep_sheet, dep_a1)
+                for dep_sheet, dep_a1, guard, dep_key in surviving_deps:
                     if prov_map is not None:
                         p = prov_map.get(dep_key)
                         if p is None:
                             p = EdgeProvenance.empty()
-                        graph.add_edge(key, dep_key, guard=guard, provenance=p)
+                        graph._add_edge_normalized(key, dep_key, guard=guard, provenance=p)
                     else:
-                        graph.add_edge(key, dep_key, guard=guard)
-                    if dep_key not in visited:
-                        if dep_sheet not in wb_formulas.sheetnames:
-                            continue
+                        graph._add_edge_normalized(key, dep_key, guard=guard)
+                    if depth < max_depth and dep_key not in visited:
+                        materialized_or_queued.add(dep_key)
                         q.append((dep_sheet, dep_a1, depth + 1))
 
-                if not graph.get_dependencies(key):
+                if not deps_and_guards and not graph._has_dependencies_normalized(key):
                     node.is_leaf = True
         from excel_grapher.series_bindings.validation_domains import suggest_validation_domains
 
@@ -2242,6 +2423,13 @@ def create_dependency_graph(
     graph.named_ranges = dict(named_ranges)
     graph.named_range_ranges = dict(named_range_ranges)
     graph.sheet_bounds = dict(sheet_bounds)
+    graph.lookup_index_context = LookupIndexContext(
+        dynamic_refs=dynamic_refs,
+        use_cached_dynamic_refs=use_cached_dynamic_refs,
+        blank_rects=tuple(blank_rects),
+        max_range_cells=max_range_cells,
+        cached_formula_values=dict(lookup_index_resolver.cached_formula_values),
+    )
     graph.extracted_keys = frozenset(graph._nodes)
     if warm_ast_cache or warm_formula_shapes:
         from .formula_shapes import warm_formula_shapes as intern_graph_formula_shapes

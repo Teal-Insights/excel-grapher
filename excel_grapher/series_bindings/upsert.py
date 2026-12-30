@@ -12,6 +12,7 @@ from typing import Any, Literal
 from ruamel.yaml import YAML
 
 from excel_grapher.grapher.dynamic_refs import DynamicRefConfig
+from excel_grapher.grapher.edge_budget import DEFAULT_MAX_EDGES
 from excel_grapher.series_bindings.audit import audit_binding_resolutions, format_audit_findings
 from excel_grapher.series_bindings.load import SeriesBindingsLoadError
 from excel_grapher.series_bindings.occupancy import Direction, binding_direction
@@ -249,6 +250,7 @@ def upsert_series_binding(
     dynamic_refs: DynamicRefConfig | None = None,
     use_cached_dynamic_refs: bool = True,
     blank_ranges: Sequence[str] | None = None,
+    max_edges: int | None = DEFAULT_MAX_EDGES,
 ) -> BindingUpsertResult:
     """Insert or replace one series after fail-closed checks.
 
@@ -267,6 +269,8 @@ def upsert_series_binding(
             The CLI flag `--use-cached-dynamic-refs` defaults to False, matching
             other `excel-grapher bindings` commands.
         blank_ranges: Sheet-qualified rectangles omitted from the graph.
+        max_edges: Edge budget passed to `create_dependency_graph` (default
+            `DEFAULT_MAX_EDGES`; `None` disables the guard).
 
     Raises:
         BindingUpsertError: The series is not a valid insertion. The destination
@@ -313,6 +317,7 @@ def upsert_series_binding(
                 dynamic_refs=dynamic_refs,
                 use_cached_dynamic_refs=use_cached_dynamic_refs,
                 blank_ranges=blank_ranges,
+                max_edges=max_edges,
             )
         except (SeriesBindingsLoadError, SeriesBindingsSchemaError) as exc:
             raise BindingUpsertError(str(exc)) from exc

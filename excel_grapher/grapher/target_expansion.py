@@ -49,6 +49,7 @@ def expand_targets_to_roots(
     roots: list[tuple[str, str]] = []
 
     def _emit(sheet: str, a1: str) -> None:
+        a1 = _address_keys.canonical_cell_coord(a1)
         key = format_key(sheet, a1)
         if key in seen:
             return

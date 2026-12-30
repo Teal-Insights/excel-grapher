@@ -22,6 +22,7 @@ from excel_grapher.grapher.dynamic_refs import (
     DynamicRefConfig,
     DynamicRefError,
 )
+from excel_grapher.grapher.edge_budget import DEFAULT_MAX_EDGES, EdgeBudgetExceededError
 from excel_grapher.grapher.viz_layout import DEFAULT_RANK_PULL, RANK_PULL_MODES
 from excel_grapher.series_bindings.audit import (
     DIRECTIONS,
@@ -120,6 +121,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         help="Python module exposing BLANK_RANGES: Sequence[str] "
         "(sheet-qualified rectangles omitted from the graph)",
     )
+    _add_max_edges_arg(validate_parser)
     viz_parser = bindings_sub.add_parser(
         "viz",
         help="Write a statement-graph HTML visualization from series bindings",
@@ -162,6 +164,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         help="Python module exposing BLANK_RANGES: Sequence[str] "
         "(sheet-qualified rectangles omitted from the graph)",
     )
+    _add_max_edges_arg(viz_parser)
     undomained_parser = bindings_sub.add_parser(
         "undomained",
         help="List graph leaves that have no bindings domain",
@@ -184,6 +187,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         action="store_true",
         help="Print the undomained leaf list as JSON",
     )
+    _add_max_edges_arg(undomained_parser)
     candidates_parser = bindings_sub.add_parser(
         "candidates",
         help="List dynamic-ref leaves that still need a bindings domain",
@@ -294,6 +298,35 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     )
 
 
+def _parse_max_edges_arg(raw: str) -> int | None:
+    """Parse `--max-edges`: non-negative integer, or `'none'`/`'unlimited'`."""
+    lowered = raw.strip().lower()
+    if lowered in {"none", "unlimited"}:
+        return None
+    try:
+        value = int(lowered.replace("_", "").replace(",", ""))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"--max-edges must be a non-negative integer or 'none', got {raw!r}"
+        ) from exc
+    if value < 0:
+        raise argparse.ArgumentTypeError(
+            f"--max-edges must be a non-negative integer or 'none', got {value}"
+        )
+    return value
+
+
+def _add_max_edges_arg(parser: argparse.ArgumentParser) -> None:
+    """Add the dependency-graph edge-budget switch to a bindings subcommand."""
+    parser.add_argument(
+        "--max-edges",
+        type=_parse_max_edges_arg,
+        default=DEFAULT_MAX_EDGES,
+        help="Maximum materialized dependency edges before aborting "
+        f"(default: {DEFAULT_MAX_EDGES:,}; pass 'none' to disable)",
+    )
+
+
 def _add_workbook_wiring_args(parser: argparse.ArgumentParser) -> None:
     """Add workbook / sidecar arguments shared by bindings commands."""
     parser.add_argument("workbook", type=Path, help="Path to the .xlsx workbook")
@@ -316,6 +349,7 @@ def _add_workbook_wiring_args(parser: argparse.ArgumentParser) -> None:
         help="Python module exposing BLANK_RANGES: Sequence[str] "
         "(sheet-qualified rectangles omitted from the graph)",
     )
+    _add_max_edges_arg(parser)
 
 
 def _add_targets_from_arg(parser: argparse.ArgumentParser) -> None:
@@ -372,6 +406,7 @@ def cmd_viz(args: argparse.Namespace) -> int:
             dynamic_refs=dynamic_refs,
             use_cached_dynamic_refs=args.use_cached_dynamic_refs,
             blank_ranges=blank_ranges,
+            max_edges=getattr(args, "max_edges", DEFAULT_MAX_EDGES),
         )
         payload = to_semantic_viz_payload(
             result["graph"],
@@ -408,6 +443,9 @@ def cmd_viz(args: argparse.Namespace) -> int:
     except (SemanticCatalogError, InvertedTreeExportError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    except EdgeBudgetExceededError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     except (DynamicRefError, ValueError) as exc:
         print(_format_cli_dynamic_ref_error(exc), file=sys.stderr)
         return 1
@@ -439,6 +477,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
                 if getattr(args, "blank_ranges", None) is not None
                 else None
             ),
+            max_edges=getattr(args, "max_edges", DEFAULT_MAX_EDGES),
         )
     except SeriesBindingsLoadError as exc:
         print(str(exc), file=sys.stderr)
@@ -447,6 +486,9 @@ def cmd_validate(args: argparse.Namespace) -> int:
         print(f"Binding sidecar schema error:\n  {exc}", file=sys.stderr)
         return 1
     except BlankRangesLoadError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except EdgeBudgetExceededError as exc:
         print(str(exc), file=sys.stderr)
         return 1
     except (DynamicRefError, ValueError) as exc:
@@ -479,6 +521,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
                         smoke_test=True,
                         dynamic_refs=dynamic_refs,
                         use_cached_dynamic_refs=args.use_cached_dynamic_refs,
+                        max_edges=getattr(args, "max_edges", DEFAULT_MAX_EDGES),
                     )
             else:
                 module_dir = _module_dir(args.emit_dir, args.package_name)
@@ -490,6 +533,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
                     smoke_test=True,
                     dynamic_refs=dynamic_refs,
                     use_cached_dynamic_refs=args.use_cached_dynamic_refs,
+                    max_edges=getattr(args, "max_edges", DEFAULT_MAX_EDGES),
                 )
                 if not args.json:
                     _write_generated_files(check_result, module_dir)
@@ -502,6 +546,9 @@ def cmd_validate(args: argparse.Namespace) -> int:
             )
             _write_generated_files({"generated_files": files}, module_dir)
     except (BindingsSmokeError, InvertedTreeExportError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except EdgeBudgetExceededError as exc:
         print(str(exc), file=sys.stderr)
         return 1
     except (DynamicRefError, ValueError) as exc:
@@ -532,6 +579,7 @@ def cmd_undomained(args: argparse.Namespace) -> int:
             bindings_path,
             dynamic_refs=dynamic_refs,
             use_cached_dynamic_refs=args.use_cached_dynamic_refs,
+            max_edges=getattr(args, "max_edges", DEFAULT_MAX_EDGES),
         )
         leaves = undomained_leaves(result["graph"], result["bindings"], workbook=workbook)
     except SeriesBindingsLoadError as exc:
@@ -539,6 +587,9 @@ def cmd_undomained(args: argparse.Namespace) -> int:
         return 1
     except SeriesBindingsSchemaError as exc:
         print(f"Binding sidecar schema error:\n  {exc}", file=sys.stderr)
+        return 1
+    except EdgeBudgetExceededError as exc:
+        print(str(exc), file=sys.stderr)
         return 1
     except (DynamicRefError, ValueError) as exc:
         print(_format_cli_dynamic_ref_error(exc), file=sys.stderr)
@@ -710,6 +761,7 @@ def _bindings_context(args: argparse.Namespace):
             use_cached_dynamic_refs=args.use_cached_dynamic_refs,
             blank_ranges=blank_ranges,
             targets_from=args.targets_from,
+            max_edges=getattr(args, "max_edges", DEFAULT_MAX_EDGES),
         )
     except SeriesBindingsLoadError as exc:
         print(str(exc), file=sys.stderr)
@@ -718,6 +770,9 @@ def _bindings_context(args: argparse.Namespace):
         print(f"Binding sidecar schema error:\n  {exc}", file=sys.stderr)
         return None
     except BlankRangesLoadError as exc:
+        print(str(exc), file=sys.stderr)
+        return None
+    except EdgeBudgetExceededError as exc:
         print(str(exc), file=sys.stderr)
         return None
     except (DynamicRefError, ValueError) as exc:
@@ -809,6 +864,7 @@ def cmd_upsert(args: argparse.Namespace) -> int:
             dynamic_refs=dynamic_refs,
             use_cached_dynamic_refs=args.use_cached_dynamic_refs,
             blank_ranges=blank_ranges,
+            max_edges=getattr(args, "max_edges", DEFAULT_MAX_EDGES),
         )
     except BindingUpsertError as exc:
         print(str(exc), file=sys.stderr)
@@ -817,6 +873,9 @@ def cmd_upsert(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 1
     except BlankRangesLoadError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except EdgeBudgetExceededError as exc:
         print(str(exc), file=sys.stderr)
         return 1
     except (DynamicRefError, ValueError) as exc:

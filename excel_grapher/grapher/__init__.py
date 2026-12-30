@@ -36,6 +36,15 @@ from .dynamic_refs import (
     infer_dynamic_offset_targets,
     trace_dynamic_refs,
 )
+from .edge_budget import (
+    DEFAULT_MAX_EDGES,
+    EdgeBudgetExceededError,
+    EdgeBudgetReport,
+    FormulaPatternContribution,
+    RangeRefContribution,
+    SheetEdgeContribution,
+    estimate_dependency_graph_edges,
+)
 from .export import (
     LightweightVizLocalEdges,
     LightweightVizModule,
@@ -173,5 +182,12 @@ __all__ = [
     "format_cell_key",
     "format_key",
     "DEFAULT_MAX_RANGE_CELLS",
+    "DEFAULT_MAX_EDGES",
+    "EdgeBudgetExceededError",
+    "EdgeBudgetReport",
+    "FormulaPatternContribution",
+    "RangeRefContribution",
+    "SheetEdgeContribution",
+    "estimate_dependency_graph_edges",
     "needs_quoting",
 ]

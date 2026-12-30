@@ -283,13 +283,23 @@ class TestEdgeLessBuildMode:
             ev.evaluate("Calc!B1", overrides={"'Data Sheet (1)'!A5": 99})
 
     def test_large_range_workbook_skips_range_expansion(self, tmp_path: Path) -> None:
+        from excel_grapher.grapher import EdgeBudgetExceededError
+
         wb_path = _make_large_range_workbook(tmp_path / "large.xlsx", rows=400, formulas=200)
-        # Even with max_range_cells=5, edge-less mode never expands formula ranges.
+        with pytest.raises(EdgeBudgetExceededError):
+            create_dependency_graph(
+                wb_path,
+                ["'New_Debt (Original Currency)'!B200"],
+                max_edges=1,
+            )
+
+        # Even with max_range_cells=5 and max_edges=1, edge-less mode never expands ranges.
         graph = create_dependency_graph(
             wb_path,
             ["'New_Debt (Original Currency)'!B200"],
             materialize_edges=False,
             max_range_cells=5,
+            max_edges=1,
         )
 
         assert graph.edges_materialized is False
