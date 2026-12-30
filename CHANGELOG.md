@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.11.0 (2026-12-30)
+
+### Bug Fixes
+
+- **grapher**: Fix nested dynamic INDEX, SWITCH deps, graph-only replace, and indexed range
+  validation ([#1184](https://github.com/Teal-Insights/excel-grapher/pull/1184),
+  [`1bcf7e4`](https://github.com/Teal-Insights/excel-grapher/commit/1bcf7e4efe63afc83c06fc0809b524aec9647c56))
+
+### Features
+
+- **grapher**: Extract static precedents per R1C1 shape and emit compact range edges
+  ([#1184](https://github.com/Teal-Insights/excel-grapher/pull/1184),
+  [`1bcf7e4`](https://github.com/Teal-Insights/excel-grapher/commit/1bcf7e4efe63afc83c06fc0809b524aec9647c56))
+
+
 ## v25.10.0 (2026-12-30)
 
 ### Bug Fixes
