@@ -19,13 +19,14 @@ from .guard import And, Arith, CellRef, Compare, GuardExpr, Neg, Not, Or, intern
 from .guard import Literal as GuardLiteral
 from .node import Node, NodeKey
 
+# 14: persist `edges_materialized`, `sheet_order`, and `sheet_bounds`.
 # 13: persist tri-state `data_validations` (`null` vs list) and drop `validations_extracted`.
 # 12: persist extracted worksheet data validations (`data_validations`).
 # 11: persist `extracted_keys` and `validations_extracted` for in-place write-back.
 # 9: persist `is_array_formula` / `array_formula_ref` for CSE and spill write-back.
 # 8: drop stored `normalized_formula`; strings are derived via `render_formula`.
 # 7: interned `formula_asts` pool as encoded trees; nodes store `formula_ast_id`.
-GRAPH_CACHE_SCHEMA_VERSION = 13
+GRAPH_CACHE_SCHEMA_VERSION = 14
 
 
 class GraphCacheMeta(TypedDict):

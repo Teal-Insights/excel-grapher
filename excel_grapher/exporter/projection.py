@@ -392,6 +392,9 @@ def project_identity_transits(
 
     `preserve` keys (and all `is_target` nodes) are ineligible for forwarding.
     """
+    from excel_grapher.grapher.graph import require_materialized_edges
+
+    require_materialized_edges(graph, "project_identity_transits")
     projected = graph._copy_for_projection()
     record = IdentityTransitCompressionRecord()
     projected.compress_identity_transits(preserve=preserve, record=record)
@@ -466,6 +469,9 @@ def project_optimal(
     `preserve` keys (and all `is_target` nodes) are ineligible for both identity
     transit forwarding and formula inlining.
     """
+    from excel_grapher.grapher.graph import require_materialized_edges
+
+    require_materialized_edges(graph, "project_optimal")
     projected = graph._copy_for_projection()
     record = OptimalCompressionRecord()
     projected.compress_optimal(preserve=preserve, record=record)
@@ -493,6 +499,10 @@ class ProjectionResult:
     @property
     def sheet_order(self) -> list[str] | None:
         return self.projected_graph.sheet_order
+
+    @property
+    def sheet_bounds(self) -> dict[str, tuple[int, int]] | None:
+        return self.projected_graph.sheet_bounds
 
     @property
     def named_ranges(self) -> dict[str, tuple[str, str]] | None:

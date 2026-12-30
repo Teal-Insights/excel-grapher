@@ -178,10 +178,12 @@ class GraphReadView(Protocol):
 
     leaf_classification: dict[str, str] | None
     sheet_order: list[str] | None
+    sheet_bounds: dict[str, tuple[int, int]] | None
     named_ranges: dict[str, tuple[str, str]] | None
     named_range_ranges: dict[str, tuple[str, str, str]] | None
     extracted_keys: frozenset[NodeKey] | None
     data_validations: tuple[ValidationDomainSuggestion, ...] | None
+    edges_materialized: bool
 
     def __contains__(self, key: NodeKey) -> bool: ...
 

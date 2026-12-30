@@ -30,11 +30,15 @@ from excel_grapher.core.cell_types import (
     leaves_missing_cell_type_constraints,
     normalize_cell_type_env_key,
 )
+from excel_grapher.core.excel_function_names import normalize_excel_function_name
 from excel_grapher.core.formula_ast import (
     AstNode,
+    BinaryOpNode,
     CellRefNode,
     FormulaStyle,
+    FunctionCallNode,
     RangeNode,
+    UnaryOpNode,
     WholeColumnNode,
     WholeRowNode,
     intern_formula_ast,
@@ -586,11 +590,45 @@ def _format_missing_leaves(missing_leaves: set[str]) -> list[str]:
     return sorted(parts)
 
 
+_REF_ONLY_AST_FN_NAMES = frozenset({"ROW", "COLUMN", "ROWS", "COLUMNS"})
+_DEFAULT_MAX_DEPTH = 50
+
+
+def _ast_has_cell_dependencies(node: AstNode) -> bool:
+    """Return whether `node` references any cell, range, or dynamic-ref target.
+
+    Address-only functions (`ROW`, `COLUMN`, `ROWS`, `COLUMNS`) inspect static
+    reference geometry rather than cell values (matching
+    `mask_ref_only_function_calls`), so bare static reference arguments do not
+    create cell dependencies while dynamic sub-expressions still do. `INDIRECT`
+    may resolve a string literal to a cell at runtime, so it always counts as
+    having cell dependencies.
+    """
+    if isinstance(node, (CellRefNode, RangeNode, WholeColumnNode, WholeRowNode)):
+        return True
+    if isinstance(node, BinaryOpNode):
+        return _ast_has_cell_dependencies(node.left) or _ast_has_cell_dependencies(node.right)
+    if isinstance(node, UnaryOpNode):
+        return _ast_has_cell_dependencies(node.operand)
+    if isinstance(node, FunctionCallNode):
+        fn_name = normalize_excel_function_name(node.name)
+        if fn_name == "INDIRECT":
+            return True
+        if fn_name in _REF_ONLY_AST_FN_NAMES:
+            return any(
+                _ast_has_cell_dependencies(arg)
+                for arg in node.args
+                if not isinstance(arg, (CellRefNode, RangeNode, WholeColumnNode, WholeRowNode))
+            )
+        return any(_ast_has_cell_dependencies(arg) for arg in node.args)
+    return False
+
+
 def create_dependency_graph(
     workbook: Path | str,
     targets: Iterable[str] | None = None,
     *,
-    max_depth: int = 50,
+    max_depth: int = _DEFAULT_MAX_DEPTH,
     expand_ranges: bool = True,
     max_range_cells: int = DEFAULT_MAX_RANGE_CELLS,
     hooks: list[NodeHook] | None = None,
@@ -629,16 +667,31 @@ def create_dependency_graph(
     `graph.edge_count() == 0`). This mode is intended for lazy
     `FormulaEvaluator` execution on workbooks with large range references
     where materializing per-cell range edges would be prohibitive. In this
-    mode, `targets` is optional (`None` loads all populated workbook cells
-    with no target markers; passing `targets` validates them and marks their
-    root cells with `is_target=True`, materializing blank target cells unless
-    covered by `blank_ranges`), `sheet_bounds` and named ranges are populated,
-    unmaterialized cells on known worksheets evaluate as blank (`None`) in
-    `FormulaEvaluator`, and topology-dependent operations (`get_dependencies`,
-    `cycle_report`, `evaluation_order`, compression, exporters/visualizers)
-    raise `MaterializedEdgesRequiredError`. Passing
-    `capture_dependency_provenance=True` with `materialize_edges=False`
-    raises `ValueError`.
+    mode:
+
+    - `targets` is optional (`None` loads all populated workbook cells with no
+      target markers; passing `targets` validates them and marks their root
+      cells with `is_target=True`, materializing blank target cells unless
+      covered by `blank_ranges`, while still loading the whole workbook rather
+      than a target-seeded BFS cone).
+    - `Node.is_leaf` is determined from `formula_ast`: value cells and parsed
+      formulas with no cell/range/`INDIRECT` references (e.g. `=1+2`, `=PI()`,
+      `=ROW(A1)`) are leaves (`is_leaf=True`); formulas that reference cells or
+      cannot be parsed have `is_leaf=False`.
+    - `OFFSET`/`INDIRECT`/`INDEX` workbooks load without requiring
+      `dynamic_refs` or `use_cached_dynamic_refs=True`.
+    - `sheet_bounds` and named ranges are populated; valid A1 addresses on
+      known worksheets that are absent from the graph (and were not deleted via
+      `remove_node`) evaluate as blank (`None`) in `FormulaEvaluator`, while
+      unknown sheets, malformed/out-of-bounds coordinates, and deleted extracted
+      nodes raise `KeyError`.
+    - Topology-dependent operations (`get_dependencies`, `cycle_report`,
+      `evaluation_order`, compression, projections, series derivation,
+      exporters/visualizers) raise `MaterializedEdgesRequiredError`.
+    - BFS- and edge-only options (`capture_dependency_provenance=True`,
+      `expand_ranges=False`, `use_cached_dynamic_refs=True`,
+      `type_analysis_cache` set, or non-default `max_depth`) raise `ValueError`,
+      as does any `formula_overrides` key targeting an unknown sheet.
 
     When `load_values` is True (default), the workbook is loaded once with
     `keep_formula_cache=True` so formula text and Excel's last-calculated
@@ -797,8 +850,19 @@ def create_dependency_graph(
         )
     if materialize_edges and targets is None:
         raise ValueError("`targets` is required when `materialize_edges=True`")
-    if not materialize_edges and capture_dependency_provenance:
-        raise ValueError("`capture_dependency_provenance=True` requires `materialize_edges=True`")
+    if not materialize_edges:
+        if capture_dependency_provenance:
+            raise ValueError(
+                "`capture_dependency_provenance=True` requires `materialize_edges=True`"
+            )
+        if not expand_ranges:
+            raise ValueError("`expand_ranges=False` requires `materialize_edges=True`")
+        if use_cached_dynamic_refs:
+            raise ValueError("`use_cached_dynamic_refs=True` requires `materialize_edges=True`")
+        if max_depth != _DEFAULT_MAX_DEPTH:
+            raise ValueError("custom `max_depth` requires `materialize_edges=True`")
+        if type_analysis_cache is not None:
+            raise ValueError("`type_analysis_cache` requires `materialize_edges=True`")
 
     blank_rects = normalize_blank_range_specs(blank_ranges)
     formula_override_map = (
@@ -1859,6 +1923,7 @@ def create_dependency_graph(
     _bfs_count = 0
     _bfs_next_log = 5000
     formula_ast_intern: dict[AstNode, AstNode] = {}
+    ast_has_deps_cache: dict[AstNode, bool] = {}
 
     def _build_node_from_cell(
         sheet: str,
@@ -1911,6 +1976,12 @@ def create_dependency_graph(
                         anchor=CellKey(key),
                         style=FormulaStyle.A1_ABSOLUTE,
                     )
+                else:
+                    has_deps = ast_has_deps_cache.get(formula_ast)
+                    if has_deps is None:
+                        has_deps = _ast_has_cell_dependencies(formula_ast)
+                        ast_has_deps_cache[formula_ast] = has_deps
+                    is_leaf = not has_deps
                 node_normalized: str | None = None
             else:
                 extraction_formula = normalizer.normalize(formula_str, sheet)
@@ -1939,10 +2010,19 @@ def create_dependency_graph(
 
     try:
         if not materialize_edges:
+            if formula_override_map:
+                worksheet_names = {ws.title for ws in wb_formulas.worksheets}
+                for override_key in formula_override_map:
+                    sh, _a1 = parse_address(override_key)
+                    if sh not in worksheet_names:
+                        raise ValueError(f"Sheet not found in formula_overrides: {sh}")
+
             col_letters: dict[int, str] = {}
             for ws in wb_formulas.worksheets:
                 sheet = ws.title
                 sheet_prefix = f"{quote_sheet_if_needed(sheet)}!"
+                # Walk the sparse cell dict directly: fastpyxl's `iter_rows`
+                # allocates dense empty cells across `max_row * max_column`.
                 for (row_i, col_idx), cell in sorted(ws._cells.items()):
                     if blank_rects and cell_in_blank_ranges(sheet, row_i, col_idx, blank_rects):
                         continue
@@ -1987,13 +2067,10 @@ def create_dependency_graph(
                 graph.add_node(node)
 
             if formula_override_map:
-                sheetname_set = set(sheet_order)
                 for override_key in formula_override_map:
                     if override_key in graph._nodes:
                         continue
                     sh, a1 = parse_address(override_key)
-                    if sh not in sheetname_set:
-                        continue
                     col_str, row_num = fastpyxl.utils.cell.coordinate_from_string(a1)
                     col_idx = fastpyxl.utils.cell.column_index_from_string(col_str)
                     if blank_rects and cell_in_blank_ranges(sh, int(row_num), col_idx, blank_rects):

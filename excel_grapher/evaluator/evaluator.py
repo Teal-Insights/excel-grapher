@@ -19,6 +19,8 @@ from excel_grapher.core.address_keys import (
     normalize_key as normalize_address,
 )
 from excel_grapher.core.addressing import (
+    EXCEL_MAX_COL,
+    EXCEL_MAX_ROW,
     index_excel_range,
     indirect_text_to_range,
     resize_criteria_target_range,
@@ -313,17 +315,25 @@ class FormulaEvaluator:
 
         Edge-less workbook graphs (`edges_materialized=False`) collect
         populated cells without materializing empty cells referenced by ranges.
-        Any absent address on a known worksheet is therefore structurally blank.
+        Any absent, valid A1 cell address within Excel grid bounds on a known
+        worksheet is therefore structurally blank, unless that cell was
+        originally extracted into the graph and later removed via `remove_node`
+        (tracked by `extracted_keys`).
         """
         if getattr(self.graph, "edges_materialized", True):
+            return False
+        extracted = getattr(self.graph, "extracted_keys", None)
+        if extracted is not None and norm in extracted:
             return False
         bounds = getattr(self.graph, "sheet_bounds", None)
         order = getattr(self.graph, "sheet_order", None)
         if bounds is None and order is None:
             return False
         try:
-            sheet, _coord = parse_address(norm)
+            sheet, row, col = parse_cell_coords(norm)
         except ValueError:
+            return False
+        if not (1 <= row <= EXCEL_MAX_ROW and 1 <= col <= EXCEL_MAX_COL):
             return False
         if bounds is not None:
             return sheet in bounds

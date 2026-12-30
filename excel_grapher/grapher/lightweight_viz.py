@@ -402,8 +402,10 @@ def build_lightweight_viz_core(
         ValueError: `layout_input` or `positions` length does not match the
             node count.
     """
+    from .graph import require_materialized_edges
     from .viz_layout import DEFAULT_RANK_PULL, clustered_force_layout, input_depths
 
+    require_materialized_edges(graph, "build_lightweight_viz_core")
     validate_max_formula_length(max_formula_length)
 
     lim = limits or VizLimits()

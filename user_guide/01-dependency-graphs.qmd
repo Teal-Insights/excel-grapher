@@ -16,6 +16,7 @@ guide-section: "Core workflow"
 - **Array formulas**: extraction records `Node.is_array_formula` and the observed spill / CSE `ref` (`Node.array_formula_ref`) when fastpyxl surfaces an `ArrayFormula`. `write_workbook` emits `ArrayFormula` rather than a scalar formula string, and refuses a flagged cell whose `ref` was not observed. fastpyxl does not distinguish legacy CSE from dynamic-array spills; both round-trip as `t="array"`.
 - **Defined names**: extraction expands name tokens to A1 before parse. `write_workbook` emits those expanded formulas and, by default, writes the workbook name table from `named_ranges` / `named_range_ranges` so Excel still has the aliases. Whole-row and whole-column referents expand as documented in [Defined-name expansion](#defined-name-expansion).
 - **Raw formulas are opt-in**: `Node.formula` (the workbook string, e.g. `=A1+$B$2`) is stored only with `create_dependency_graph(..., store_raw_formula=True)`. It is an audit/display field — see [Raw formula storage](#raw-formula-storage).
+- **Edge-less mode for lazy evaluation**: `create_dependency_graph(..., materialize_edges=False)` loads all populated workbook cells without expanding static ranges into per-cell edges — see [Edge-less node collection](#edgeless-node-collection).
 
 ### Quick start: building a graph
 
@@ -32,6 +33,36 @@ g = create_dependency_graph(wb_path, targets, load_values=False)
 print(len(g))  # number of visited nodes
 print(to_graphviz(g))  # GraphViz DOT
 ```
+
+### Edge-less node collection (`materialize_edges=False`) {#edgeless-node-collection}
+
+Workbooks with large static range references (such as wide `VLOOKUP` tables or long `SUMIF` columns) can produce tens of millions of per-cell edges under standard target-seeded BFS. When you only need to evaluate formulas with `FormulaEvaluator` (which resolves range precedents lazily from `formula_ast`), pass `materialize_edges=False`:
+
+```python
+from pathlib import Path
+
+from excel_grapher import FormulaEvaluator, create_dependency_graph
+
+graph = create_dependency_graph(
+    Path("large_model.xlsx"),
+    materialize_edges=False,
+    load_values=True,
+)
+assert graph.edges_materialized is False
+assert graph.edge_count() == 0
+
+ev = FormulaEvaluator(graph)
+result = ev.evaluate("'New_Debt (Original Currency)'!F24")
+```
+
+Key contract differences from a standard materialized graph:
+
+- **Whole-workbook load, optional `targets`**: `materialize_edges=False` skips BFS traversal and loads every populated formula and value cell across every worksheet (skipping formatted-but-empty cells). `targets` is optional (`None` leaves `target_keys()` empty). Passing `targets` validates them, marks their root cells with `is_target=True`, and materializes blank target cells unless masked by `blank_ranges`, while still loading the whole workbook rather than a target-seeded cone.
+- **No `dynamic_refs` needed for loading**: Because BFS does not run, workbooks containing `OFFSET`, `INDIRECT`, or `INDEX` load without `dynamic_refs` or `use_cached_dynamic_refs=True`; `FormulaEvaluator` resolves those calls at evaluation time.
+- **Leaf classification from AST**: Without materialized edges, `Node.is_leaf` is derived from `formula_ast`. Value cells and parsed formulas with no cell, range, or `INDIRECT` references (e.g. `=1+2`, `=PI()`, `=ROW(A1)`) have `is_leaf=True`; formulas referencing cells or unparseable formulas have `is_leaf=False`.
+- **Contradictory flags fail closed**: BFS- and edge-only options (`capture_dependency_provenance=True`, `expand_ranges=False`, `use_cached_dynamic_refs=True`, `type_analysis_cache`, or non-default `max_depth`) raise `ValueError`, as does any `formula_overrides` key targeting an unknown worksheet.
+- **Sparse-blank evaluation**: `sheet_bounds`, `sheet_order`, named ranges, array-formula metadata, and worksheet data validations are populated. Valid A1 coordinates on known worksheets that are absent from the graph evaluate as blank (`None`) in `FormulaEvaluator`, while unknown sheets, malformed/out-of-bounds coordinates, and extracted nodes deleted via `remove_node` still raise `KeyError` — see [Evaluating edge-less graphs](03-evaluator.qmd#edgeless-evaluation).
+- **Topology APIs raise `MaterializedEdgesRequiredError`**: `edge_count()` returns `0`, while topology-dependent methods and passes (`get_dependencies`, `get_dependents`, `get_dependency_nodes`, `get_edge_attrs`, `get_edge_guard`, `is_guarded`, `add_edge`, `roots`, `cycle_report`, `evaluation_order`, `compress_identity_transits`, `compress_optimal`, `move_node`, `replace_node_formula`, `consistency_issues`, `validate_consistency`, projections, series derivation, `build_taco_index`, `to_networkx`, `to_graphviz`, `to_mermaid`, `to_sheet_graph`, `to_series_graph`, `to_web_viz_payload`, `build_lightweight_viz_core`, subgraph selectors, and `CodeGenerator.generate_modules` / `derive_input_series`) raise `MaterializedEdgesRequiredError`. Rebuild with `materialize_edges=True` for export, visualization, compression, or topology analysis.
 
 ### Writing a workbook {#write-workbook}
 

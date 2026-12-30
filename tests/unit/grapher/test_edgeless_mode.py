@@ -16,6 +16,7 @@ from fastpyxl.worksheet.formula import ArrayFormula
 
 import excel_grapher
 from excel_grapher import (
+    GRAPH_CACHE_SCHEMA_VERSION,
     CodeGenerator,
     DependencyGraph,
     DynamicRefConfig,
@@ -36,9 +37,14 @@ from excel_grapher import (
     validate_graph,
     write_workbook,
 )
+from excel_grapher.exporter.projection import project_identity_transits, project_optimal
 from excel_grapher.grapher.cache import dependency_graph_from_json, dependency_graph_to_json
+from excel_grapher.grapher.graph import GraphReadView
+from excel_grapher.grapher.graph_pickle import _GRAPH_BLOB_MAGIC, _GRAPH_BLOB_VERSION
+from excel_grapher.grapher.lightweight_viz import build_lightweight_viz_core
 from excel_grapher.grapher.node import make_cell_node
-from excel_grapher.series_bindings import load_series_bindings
+from excel_grapher.grapher.type_analysis_cache import TypeAnalysisCache
+from excel_grapher.series_bindings import derive_input_series, load_series_bindings
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TINY_DSA_XLSX = REPO_ROOT / "tests/fixtures/inverted_tree/tiny_dsa/tiny-dsa.xlsx"
@@ -140,10 +146,7 @@ class TestEdgeLessBuildMode:
 
         assert graph.edges_materialized is False
         assert graph.edge_count() == 0
-        assert graph._edges == {}
-        assert graph._reverse_edges == {}
-        assert graph._staging is True
-        assert graph._csr_keys == []
+        assert isinstance(graph, GraphReadView)
         assert graph.sheet_order == ["Data Sheet (1)", "Mid", "Calc"]
         assert graph.sheet_bounds is not None
         assert graph.sheet_bounds["Data Sheet (1)"] == (5, 4)
@@ -167,10 +170,51 @@ class TestEdgeLessBuildMode:
         assert formula_node.formula_ast is not None
         assert formula_node.formula is None  # store_raw_formula defaults to False
 
+        # Literal-only formulas (e.g. `=1 + 2`) have no cell dependencies -> is_leaf is True.
+        literal_formula_node = graph.get_node("Calc!B14")
+        assert literal_formula_node is not None
+        assert literal_formula_node.has_formula is True
+        assert literal_formula_node.is_leaf is True
+
         arr_node = graph.get_node("Calc!B15")
         assert arr_node is not None
         assert arr_node.is_array_formula is True
         assert arr_node.array_formula_ref == "B15:B15"
+
+    def test_literal_and_ref_only_formulas_match_standard_is_leaf_contract(
+        self, tmp_path: Path
+    ) -> None:
+        wb_path = tmp_path / "leaves.xlsx"
+        wb = fastpyxl.Workbook()
+        ws = wb.active
+        assert ws is not None
+        ws.title = "S"
+        ws["A1"] = 10
+        ws["A2"] = 1
+        ws["B1"] = "=1 + 2"
+        ws["B2"] = "=PI()"
+        ws["B3"] = "=ROW()"
+        ws["B4"] = "=ROW(A1)"
+        ws["B5"] = "=COLUMNS(A1:C1)"
+        ws["B6"] = "=A1 + 1"
+        ws["B7"] = '=INDIRECT("A1")'
+        ws["B8"] = "=SUM(A1:A2)"
+        ws["B9"] = "=SUM(A:A)"
+        wb.save(wb_path)
+
+        targets = [f"S!B{r}" for r in range(1, 10)]
+        standard = create_dependency_graph(wb_path, targets, use_cached_dynamic_refs=True)
+        edgeless = create_dependency_graph(wb_path, targets, materialize_edges=False)
+
+        for key in targets:
+            std_node = standard.get_node(key)
+            edg_node = edgeless.get_node(key)
+            assert std_node is not None and edg_node is not None
+            assert edg_node.is_leaf is std_node.is_leaf, f"is_leaf mismatch at {key}"
+
+        assert set(edgeless.leaf_keys()) >= {"S!A1", "S!A2", "S!B1", "S!B2", "S!B3", "S!B4", "S!B5"}
+        for dep_key in ("S!B6", "S!B7", "S!B8", "S!B9"):
+            assert dep_key not in edgeless.leaf_keys()
 
     def test_build_with_targets_marks_targets_including_blank_target_cells(
         self, tmp_path: Path
@@ -235,6 +279,8 @@ class TestEdgeLessBuildMode:
         # A1=10, A3=20, A5 is blank_range -> 30 + 1 = 31
         assert ev.evaluate("Calc!B1") == 31
         assert ev.evaluate("Calc!Z10") == 30
+        with pytest.raises(ValueError, match="blank_ranges"):
+            ev.evaluate("Calc!B1", overrides={"'Data Sheet (1)'!A5": 99})
 
     def test_large_range_workbook_skips_range_expansion(self, tmp_path: Path) -> None:
         wb_path = _make_large_range_workbook(tmp_path / "large.xlsx", rows=400, formulas=200)
@@ -267,6 +313,45 @@ class TestEdgeLessBuildMode:
                 ["Calc!B1"],
                 materialize_edges=False,
                 capture_dependency_provenance=True,
+            )
+
+        with pytest.raises(ValueError, match="expand_ranges"):
+            create_dependency_graph(
+                wb_path,
+                ["Calc!B1"],
+                materialize_edges=False,
+                expand_ranges=False,
+            )
+
+        with pytest.raises(ValueError, match="use_cached_dynamic_refs"):
+            create_dependency_graph(
+                wb_path,
+                ["Calc!B1"],
+                materialize_edges=False,
+                use_cached_dynamic_refs=True,
+            )
+
+        with pytest.raises(ValueError, match="max_depth"):
+            create_dependency_graph(
+                wb_path,
+                ["Calc!B1"],
+                materialize_edges=False,
+                max_depth=0,
+            )
+
+        with pytest.raises(ValueError, match="type_analysis_cache"):
+            create_dependency_graph(
+                wb_path,
+                ["Calc!B1"],
+                materialize_edges=False,
+                type_analysis_cache=TypeAnalysisCache(tmp_path / "tac"),
+            )
+
+        with pytest.raises(ValueError, match="Sheet not found in formula_overrides"):
+            create_dependency_graph(
+                wb_path,
+                materialize_edges=False,
+                formula_overrides={"NoSuchSheet!A1": "=1+1"},
             )
 
 
@@ -314,7 +399,45 @@ class TestFormulaEvaluatorParity:
             assert _values_equal(v_shapes, v_std), (
                 f"Shapes parity mismatch at {target}: shapes={v_shapes!r}, std={v_std!r}"
             )
+            std_node = standard.get_node(target)
+            edg_node = edgeless.get_node(target)
+            assert std_node is not None and edg_node is not None
+            assert edg_node.is_leaf is std_node.is_leaf, f"is_leaf mismatch at {target}"
         assert ev_edgeless.evaluate("Calc!B13") == 22
+
+    def test_sparse_blanks_reject_invalid_coordinates_and_deleted_nodes(
+        self, tmp_path: Path
+    ) -> None:
+        wb_path = _make_rich_workbook(tmp_path / "rich.xlsx")
+        graph = create_dependency_graph(wb_path, materialize_edges=False)
+        ev = FormulaEvaluator(graph)
+
+        # Valid empty cell at the very end of Excel's grid evaluates as None
+        assert ev.evaluate("Calc!XFD1048576") is None
+
+        # Malformed and out-of-bounds A1 coordinates fail closed with KeyError
+        for bad_addr in (
+            "Calc!NOTACELL",
+            "Calc!A0",
+            "Calc!XFE1",
+            "Calc!A1048577",
+            "Calc!A1:A5",
+            "NoSuchSheet!A1",
+        ):
+            with pytest.raises(KeyError, match="not found in graph"):
+                ev.evaluate(bad_addr)
+            with pytest.raises(KeyError, match="not found in graph"):
+                ev.evaluate("Calc!B1", overrides={bad_addr: 1})
+
+        # Deleting an originally extracted node via remove_node fails closed (matches standard graph)
+        graph.remove_node("'Data Sheet (1)'!A1")
+        ev_after_remove = FormulaEvaluator(graph)
+        with pytest.raises(KeyError, match="not found in graph"):
+            ev_after_remove.evaluate("'Data Sheet (1)'!A1")
+        with pytest.raises(KeyError, match="not found in graph"):
+            ev_after_remove.evaluate("Calc!B1")
+        with pytest.raises(KeyError, match="not found in graph"):
+            ev_after_remove.evaluate("Calc!B1", overrides={"'Data Sheet (1)'!A1": 10})
 
     def test_overrides_and_mutation_invalidation_on_edgeless_graph(self, tmp_path: Path) -> None:
         wb_path = _make_rich_workbook(tmp_path / "rich.xlsx")
@@ -464,6 +587,16 @@ class TestTopologyGuards:
             with pytest.raises(MaterializedEdgesRequiredError):
                 to_web_viz_payload(g)
             with pytest.raises(MaterializedEdgesRequiredError):
+                build_lightweight_viz_core(g)
+            with pytest.raises(MaterializedEdgesRequiredError):
+                project_identity_transits(g)
+            with pytest.raises(MaterializedEdgesRequiredError):
+                project_optimal(g)
+            with pytest.raises(MaterializedEdgesRequiredError):
+                derive_input_series(g, bindings, workbook=TINY_DSA_XLSX)
+            with pytest.raises(MaterializedEdgesRequiredError):
+                CodeGenerator(g).derive_input_series(bindings, workbook=TINY_DSA_XLSX)
+            with pytest.raises(MaterializedEdgesRequiredError):
                 CodeGenerator(g).generate_modules(
                     series_bindings=bindings,
                     bindings_workbook=TINY_DSA_XLSX,
@@ -499,6 +632,15 @@ class TestTopologyGuards:
 
 
 class TestEdgeLessSerializationAndCopy:
+    def test_cache_and_pickle_versions_bumped_and_reject_future_blobs(self, tmp_path: Path) -> None:
+        assert GRAPH_CACHE_SCHEMA_VERSION == 14
+        assert _GRAPH_BLOB_VERSION == 9
+
+        future_path = tmp_path / "future.pkl"
+        future_path.write_bytes(_GRAPH_BLOB_MAGIC + (_GRAPH_BLOB_VERSION + 1).to_bytes(4, "little"))
+        with pytest.raises(TypeError, match="Unsupported or corrupted"):
+            load_graph(future_path)
+
     def test_copy_pickle_dump_and_json_preserve_edgeless_contract(self, tmp_path: Path) -> None:
         wb_path = _make_rich_workbook(tmp_path / "rich.xlsx")
         original = create_dependency_graph(wb_path, ["Calc!B1", "Calc!B5"], materialize_edges=False)
