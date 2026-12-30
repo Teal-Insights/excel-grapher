@@ -252,15 +252,30 @@ def test_blank_ranges_max_depth_and_formula_overrides(tmp_path: Path) -> None:
     ws.write_formula(0, 1, "=SUM(C1:C20)")  # depth 1 -> 20 edges
     wb.close()
 
-    # Blank range skips expanding B1's formula (only A1->B1 staging edge remains).
+    # Blank range omits B1 as a node, so rebuild_adjacency() drops A1->B1 (0 edges).
     report_blank = estimate_dependency_graph_edges(
         path, ["Sheet1!A1"], blank_ranges=["Sheet1!B1:B1"]
     )
-    assert report_blank.estimated_edges == 1
+    g_blank = create_dependency_graph(
+        path, ["Sheet1!A1"], blank_ranges=["Sheet1!B1:B1"], max_edges=None, load_values=False
+    )
+    assert report_blank.estimated_edges == g_blank.edge_count() == 0
 
-    # max_depth=0 visits A1 (1 edge) and stops before B1.
+    # Partial blank range inside C1:C20 (C1:C5 blank) leaves 1 + 15 = 16 surviving edges.
+    report_partial_blank = estimate_dependency_graph_edges(
+        path, ["Sheet1!A1"], blank_ranges=["Sheet1!C1:C5"]
+    )
+    g_partial_blank = create_dependency_graph(
+        path, ["Sheet1!A1"], blank_ranges=["Sheet1!C1:C5"], max_edges=16, load_values=False
+    )
+    assert report_partial_blank.estimated_edges == g_partial_blank.edge_count() == 16
+
+    # max_depth=0 visits only A1 (depth 0); B1 is not materialized, so 0 surviving edges.
     report_depth = estimate_dependency_graph_edges(path, ["Sheet1!A1"], max_depth=0)
-    assert report_depth.estimated_edges == 1
+    g_depth = create_dependency_graph(
+        path, ["Sheet1!A1"], max_depth=0, max_edges=0, load_values=False
+    )
+    assert report_depth.estimated_edges == g_depth.edge_count() == 0
 
     # formula_overrides replaces B1 with a 2-edge formula -> 1 + 2 = 3 edges.
     g_override = create_dependency_graph(
@@ -665,7 +680,9 @@ def test_top_ranges_aggregates_shared_ranges_across_patterns(tmp_path: Path) -> 
 
 
 def test_precheck_avoids_unnecessary_normalize_and_double_range_scan(tmp_path: Path) -> None:
-    """Pre-check skips `FormulaNormalizer.normalize` and double range scans on standard formulas."""
+    """Pre-check skips `FormulaNormalizer.normalize`, double range scans, and under-budget diagnostics."""
+    from excel_grapher.grapher import edge_budget as edge_budget_mod
+
     path = tmp_path / "fast_precheck.xlsx"
     wb = xlsxwriter.Workbook(path)
     ws_macro = wb.add_worksheet("Macro and Market Data")
@@ -690,16 +707,34 @@ def test_precheck_avoids_unnecessary_normalize_and_double_range_scan(tmp_path: P
             "normalize",
             wraps=parser_mod.FormulaNormalizer.normalize,
         ) as spy_normalize,
-        patch(
-            "excel_grapher.grapher.edge_budget.parse_standalone_cell_refs",
-            side_effect=AssertionError("pre-check should not double-scan ranges"),
-            create=True,
-        ),
-        pytest.raises(EdgeBudgetExceededError),
+        patch.object(
+            parser_mod,
+            "parse_standalone_cell_refs",
+            wraps=parser_mod.parse_standalone_cell_refs,
+        ) as spy_standalone,
+        patch.object(
+            edge_budget_mod,
+            "_scan_range_refs_with_spans",
+            wraps=edge_budget_mod._scan_range_refs_with_spans,
+        ) as spy_scan_ranges,
+        pytest.raises(EdgeBudgetExceededError) as exc_info,
     ):
         create_dependency_graph(path, targets, load_values=False, max_edges=500)
 
     assert spy_normalize.call_count == 0
+    assert spy_standalone.call_count == 0
+    # Pre-check fast pass + abort diagnostic pass scan each formula's ranges once per pass (<= 2x).
+    assert spy_scan_ranges.call_count == 2 * exc_info.value.report.scanned_formulas
+
+    # Under-budget pre-check skips diagnostic pattern signature computation completely.
+    with patch.object(
+        edge_budget_mod,
+        "_formula_pattern_signature",
+        wraps=edge_budget_mod._formula_pattern_signature,
+    ) as spy_sig:
+        graph = create_dependency_graph(path, [targets[0]], load_values=False, max_edges=500)
+    assert graph.edge_count() == 102
+    assert spy_sig.call_count == 0
 
 
 def test_reversed_vlookup_range_origin_and_lowercase_formulas(tmp_path: Path) -> None:
@@ -724,3 +759,145 @@ def test_reversed_vlookup_range_origin_and_lowercase_formulas(tmp_path: Path) ->
     with pytest.raises(EdgeBudgetExceededError) as exc_info:
         create_dependency_graph(path, ["Calc!C1"], load_values=False, max_edges=50)
     assert exc_info.value.estimated_edges == 100
+
+
+def test_max_depth_frontier_parity_with_rebuilt_edge_count(tmp_path: Path) -> None:
+    """Estimator, streaming guard, and rebuilt `edge_count()` match across `max_depth` frontiers."""
+    # Case 1: frontier formula with wide range (A1=B1, B1=SUM(C1:C20)).
+    frontier_path = tmp_path / "frontier.xlsx"
+    wb = xlsxwriter.Workbook(frontier_path)
+    ws = wb.add_worksheet("Sheet1")
+    ws.write_formula(0, 0, "=B1")
+    ws.write_formula(0, 1, "=SUM(C1:C20)")
+    for r in range(20):
+        ws.write_number(r, 2, r + 1)
+    wb.close()
+
+    for depth, expected in ((0, 0), (1, 1), (2, 21), (50, 21)):
+        est = estimate_dependency_graph_edges(frontier_path, ["Sheet1!A1"], max_depth=depth)
+        graph = create_dependency_graph(
+            frontier_path, ["Sheet1!A1"], max_depth=depth, max_edges=None, load_values=False
+        )
+        assert est.estimated_edges == graph.edge_count() == expected
+
+    # Frontier formula at depth 1 must NOT trigger a false-positive abort under max_edges=10.
+    g_frontier = create_dependency_graph(
+        frontier_path, ["Sheet1!A1"], max_depth=1, max_edges=10, load_values=False
+    )
+    assert g_frontier.edge_count() == 1
+
+    # Case 2: 60-cell chain exceeding default max_depth=50.
+    chain_path = tmp_path / "chain60.xlsx"
+    wb2 = xlsxwriter.Workbook(chain_path)
+    ws2 = wb2.add_worksheet("Sheet1")
+    for r in range(60):
+        ws2.write_formula(r, 0, f"=A{r + 2}")
+    ws2.write_number(60, 0, 1)
+    wb2.close()
+
+    for depth in (0, 1, 50):
+        est = estimate_dependency_graph_edges(chain_path, ["Sheet1!A1"], max_depth=depth)
+        graph = create_dependency_graph(
+            chain_path, ["Sheet1!A1"], max_depth=depth, max_edges=None, load_values=False
+        )
+        assert est.estimated_edges == graph.edge_count() == depth
+
+    g_exact = create_dependency_graph(
+        chain_path, ["Sheet1!A1"], max_depth=50, max_edges=50, load_values=False
+    )
+    assert g_exact.edge_count() == 50
+    with pytest.raises(EdgeBudgetExceededError):
+        create_dependency_graph(
+            chain_path, ["Sheet1!A1"], max_depth=50, max_edges=49, load_values=False
+        )
+
+    # Case 3: streaming guard also ignores dropped frontier edges (literal INDEX at depth=max_depth).
+    dyn_frontier = tmp_path / "dyn_frontier.xlsx"
+    wb3 = xlsxwriter.Workbook(dyn_frontier)
+    ws3 = wb3.add_worksheet("Sheet1")
+    ws3.write_formula(0, 0, "=B1")
+    ws3.write_formula(0, 1, "=INDEX(C1:C20,3)")
+    wb3.close()
+    g_dyn_frontier = create_dependency_graph(
+        dyn_frontier, ["Sheet1!A1"], max_depth=1, max_edges=1, load_values=False
+    )
+    assert g_dyn_frontier.edge_count() == 1
+
+
+def test_static_fixture_estimate_matches_rebuilt_edge_count() -> None:
+    """`estimate_dependency_graph_edges` matches `graph.edge_count()` on static repo fixtures."""
+    repo_root = Path(__file__).resolve().parents[3]
+    fixture_paths = [
+        repo_root / "examples" / "micro_workbooks" / "if_guards.xlsx",
+        repo_root / "examples" / "micro_workbooks" / "taco_patterns.xlsx",
+        repo_root / "examples" / "micro_workbooks" / "ffv2.xlsx",
+    ]
+    for path in fixture_paths:
+        wb = fastpyxl.load_workbook(path, data_only=False)
+        targets: list[str] = []
+        try:
+            for sh in wb.sheetnames:
+                ws = wb[sh]
+                for (_r, _c), cell in ws._cells.items():
+                    if isinstance(cell.value, str) and cell.value.startswith("="):
+                        prefix = f"'{sh}'" if " " in sh else sh
+                        targets.append(f"{prefix}!{cell.coordinate}")
+        finally:
+            wb.close()
+        assert targets, f"expected formula targets in {path}"
+        est = estimate_dependency_graph_edges(path, targets)
+        graph = create_dependency_graph(path, targets, max_edges=None, load_values=False)
+        assert est.estimated_edges == graph.edge_count(), f"mismatch on {path.name}"
+
+
+def test_dynamic_ref_lower_bound_enforced_by_streaming_guard(tmp_path: Path) -> None:
+    """Static pre-check masks INDEX/OFFSET/INDIRECT (lower bound); streaming guard enforces budget."""
+    path = tmp_path / "static_dyn_lower_bound.xlsx"
+    wb = xlsxwriter.Workbook(path)
+    ws = wb.add_worksheet("Sheet1")
+    for r in range(20):
+        ws.write_number(r, 1, r + 1)
+    # Literal INDEX with dynamic_refs=None expands B1:B20 (20 edges) in builder.
+    ws.write_formula(0, 0, "=INDEX(B1:B20,3)")
+    # Static OFFSET expands B1:B5 (5 edges) in builder.
+    ws.write_formula(1, 0, "=SUM(OFFSET(B1,0,0,5,1))")
+    wb.close()
+
+    assert estimate_dependency_graph_edges(path, ["Sheet1!A1"]).estimated_edges == 0
+    with pytest.raises(EdgeBudgetExceededError) as exc_idx:
+        create_dependency_graph(path, ["Sheet1!A1"], max_edges=10, load_values=False)
+    assert exc_idx.value.phase == "build"
+    assert exc_idx.value.estimated_edges == 20
+
+    assert estimate_dependency_graph_edges(path, ["Sheet1!A2"]).estimated_edges == 0
+    with pytest.raises(EdgeBudgetExceededError) as exc_off:
+        create_dependency_graph(path, ["Sheet1!A2"], max_edges=3, load_values=False)
+    assert exc_off.value.phase == "build"
+    assert exc_off.value.estimated_edges == 5
+
+    # Repo fixture tiny-dsa with cached dynamic refs: pre-check masks dynamic call, streaming guard enforces.
+    repo_root = Path(__file__).resolve().parents[3]
+    tiny_dsa = repo_root / "tests" / "fixtures" / "inverted_tree" / "tiny_dsa" / "tiny-dsa.xlsx"
+    assert estimate_dependency_graph_edges(tiny_dsa, ["Inputs!B6"]).estimated_edges == 0
+    with pytest.raises(EdgeBudgetExceededError) as exc_dsa:
+        create_dependency_graph(
+            tiny_dsa,
+            ["Inputs!B6"],
+            use_cached_dynamic_refs=True,
+            max_edges=5,
+        )
+    assert exc_dsa.value.phase == "build"
+    assert exc_dsa.value.estimated_edges > 5
+
+
+def test_three_d_sheet_ref_does_not_invent_edges(tmp_path: Path) -> None:
+    """Unsupported 3D sheet-range tokens (`Sheet1:Sheet2!A1`) are not misread as 1 edge."""
+    path = tmp_path / "three_d.xlsx"
+    wb = xlsxwriter.Workbook(path)
+    ws1 = wb.add_worksheet("Sheet1")
+    wb.add_worksheet("Sheet2")
+    ws1.write_formula(0, 1, "=SUM(Sheet1:Sheet2!A1)")
+    wb.close()
+
+    report = estimate_dependency_graph_edges(path, ["Sheet1!B1"])
+    assert report.estimated_edges == 0

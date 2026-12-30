@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
 
 from excel_grapher.core.address_keys import normalize_key as normalize_address
-from excel_grapher.grapher import create_dependency_graph
+from excel_grapher.grapher import DEFAULT_MAX_EDGES, create_dependency_graph
 from excel_grapher.series_bindings.canonical import bindings_canonical_sha256
 from excel_grapher.series_bindings.input_series import derive_input_series
 from excel_grapher.series_bindings.load import SeriesBindingsLoadError, load_series_bindings
@@ -242,6 +242,7 @@ def validate_bindings_workbook(
     use_cached_dynamic_refs: bool = True,
     blank_ranges: Sequence[str] | None = None,
     targets_from: TargetsFrom = "all",
+    max_edges: int | None = DEFAULT_MAX_EDGES,
 ) -> BindingsCheckResult:
     """Load bindings, build the graph, and validate against the workbook.
 
@@ -256,6 +257,8 @@ def validate_bindings_workbook(
         targets_from: `"all"` roots the graph at every series `data_range`;
             `"outputs"` roots it only at `output` series, matching a pipeline
             that extracts from `output_series_targets`.
+        max_edges: Edge budget passed to `create_dependency_graph` (default
+            `DEFAULT_MAX_EDGES`; `None` disables the guard).
     """
     bindings = load_series_bindings(bindings_path)
     targets = series_targets(bindings, workbook=workbook, targets_from=targets_from)
@@ -266,6 +269,7 @@ def validate_bindings_workbook(
         use_cached_dynamic_refs=use_cached_dynamic_refs,
         dynamic_refs=dynamic_refs,
         blank_ranges=blank_ranges,
+        max_edges=max_edges,
     )
     report = validate_series_bindings(graph, bindings, workbook=workbook)
     return {

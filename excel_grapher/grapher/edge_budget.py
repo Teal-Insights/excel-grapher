@@ -6,7 +6,10 @@ of cells. This module provides:
 
 - `estimate_dependency_graph_edges`: a fast static reachability estimator that
   computes per-formula range union areas without expanding ranges into cell
-  lists or allocating graph edges.
+  lists or allocating graph edges. Dynamic references (`OFFSET`, `INDIRECT`,
+  `INDEX`, including literal-argument forms) are masked so the estimate is a
+  conservative static lower bound that never false-positives when
+  `dynamic_refs` narrows them.
 - `EdgeBudgetExceededError` and `EdgeBudgetReport`: structured diagnostics
   identifying the estimated/observed edge count, top contributing worksheets,
   top contributing formula/range patterns, and largest expanded range
@@ -81,6 +84,13 @@ _PATTERN_CELL_RE = re.compile(
 _QUOTED_SHEET_SPAN_RE = re.compile(r"'(?:''|[^'])*'!")
 _QUOTED_SHEET_RE = re.compile(r"'(?:''|[^'])*'")
 _LOWERCASE_CELL_HINT_RE = re.compile(r"(?<![A-Za-z0-9_'])\$?[a-z]{1,3}\$?\d+(?![A-Za-z0-9_])")
+_THREE_D_REF_RE = re.compile(
+    r"(?:'(?:''|[^'])*:(?:''|[^'])*'|"
+    r"(?<![A-Za-z0-9_'!$:])[A-Za-z][A-Za-z0-9_]*:[A-Za-z][A-Za-z0-9_]*)"
+    r"!\$?[A-Z]{1,3}\$?\d+(?:\s*:\s*\$?[A-Z]{1,3}\$?\d+)?",
+    re.IGNORECASE,
+)
+_SIG_RANGE_RE = re.compile(r"([?$A-Z0-9#]+):([?$A-Z0-9#]+)")
 
 _Rect = tuple[int, int, int, int]  # (r1, c1, r2, c2), 1-based inclusive
 
@@ -165,9 +175,9 @@ class EdgeBudgetReport:
     """Summary of an edge-count estimate or edge-budget violation.
 
     Attributes:
-        estimated_edges: Observed or estimated edge count (a lower bound when
-            `truncated` is True or when dynamic references were masked during
-            the static pre-check).
+        estimated_edges: Observed or estimated edge count (a conservative static
+            lower bound during `phase="precheck"` when `truncated` is True or
+            dynamic references `OFFSET`/`INDIRECT`/`INDEX` were masked).
         max_edges: Configured edge budget, or `None` when unbounded.
         exceeded: Whether `max_edges` was exceeded.
         truncated: Whether scanning or building stopped early before visiting
@@ -251,8 +261,8 @@ class EdgeBudgetReport:
         if self.exceeded:
             lines.append("Suggestions:")
             lines.append(
-                "  - Increase `max_edges` (or pass `max_edges=None` to disable the guard) "
-                "if you have sufficient memory and time."
+                "  - Increase `max_edges` (or pass `max_edges=None` / `--max-edges none` to "
+                "disable the guard) if you have sufficient memory and time."
             )
             lines.append(
                 "  - Pass `expand_ranges=False` to skip expanding static range references "
@@ -271,6 +281,10 @@ class EdgeBudgetReport:
 
 class EdgeBudgetExceededError(ValueError):
     """Raised when `create_dependency_graph` exceeds its `max_edges` budget.
+
+    Subclasses `ValueError` (consistent with `DynamicRefError` and `CycleError`);
+    handle `EdgeBudgetExceededError` before broad `except ValueError` clauses if
+    you need to distinguish budget failures from other validation errors.
 
     Attributes:
         report: Structured `EdgeBudgetReport` with counts and top contributors.
@@ -436,17 +450,50 @@ def _rects_union_area(rects: list[_Rect]) -> int:
     return area
 
 
-def _sheet_unique_cell_count(rects: list[_Rect], points: set[tuple[int, int]]) -> int:
-    """Return exact unique cell count of `rects` union `points` on one sheet."""
+def _clip_rects_against_blanks(rects: list[_Rect], blanks: list[_Rect]) -> list[_Rect]:
+    """Return pairwise intersections of `rects` with `blanks` on one worksheet."""
+    overlaps: list[_Rect] = []
+    for r1, c1, r2, c2 in rects:
+        for br1, bc1, br2, bc2 in blanks:
+            or1 = r1 if r1 >= br1 else br1
+            or2 = r2 if r2 <= br2 else br2
+            if or1 > or2:
+                continue
+            oc1 = c1 if c1 >= bc1 else bc1
+            oc2 = c2 if c2 <= bc2 else bc2
+            if oc1 <= oc2:
+                overlaps.append((or1, oc1, or2, oc2))
+    return overlaps
+
+
+def _sheet_unique_cell_count(
+    rects: list[_Rect],
+    points: set[tuple[int, int]],
+    blanks: list[_Rect] | None = None,
+) -> int:
+    """Return exact unique cell count of `rects` union `points`, excluding `blanks`."""
     if not rects:
-        return len(points)
+        if not blanks:
+            return len(points)
+        return sum(
+            1
+            for r, c in points
+            if not any(br1 <= r <= br2 and bc1 <= c <= bc2 for br1, bc1, br2, bc2 in blanks)
+        )
     area = _rects_union_area(rects)
+    if blanks:
+        overlaps = _clip_rects_against_blanks(rects, blanks)
+        if overlaps:
+            area -= _rects_union_area(overlaps)
     if not points:
         return area
     extra = 0
     for r, c in points:
-        if not any(r1 <= r <= r2 and c1 <= c <= c2 for r1, c1, r2, c2 in rects):
-            extra += 1
+        if any(r1 <= r <= r2 and c1 <= c <= c2 for r1, c1, r2, c2 in rects):
+            continue
+        if blanks and any(br1 <= r <= br2 and bc1 <= c <= bc2 for br1, bc1, br2, bc2 in blanks):
+            continue
+        extra += 1
     return area + extra
 
 
@@ -511,9 +558,6 @@ def _lookup_line_rects(
     return [(r1, c, r2, c) for c in cols if c1 <= c <= c2]
 
 
-_SIG_RANGE_RE = re.compile(r"([?$A-Z0-9#]+):([?$A-Z0-9#]+)")
-
-
 def _has_expanding_range_in_sig(sig: str) -> bool:
     """Return True if `sig` contains a range with mixed absolute/relative axes across `:`."""
     if ":" not in sig:
@@ -547,6 +591,9 @@ def _analyze_formula_static(
     ensure_sheet_bounds: Callable[[str], None],
     expand_ranges: bool,
     max_range_cells: int,
+    valid_sheets: set[str],
+    blanks_by_sheet: Mapping[str, list[_Rect]],
+    collect_ranges: bool,
 ) -> _StaticFormulaAnalysis:
     """Compute exact static edge count and referenced geometry without expanding ranges."""
     f = (
@@ -568,6 +615,12 @@ def _analyze_formula_static(
         masked = mask_ref_only_function_calls(masked)
     if '"' in masked:
         masked = mask_string_literals(masked)
+    # Mask unsupported 3D sheet-range tokens (e.g. `Sheet1:Sheet2!A1`) so they
+    # are not misread as single-sheet refs.
+    if ":" in masked and "!" in masked:
+        three_d_spans = [m.span() for m in _THREE_D_REF_RE.finditer(masked)]
+        if three_d_spans:
+            masked = mask_spans(masked, three_d_spans)
 
     rects_by_sheet: dict[str, list[_Rect]] = {}
     points_by_sheet: dict[str, set[tuple[int, int]]] = {}
@@ -578,7 +631,7 @@ def _analyze_formula_static(
 
     def _note_range(sheet: str, r1: int, c1: int, r2: int, c2: int, eff_cells: int) -> None:
         nonlocal largest_range_ref, largest_range_cells, largest_range_shape
-        if eff_cells <= 0:
+        if not collect_ranges or eff_cells <= 0 or sheet not in valid_sheets:
             return
         start_a1 = f"{fastpyxl.utils.cell.get_column_letter(c1)}{r1}"
         end_a1 = f"{fastpyxl.utils.cell.get_column_letter(c2)}{r2}"
@@ -714,8 +767,13 @@ def _analyze_formula_static(
 
     all_sheets = rects_by_sheet.keys() | points_by_sheet.keys()
     edge_count = sum(
-        _sheet_unique_cell_count(rects_by_sheet.get(sh, []), points_by_sheet.get(sh, set()))
+        _sheet_unique_cell_count(
+            rects_by_sheet.get(sh, []),
+            points_by_sheet.get(sh, set()),
+            blanks_by_sheet.get(sh),
+        )
         for sh in all_sheets
+        if sh in valid_sheets
     )
     return _StaticFormulaAnalysis(
         edge_count=edge_count,
@@ -930,6 +988,15 @@ def _group_overrides_by_sheet(
     return out
 
 
+def _group_blanks_by_sheet(
+    blank_rects: tuple[BlankRangeRect, ...],
+) -> dict[str, list[_Rect]]:
+    out: dict[str, list[_Rect]] = {}
+    for sh, r1, c1, r2, c2 in blank_rects:
+        out.setdefault(sh, []).append((r1, c1, r2, c2))
+    return out
+
+
 def estimate_static_edges_from_workbook(
     wb_formulas: fastpyxl.Workbook,
     target_roots: list[tuple[str, str]],
@@ -949,11 +1016,18 @@ def estimate_static_edges_from_workbook(
     collect_diagnostics: bool = True,
     top_n: int = 5,
 ) -> EdgeBudgetReport:
-    """Run a fast static reachability edge count on an already-loaded workbook."""
+    """Run a fast static reachability edge count on an already-loaded workbook.
+
+    Matches `create_dependency_graph`'s rebuilt `edge_count()` on static graphs
+    by excluding unknown-sheet targets, `blank_ranges` cells, and frontier
+    outbound edges at `depth >= max_depth` whose precedents are never
+    materialized as nodes.
+    """
     valid_sheets = set(wb_formulas.sheetnames)
     overrides_by_sheet = (
         _group_overrides_by_sheet(formula_override_map) if formula_override_map else {}
     )
+    blanks_by_sheet = _group_blanks_by_sheet(blank_rects) if blank_rects else {}
     sheet_indexes: dict[str, _SheetFormulaIndex] = {}
 
     def _get_index(sheet: str) -> _SheetFormulaIndex:
@@ -968,159 +1042,171 @@ def estimate_static_edges_from_workbook(
             sheet_indexes[sheet] = idx
         return idx
 
-    visited_formulas: set[tuple[str, int, int]] = set()
-    scanned_rects: set[tuple[str, int, int, int, int]] = set()
-    queue: deque[tuple[str, int, int, int]] = deque()
+    def _run_pass(*, with_diagnostics: bool) -> EdgeBudgetReport:
+        visited_formulas: set[tuple[str, int, int]] = set()
+        scanned_rects: set[tuple[str, int, int, int, int]] = set()
+        queue: deque[tuple[str, int, int, int]] = deque()
 
-    for sh, a1 in target_roots:
-        if sh not in valid_sheets:
-            continue
-        col_s, row_i = fastpyxl.utils.cell.coordinate_from_string(a1)
-        col_i = fastpyxl.utils.cell.column_index_from_string(col_s)
-        row_num = int(row_i)
-        idx = _get_index(sh)
-        if (row_num, col_i) not in idx.by_coord:
-            continue
-        coord = (sh, row_num, col_i)
-        if coord in visited_formulas:
-            continue
-        visited_formulas.add(coord)
-        queue.append((sh, row_num, col_i, 0))
+        if max_depth > 0:
+            for sh, a1 in target_roots:
+                if sh not in valid_sheets:
+                    continue
+                col_s, row_i = fastpyxl.utils.cell.coordinate_from_string(a1)
+                col_i = fastpyxl.utils.cell.column_index_from_string(col_s)
+                row_num = int(row_i)
+                idx = _get_index(sh)
+                if (row_num, col_i) not in idx.by_coord:
+                    continue
+                coord = (sh, row_num, col_i)
+                if coord in visited_formulas:
+                    continue
+                visited_formulas.add(coord)
+                queue.append((sh, row_num, col_i, 0))
 
-    estimated_edges = 0
-    scanned_formulas = 0
-    exceeded = False
-    truncated = False
-    acc = _DiagnosticAccumulator()
-    analysis_cache: dict[tuple[str, str], _StaticFormulaAnalysis] = {}
+        estimated_edges = 0
+        scanned_formulas = 0
+        exceeded = False
+        truncated = False
+        acc = _DiagnosticAccumulator() if with_diagnostics else None
+        analysis_cache: dict[tuple[str, str], _StaticFormulaAnalysis] = {}
 
-    while queue:
-        sheet, row_num, col_num, depth = queue.popleft()
-        if depth > max_depth:
-            continue
-        formula_str = _get_index(sheet).by_coord[(row_num, col_num)]
-        cache_key = (formula_str, sheet)
-        analysis = analysis_cache.get(cache_key)
-        if analysis is None:
-            analysis = _analyze_formula_static(
-                formula_str,
-                sheet,
-                normalizer=normalizer,
-                named_ranges=named_ranges,
-                named_range_ranges=named_range_ranges,
-                sheet_bounds=sheet_bounds,
-                ensure_sheet_bounds=ensure_sheet_bounds,
-                expand_ranges=expand_ranges,
-                max_range_cells=max_range_cells,
-            )
-            if len(analysis_cache) < _MAX_ANALYSIS_CACHE:
-                analysis_cache[cache_key] = analysis
-        n_edges = analysis.edge_count
-        estimated_edges += n_edges
-        scanned_formulas += 1
-        if n_edges > 0:
-            a1 = f"{fastpyxl.utils.cell.get_column_letter(col_num)}{row_num}"
-            cell_key = format_key(sheet, a1)
-            acc.record(
-                sheet=sheet,
-                cell_key=cell_key,
-                formula=formula_str,
-                n_edges=n_edges,
-                largest_range_ref=analysis.largest_range_ref,
-                largest_range_cells=analysis.largest_range_cells,
-                largest_range_shape=analysis.largest_range_shape,
-                range_contribs=analysis.range_contribs,
-            )
+        while queue:
+            sheet, row_num, col_num, depth = queue.popleft()
+            if depth >= max_depth:
+                continue
+            formula_str = _get_index(sheet).by_coord[(row_num, col_num)]
+            cache_key = (formula_str, sheet)
+            analysis = analysis_cache.get(cache_key)
+            if analysis is None:
+                analysis = _analyze_formula_static(
+                    formula_str,
+                    sheet,
+                    normalizer=normalizer,
+                    named_ranges=named_ranges,
+                    named_range_ranges=named_range_ranges,
+                    sheet_bounds=sheet_bounds,
+                    ensure_sheet_bounds=ensure_sheet_bounds,
+                    expand_ranges=expand_ranges,
+                    max_range_cells=max_range_cells,
+                    valid_sheets=valid_sheets,
+                    blanks_by_sheet=blanks_by_sheet,
+                    collect_ranges=with_diagnostics,
+                )
+                if len(analysis_cache) < _MAX_ANALYSIS_CACHE:
+                    analysis_cache[cache_key] = analysis
+            n_edges = analysis.edge_count
+            estimated_edges += n_edges
+            scanned_formulas += 1
+            if acc is not None and n_edges > 0:
+                a1 = f"{fastpyxl.utils.cell.get_column_letter(col_num)}{row_num}"
+                cell_key = format_key(sheet, a1)
+                acc.record(
+                    sheet=sheet,
+                    cell_key=cell_key,
+                    formula=formula_str,
+                    n_edges=n_edges,
+                    largest_range_ref=analysis.largest_range_ref,
+                    largest_range_cells=analysis.largest_range_cells,
+                    largest_range_shape=analysis.largest_range_shape,
+                    range_contribs=analysis.range_contribs,
+                )
 
-        if max_edges is not None and estimated_edges > max_edges:
-            exceeded = True
-            has_more = bool(queue)
-            if not has_more and depth < max_depth:
-                # Check if this cell itself had any unvisited downstream formula cells.
-                for dep_sh, pts in analysis.points_by_sheet.items():
-                    if dep_sh not in valid_sheets:
-                        continue
-                    dep_idx = _get_index(dep_sh)
-                    if any(
-                        pt in dep_idx.by_coord and (dep_sh, pt[0], pt[1]) not in visited_formulas
-                        for pt in pts
-                    ):
-                        has_more = True
-                        break
-                if not has_more:
-                    for dep_sh, rects in analysis.rects_by_sheet.items():
+            if max_edges is not None and estimated_edges > max_edges:
+                exceeded = True
+                has_more = bool(queue)
+                if not has_more and depth + 1 < max_depth:
+                    for dep_sh, pts in analysis.points_by_sheet.items():
                         if dep_sh not in valid_sheets:
                             continue
                         dep_idx = _get_index(dep_sh)
-                        for r1, c1, r2, c2 in rects:
-                            if any(
-                                (dep_sh, r, c) not in visited_formulas
-                                for r, c in dep_idx.iter_formulas_in_rect(r1, c1, r2, c2)
-                            ):
-                                has_more = True
-                                break
-                        if has_more:
+                        if any(
+                            pt in dep_idx.by_coord
+                            and (dep_sh, pt[0], pt[1]) not in visited_formulas
+                            for pt in pts
+                        ):
+                            has_more = True
                             break
-            truncated = has_more
-            break
+                    if not has_more:
+                        for dep_sh, rects in analysis.rects_by_sheet.items():
+                            if dep_sh not in valid_sheets:
+                                continue
+                            dep_idx = _get_index(dep_sh)
+                            for r1, c1, r2, c2 in rects:
+                                if any(
+                                    (dep_sh, r, c) not in visited_formulas
+                                    for r, c in dep_idx.iter_formulas_in_rect(r1, c1, r2, c2)
+                                ):
+                                    has_more = True
+                                    break
+                            if has_more:
+                                break
+                truncated = has_more
+                break
 
-        if depth >= max_depth:
-            continue
-
-        for dep_sh, pts in analysis.points_by_sheet.items():
-            if dep_sh not in valid_sheets:
+            next_depth = depth + 1
+            if next_depth >= max_depth:
                 continue
-            dep_idx = _get_index(dep_sh)
-            for r, c in pts:
-                if (r, c) not in dep_idx.by_coord:
-                    continue
-                coord = (dep_sh, r, c)
-                if coord not in visited_formulas:
-                    visited_formulas.add(coord)
-                    queue.append((dep_sh, r, c, depth + 1))
 
-        for dep_sh, rects in analysis.rects_by_sheet.items():
-            if dep_sh not in valid_sheets:
-                continue
-            dep_idx = _get_index(dep_sh)
-            for r1, c1, r2, c2 in rects:
-                rkey = (dep_sh, r1, c1, r2, c2)
-                if rkey in scanned_rects:
+            for dep_sh, pts in analysis.points_by_sheet.items():
+                if dep_sh not in valid_sheets:
                     continue
-                scanned_rects.add(rkey)
-                for r, c in dep_idx.iter_formulas_in_rect(r1, c1, r2, c2):
+                dep_idx = _get_index(dep_sh)
+                for r, c in pts:
+                    if (r, c) not in dep_idx.by_coord:
+                        continue
                     coord = (dep_sh, r, c)
                     if coord not in visited_formulas:
                         visited_formulas.add(coord)
-                        queue.append((dep_sh, r, c, depth + 1))
+                        queue.append((dep_sh, r, c, next_depth))
 
-    if not exceeded and not collect_diagnostics:
+            for dep_sh, rects in analysis.rects_by_sheet.items():
+                if dep_sh not in valid_sheets:
+                    continue
+                dep_idx = _get_index(dep_sh)
+                for r1, c1, r2, c2 in rects:
+                    rkey = (dep_sh, r1, c1, r2, c2)
+                    if rkey in scanned_rects:
+                        continue
+                    scanned_rects.add(rkey)
+                    for r, c in dep_idx.iter_formulas_in_rect(r1, c1, r2, c2):
+                        coord = (dep_sh, r, c)
+                        if coord not in visited_formulas:
+                            visited_formulas.add(coord)
+                            queue.append((dep_sh, r, c, next_depth))
+
+        if acc is None:
+            return EdgeBudgetReport(
+                estimated_edges=estimated_edges,
+                max_edges=max_edges,
+                exceeded=exceeded,
+                truncated=truncated,
+                phase="precheck",
+                scanned_formulas=scanned_formulas,
+                queued_formulas=len(queue),
+                top_sheets=(),
+                top_patterns=(),
+                top_ranges=(),
+            )
+
+        top_sheets, top_patterns, top_ranges = acc.finalize(top_n=top_n)
         return EdgeBudgetReport(
             estimated_edges=estimated_edges,
             max_edges=max_edges,
-            exceeded=False,
-            truncated=False,
+            exceeded=exceeded,
+            truncated=truncated,
             phase="precheck",
             scanned_formulas=scanned_formulas,
-            queued_formulas=0,
-            top_sheets=(),
-            top_patterns=(),
-            top_ranges=(),
+            queued_formulas=len(queue),
+            top_sheets=top_sheets,
+            top_patterns=top_patterns,
+            top_ranges=top_ranges,
         )
 
-    top_sheets, top_patterns, top_ranges = acc.finalize(top_n=top_n)
-    return EdgeBudgetReport(
-        estimated_edges=estimated_edges,
-        max_edges=max_edges,
-        exceeded=exceeded,
-        truncated=truncated,
-        phase="precheck",
-        scanned_formulas=scanned_formulas,
-        queued_formulas=len(queue),
-        top_sheets=top_sheets,
-        top_patterns=top_patterns,
-        top_ranges=top_ranges,
-    )
+    result = _run_pass(with_diagnostics=collect_diagnostics)
+    if result.exceeded and not collect_diagnostics:
+        # Collect bounded diagnostics only on the abort path, reusing the same sheet indexes.
+        return _run_pass(with_diagnostics=True)
+    return result
 
 
 def _ranges_in_formula_text(
@@ -1401,10 +1487,17 @@ def estimate_dependency_graph_edges(
 
     Walks formula cells reachable from `targets` via static references and sums
     the exact per-formula union area of referenced ranges and cells without
-    expanding ranges into cell lists or allocating graph edges. Dynamic
-    references (`OFFSET`, `INDIRECT`, `INDEX`) are masked during static
-    estimation so the returned count is a conservative lower bound on the
-    materialized graph's edge count.
+    expanding ranges into cell lists or allocating graph edges. Matches the
+    rebuilt graph's `edge_count()` for static workbooks under `max_depth` and
+    `blank_ranges`. Dynamic references (`OFFSET`, `INDIRECT`, `INDEX`, including
+    literal-argument forms) are masked during static estimation so the returned
+    count is a conservative static lower bound on the materialized graph's edge
+    count; those edges are enforced by the streaming guard during
+    `create_dependency_graph`.
+
+    Like `list_dynamic_ref_constraint_candidates`, this helper accepts either a
+    workbook path or an already-loaded formula-mode `fastpyxl.Workbook` because
+    it never needs Excel's cached formula values (`keep_formula_cache=True`).
 
     Args:
         workbook: Path to an `.xlsx`/`.xlsm` workbook, or an already-loaded

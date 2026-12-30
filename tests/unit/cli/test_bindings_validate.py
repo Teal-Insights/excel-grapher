@@ -465,3 +465,46 @@ def test_main_undomained_lists_uncovered_leaves(
     assert exit_code == 0, captured.err
     assert "Inputs!B1" in captured.out
     assert "Inputs!A1" not in captured.out
+
+
+def test_main_validate_max_edges_flag(capsys: pytest.CaptureFixture[str]) -> None:
+    workbook = INVERTED_TREE_TINY_DSA / "tiny-dsa.xlsx"
+    bindings = INVERTED_TREE_TINY_DSA / "bindings"
+
+    # Too-low edge budget fails cleanly with EdgeBudgetExceededError message (no dynamic-ref hint).
+    exit_fail = main(
+        [
+            "bindings",
+            "validate",
+            str(workbook),
+            "--bindings",
+            str(bindings),
+            "--max-edges",
+            "5",
+        ]
+    )
+    captured_fail = capsys.readouterr()
+    assert exit_fail == 1
+    assert "edge budget exceeded" in captured_fail.err.lower()
+    assert "--use-cached-dynamic-refs" not in captured_fail.err
+
+    # Disabling the guard with `--max-edges none` succeeds.
+    exit_none = main(
+        [
+            "bindings",
+            "validate",
+            str(workbook),
+            "--bindings",
+            str(bindings),
+            "--max-edges",
+            "none",
+        ]
+    )
+    captured_none = capsys.readouterr()
+    assert exit_none == 0, captured_none.err
+    assert "ok=True" in captured_none.out
+
+    # Negative value rejected by argparse.
+    with pytest.raises(SystemExit) as exc:
+        main(["bindings", "validate", str(workbook), "--max-edges", "-1"])
+    assert exc.value.code == 2

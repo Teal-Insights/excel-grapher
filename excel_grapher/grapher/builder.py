@@ -775,15 +775,19 @@ def create_dependency_graph(
     `DependencyGraph.replace_node_formula` to re-extract a cell whose in-memory
     formula has changed.
 
-    `max_edges` sets an edge budget (default `DEFAULT_MAX_EDGES`; pass `None`
-    to disable). Before materializing edges, a lightweight static reachability
-    pre-check counts per-formula range union areas without expanding ranges and
-    aborts early with `EdgeBudgetExceededError` if the guaranteed static edge
-    count exceeds `max_edges`. A streaming guard inside the BFS loop enforces
-    the same budget for dynamic references (`OFFSET`/`INDIRECT`/`INDEX`) before
-    adding overflowing edges to the graph. The error message reports the
-    observed/estimated edge count, top contributing sheets and formula/range
-    patterns, and actionable remediation guidance.
+    `max_edges` sets an edge budget (default `DEFAULT_MAX_EDGES`, 5,000,000;
+    pass `None` to disable). Before materializing edges, a lightweight static
+    reachability pre-check counts per-formula range union areas without
+    expanding ranges and aborts early with `EdgeBudgetExceededError` if that
+    static lower bound exceeds `max_edges`. Dynamic references
+    (`OFFSET`/`INDIRECT`/`INDEX`, including literal-argument forms) are masked
+    in the pre-check so constrained dynamic refs never trigger false positives;
+    a streaming guard inside the BFS loop enforces the exact rebuilt-edge
+    budget (including dynamic-ref edges and respecting `max_depth` and
+    `blank_ranges`) before adding overflowing edges to the graph.
+    `EdgeBudgetExceededError` subclasses `ValueError` and reports the
+    observed/estimated edge count, top contributing sheets, formula/range
+    patterns, largest expanded ranges, and actionable remediation guidance.
     """
     if not isinstance(workbook, (str, Path)):
         raise TypeError(
@@ -1834,6 +1838,7 @@ def create_dependency_graph(
 
     visited: set[str] = set()
     q: deque[tuple[str, str, int]] = deque()
+    wb_sheetname_set = set(wb_formulas.sheetnames)
     target_roots = _expand_targets_to_roots(
         targets,
         sheetnames=list(wb_formulas.sheetnames),
@@ -1842,8 +1847,16 @@ def create_dependency_graph(
         max_range_cells=max_range_cells,
     )
     target_root_keys = {format_key(sh, a1) for sh, a1 in target_roots}
+    materialized_or_queued: set[str] = set()
     for sh, a1 in target_roots:
         q.append((sh, a1, 0))
+        if max_depth >= 0 and sh in wb_sheetname_set:
+            if blank_rects:
+                t_col_s, t_row_i = fastpyxl.utils.cell.coordinate_from_string(a1)
+                t_col_i = fastpyxl.utils.cell.column_index_from_string(t_col_s)
+                if cell_in_blank_ranges(sh, int(t_row_i), t_col_i, blank_rects):
+                    continue
+            materialized_or_queued.add(format_key(sh, a1))
 
     _bfs_t0 = time.perf_counter()
     _bfs_count = 0
@@ -2010,15 +2023,39 @@ def create_dependency_graph(
                 formula_ast=formula_ast,
             )
 
+            # Only dependencies whose target cell will be materialized as a node
+            # survive `rebuild_adjacency()` (excluding unknown sheets, `blank_ranges`,
+            # and depth `max_depth + 1` cells not already materialized/queued).
+            if depth < max_depth and not blank_rects:
+                surviving_deps = [
+                    (dep_sheet, dep_a1, guard, format_key(dep_sheet, dep_a1))
+                    for dep_sheet, dep_a1, guard in deps_and_guards
+                    if dep_sheet in wb_sheetname_set
+                ]
+            else:
+                surviving_deps = []
+                for dep_sheet, dep_a1, guard in deps_and_guards:
+                    if dep_sheet not in wb_sheetname_set:
+                        continue
+                    if blank_rects:
+                        d_col_s, d_row_i = fastpyxl.utils.cell.coordinate_from_string(dep_a1)
+                        d_col_i = fastpyxl.utils.cell.column_index_from_string(d_col_s)
+                        if cell_in_blank_ranges(dep_sheet, int(d_row_i), d_col_i, blank_rects):
+                            continue
+                    dep_key = format_key(dep_sheet, dep_a1)
+                    if depth >= max_depth and dep_key not in materialized_or_queued:
+                        continue
+                    surviving_deps.append((dep_sheet, dep_a1, guard, dep_key))
+
             if max_edges is not None:
-                next_edges = _edges_added + len(deps_and_guards)
+                next_edges = _edges_added + len(surviving_deps)
                 if next_edges > max_edges:
                     report = build_streaming_budget_report(
                         graph=graph,
                         overflow_sheet=sheet,
                         overflow_a1=a1,
                         overflow_formula=formula_str,
-                        overflow_edge_count=len(deps_and_guards),
+                        overflow_edge_count=len(surviving_deps),
                         total_edges=next_edges,
                         max_edges=max_edges,
                         queued_cells=len(q),
@@ -2049,7 +2086,7 @@ def create_dependency_graph(
                 _edges_added = next_edges
 
             prov_map: dict[str, EdgeProvenance] | None = None
-            if capture_dependency_provenance:
+            if capture_dependency_provenance and surviving_deps:
                 provenance_cache_key = _dynamic_ref_cache_key(extraction_formula, sheet, a1)
                 prov_map = _provenance_cache.get(provenance_cache_key)
                 if prov_map is None:
@@ -2080,8 +2117,7 @@ def create_dependency_graph(
                         )
                     _provenance_cache[provenance_cache_key] = prov_map
 
-            for dep_sheet, dep_a1, guard in deps_and_guards:
-                dep_key = format_key(dep_sheet, dep_a1)
+            for dep_sheet, dep_a1, guard, dep_key in surviving_deps:
                 if prov_map is not None:
                     p = prov_map.get(dep_key)
                     if p is None:
@@ -2089,12 +2125,11 @@ def create_dependency_graph(
                     graph.add_edge(key, dep_key, guard=guard, provenance=p)
                 else:
                     graph.add_edge(key, dep_key, guard=guard)
-                if dep_key not in visited:
-                    if dep_sheet not in wb_formulas.sheetnames:
-                        continue
+                if depth < max_depth and dep_key not in visited:
+                    materialized_or_queued.add(dep_key)
                     q.append((dep_sheet, dep_a1, depth + 1))
 
-            if not graph.get_dependencies(key):
+            if not deps_and_guards:
                 node.is_leaf = True
         from excel_grapher.series_bindings.validation_domains import suggest_validation_domains
 
