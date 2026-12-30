@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.8.0 (2026-12-30)
+
+### Bug Fixes
+
+- **grapher,cli**: Align edge budget with rebuilt edge_count under max_depth and expose --max-edges
+  ([#1176](https://github.com/Teal-Insights/excel-grapher/pull/1176),
+  [`0779a1c`](https://github.com/Teal-Insights/excel-grapher/commit/0779a1c3ad639348ebf3c601f3134bcf3e481191))
+
+- **grapher,cli**: Count frontier back-edges at max_depth and forward --max-edges in smoke-test
+  ([#1176](https://github.com/Teal-Insights/excel-grapher/pull/1176),
+  [`0779a1c`](https://github.com/Teal-Insights/excel-grapher/commit/0779a1c3ad639348ebf3c601f3134bcf3e481191))
+
+### Features
+
+- **grapher**: Fail fast with an edge-count estimate and budget in create_dependency_graph
+  ([#1176](https://github.com/Teal-Insights/excel-grapher/pull/1176),
+  [`0779a1c`](https://github.com/Teal-Insights/excel-grapher/commit/0779a1c3ad639348ebf3c601f3134bcf3e481191))
+
+### Performance Improvements
+
+- **grapher**: Bound pre-check memory, speed up range scan, and fix pattern grouping
+  ([#1176](https://github.com/Teal-Insights/excel-grapher/pull/1176),
+  [`0779a1c`](https://github.com/Teal-Insights/excel-grapher/commit/0779a1c3ad639348ebf3c601f3134bcf3e481191))
+
+
 ## v25.7.4 (2026-12-30)
 
 ### Bug Fixes
