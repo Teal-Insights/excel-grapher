@@ -37,12 +37,15 @@ from excel_grapher.grapher.ast_precedents import (
     compile_shape_precedents,
     iter_static_consistency_expectations,
 )
-from excel_grapher.grapher.blank_ranges import cell_in_blank_ranges
 from excel_grapher.grapher.dependency_provenance import DependencyCause, EdgeProvenance
 from excel_grapher.grapher.lookup_index import LookupIndexContext, LookupIndexResolver
 from excel_grapher.grapher.node import NodeKey
 from excel_grapher.grapher.parser import DEFAULT_MAX_RANGE_CELLS
-from excel_grapher.grapher.range_index import parse_cell_key_coords, range_key_to_rect
+from excel_grapher.grapher.range_index import (
+    NodeCoverageIndex,
+    parse_cell_key_coords,
+    range_key_to_rect,
+)
 
 if TYPE_CHECKING:
     from excel_grapher.grapher.graph import DependencyGraph
@@ -253,6 +256,7 @@ def collect_graph_consistency_issues(
     tpl_cache: dict[tuple[int, bool], ShapePrecedentTemplate] = {}
     range_rect_cache: dict[RangeKey, ExcelRange] = {}
     missing_range_cache: dict[RangeKey, tuple[str, ...]] = {}
+    coverage_index: NodeCoverageIndex | None = None
     blank_rects = ctx.blank_rects
 
     def _rect_for_range_key(rk: RangeKey) -> ExcelRange:
@@ -263,19 +267,13 @@ def collect_graph_consistency_issues(
         return rect
 
     def _missing_members_for_range(rk: RangeKey, rect: ExcelRange) -> tuple[str, ...]:
+        nonlocal coverage_index
         cached = missing_range_cache.get(rk)
         if cached is not None:
             return cached
-        missing: list[str] = []
-        sh = rect.sheet
-        for rr in range(rect.start_row, rect.end_row + 1):
-            for cc in range(rect.start_col, rect.end_col + 1):
-                if blank_rects and cell_in_blank_ranges(sh, rr, cc, blank_rects):
-                    continue
-                mk = str(_format_canonical_cell(sh, rr, cc))
-                if mk not in nodes:
-                    missing.append(mk)
-        res = tuple(missing)
+        if coverage_index is None:
+            coverage_index = NodeCoverageIndex(nodes, blank_rects=blank_rects)
+        res = coverage_index.missing_members(rect)
         missing_range_cache[rk] = res
         return res
 

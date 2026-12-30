@@ -31,16 +31,29 @@ import fastpyxl
 import pytest
 import xlsxwriter
 
+import excel_grapher.grapher.ast_precedents as ast_precedents_mod
 import excel_grapher.grapher.builder as builder_mod
+import excel_grapher.grapher.formula_replace as formula_replace_mod
+import excel_grapher.grapher.graph_consistency as graph_consistency_mod
 import excel_grapher.grapher.parser as parser_mod
 import excel_grapher.grapher.provenance_collect as prov_collect_mod
 from excel_grapher import create_dependency_graph
 from excel_grapher.core.address_keys import RangeKey
 from excel_grapher.core.cell_types import Between, RealBetween, constraints_to_cell_type_env
+from excel_grapher.evaluator import FormulaEvaluator
+from excel_grapher.grapher import WorkbookContextRequiredError
 from excel_grapher.grapher.ast_precedents import STATIC_RANGE_PROVENANCE
 from excel_grapher.grapher.dependency_provenance import DependencyCause, EdgeProvenance
-from excel_grapher.grapher.dynamic_refs import DynamicRefConfig, DynamicRefLimits
+from excel_grapher.grapher.dynamic_refs import (
+    DynamicRefConfig,
+    DynamicRefError,
+    DynamicRefLimits,
+)
 from excel_grapher.grapher.graph import DependencyGraph
+from excel_grapher.grapher.graph_consistency import (
+    GraphConsistencyKind,
+    collect_graph_consistency_issues,
+)
 from excel_grapher.grapher.guard import And, CellRef, Compare, Literal
 from excel_grapher.grapher.range_index import RangeSpatialIndex
 from scripts.measure_graph_memory import measure_graph_memory_cold_and_warm
@@ -534,3 +547,275 @@ def test_issue_1168_quoted_sheet_vlookup_sumif_scale_with_provenance(
     assert cold_warm.cold.total_bytes < 10 * 1024 * 1024
     assert cold_warm.warm.total_bytes < 15 * 1024 * 1024
     graph.validate_consistency()
+
+
+# ---------------------------------------------------------------------------
+# 5. PR #1184 review regression tests (nested dynamic INDEX, SWITCH, replace, O(1) validation)
+# ---------------------------------------------------------------------------
+
+
+def test_nested_indirect_and_offset_inside_static_index_extract_and_evaluate(
+    tmp_path: Path,
+) -> None:
+    """Finding 1: nested INDIRECT/OFFSET inside literal INDEX must not lose dependencies."""
+    path = tmp_path / "nested_dyn_index.xlsx"
+    wb = xlsxwriter.Workbook(path)
+    ws = wb.add_worksheet("Sheet1")
+    ws.write_number(0, 0, 1)  # A1
+    ws.write_number(1, 0, 2)  # A2
+    ws.write_number(2, 0, 3)  # A3
+    ws.write_number(0, 1, 1)  # B1 (row offset = 1 -> A2:A3)
+    ws.write_string(0, 3, "A2:A3")  # D1 (non-literal INDIRECT target)
+    ws.write_number(0, 4, 1)  # E1 (guard condition)
+    ws.write_formula(0, 2, '=INDEX(INDIRECT("A2:A3"),1)')  # C1 -> 2 (static INDIRECT)
+    ws.write_formula(1, 2, "=INDEX(OFFSET(A1,B1,0,2,1),1)")  # C2 -> 2 (dynamic OFFSET)
+    ws.write_formula(2, 2, "=INDEX(INDIRECT(D1),1)")  # C3 (non-literal INDIRECT)
+    ws.write_formula(3, 2, "=INDEX(OFFSET(A1,1,0,2,1),1)")  # C4 -> 2 (static OFFSET)
+    ws.write_formula(
+        4, 2, "=IF(E1>0,INDEX(OFFSET(A1,B1,0,2,1),1),A1)"
+    )  # C5 -> 2 (guarded nested OFFSET)
+    wb.close()
+
+    # Dynamic OFFSET and non-literal INDIRECT inside static INDEX must fail closed by default.
+    with pytest.raises(DynamicRefError):
+        create_dependency_graph(path, ["Sheet1!C2"], load_values=True)
+    with pytest.raises(DynamicRefError):
+        create_dependency_graph(path, ["Sheet1!C3"], load_values=True)
+
+    # Constant-literal INDIRECT and static OFFSET resolve even without use_cached_dynamic_refs=True.
+    for use_cached in (False, True):
+        g_indirect = create_dependency_graph(
+            path,
+            ["Sheet1!C1"],
+            load_values=True,
+            use_cached_dynamic_refs=use_cached,
+        )
+        c1_node = g_indirect.get_node("Sheet1!C1")
+        assert c1_node is not None and c1_node.is_leaf is False
+        assert {"Sheet1!A2", "Sheet1!A3"} <= g_indirect.get_dependencies("Sheet1!C1")
+        g_indirect.validate_consistency()
+        assert FormulaEvaluator(g_indirect).evaluate(["Sheet1!C1"]) == {"Sheet1!C1": 2}
+
+        g_static_offset = create_dependency_graph(
+            path,
+            ["Sheet1!C4"],
+            load_values=True,
+            use_cached_dynamic_refs=use_cached,
+        )
+        c4_node = g_static_offset.get_node("Sheet1!C4")
+        assert c4_node is not None and c4_node.is_leaf is False
+        assert {"Sheet1!A2", "Sheet1!A3"} <= g_static_offset.get_dependencies("Sheet1!C4")
+        g_static_offset.validate_consistency()
+        assert FormulaEvaluator(g_static_offset).evaluate(["Sheet1!C4"]) == {"Sheet1!C4": 2}
+
+    # With use_cached_dynamic_refs=True, dynamic OFFSET resolves and evaluates.
+    g_offset = create_dependency_graph(
+        path,
+        ["Sheet1!C2"],
+        load_values=True,
+        use_cached_dynamic_refs=True,
+    )
+    c2_node = g_offset.get_node("Sheet1!C2")
+    assert c2_node is not None and c2_node.is_leaf is False
+    assert {"Sheet1!B1", "Sheet1!A2", "Sheet1!A3"} <= g_offset.get_dependencies("Sheet1!C2")
+    g_offset.validate_consistency()
+    assert FormulaEvaluator(g_offset).evaluate(["Sheet1!C2"]) == {"Sheet1!C2": 2}
+
+    # Non-literal INDIRECT inside static INDEX still fails closed under cached mode (never a leaf).
+    with pytest.raises(ValueError, match="INDIRECT text must be a string literal"):
+        create_dependency_graph(
+            path,
+            ["Sheet1!C3"],
+            load_values=True,
+            use_cached_dynamic_refs=True,
+        )
+
+    # Enclosing IF guard propagates into nested dynamic OFFSET inside static INDEX.
+    g_guarded = create_dependency_graph(
+        path,
+        ["Sheet1!C5"],
+        load_values=True,
+        use_cached_dynamic_refs=True,
+    )
+    cond = Compare(CellRef("Sheet1!E1"), ">", Literal(0))
+    assert g_guarded.get_edge_guard("Sheet1!C5", "Sheet1!E1") is None
+    assert g_guarded.get_edge_guard("Sheet1!C5", "Sheet1!B1") == cond
+    assert g_guarded.get_edge_guard("Sheet1!C5", "Sheet1!A2") == cond
+    assert g_guarded.get_edge_guard("Sheet1!C5", "Sheet1!A3") == cond
+    g_guarded.validate_consistency()
+    assert FormulaEvaluator(g_guarded).evaluate(["Sheet1!C5"]) == {"Sheet1!C5": 2}
+
+
+def test_switch_match_value_expressions_extracted_and_validated(tmp_path: Path) -> None:
+    """Finding 2: `=SWITCH(A1,B1,C1,D1)` must depend on all four cells (including match-value B1)."""
+    from excel_grapher.grapher.guard import Not
+
+    path = tmp_path / "switch_match_dep.xlsx"
+    wb = xlsxwriter.Workbook(path)
+    ws = wb.add_worksheet("Sheet1")
+    ws.write_number(0, 0, 10)  # A1
+    ws.write_number(0, 1, 10)  # B1 (match-value)
+    ws.write_number(0, 2, 100)  # C1 (match result)
+    ws.write_number(0, 3, 200)  # D1 (default)
+    ws.write_formula(0, 4, "=SWITCH(A1,B1,C1,D1)")  # E1
+    wb.close()
+
+    graph = create_dependency_graph(path, ["Sheet1!E1"], load_values=True)
+    assert graph.get_dependencies("Sheet1!E1") == frozenset(
+        {"Sheet1!A1", "Sheet1!B1", "Sheet1!C1", "Sheet1!D1"}
+    )
+    match_guard = Compare(CellRef("Sheet1!A1"), "=", CellRef("Sheet1!B1"))
+    assert graph.get_edge_guard("Sheet1!E1", "Sheet1!A1") is None
+    assert graph.get_edge_guard("Sheet1!E1", "Sheet1!B1") is None
+    assert graph.get_edge_guard("Sheet1!E1", "Sheet1!C1") == match_guard
+    assert graph.get_edge_guard("Sheet1!E1", "Sheet1!D1") == Not(match_guard)
+    graph.validate_consistency()
+
+    # Deleting match-value node B1 must fail consistency validation.
+    graph.remove_node("Sheet1!B1")
+    issues = collect_graph_consistency_issues(graph)
+    missing = {i.to_key for i in issues if i.kind is GraphConsistencyKind.missing_formula_edge}
+    assert "Sheet1!B1" in missing
+
+
+def test_graph_only_replace_vlookup_and_hlookup_produces_consistent_narrowed_edges(
+    tmp_path: Path,
+) -> None:
+    """Finding 3: graph-only replace with VLOOKUP/HLOOKUP narrows compact edges consistently."""
+    path = tmp_path / "replace_lookup.xlsx"
+    wb = xlsxwriter.Workbook(path)
+    ws = wb.add_worksheet("Sheet1")
+    for r in range(3):
+        ws.write_number(r, 0, r + 1)  # A1:A3
+        ws.write_number(r, 1, (r + 1) * 10)  # B1:B3
+    ws.write_formula(0, 2, "=SUM(A1:B3)")  # C1
+    wb.close()
+
+    graph = create_dependency_graph(path, ["Sheet1!C1"], load_values=True)
+    graph.replace_node_formula("Sheet1!C1", "=VLOOKUP(1,A1:B2,2,FALSE)", None)
+    assert graph.get_range_dependencies("Sheet1!C1") == frozenset(
+        {RangeKey("Sheet1!A1:A2"), RangeKey("Sheet1!B1:B2")}
+    )
+    graph.validate_consistency()
+    assert FormulaEvaluator(graph).evaluate(["Sheet1!C1"]) == {"Sheet1!C1": 10}
+
+    graph.replace_node_formula("Sheet1!C1", "=HLOOKUP(1,A1:B3,3,FALSE)", None)
+    assert graph.get_range_dependencies("Sheet1!C1") == frozenset(
+        {RangeKey("Sheet1!A1:B1"), RangeKey("Sheet1!A3:B3")}
+    )
+    graph.validate_consistency()
+    assert FormulaEvaluator(graph).evaluate(["Sheet1!C1"]) == {"Sheet1!C1": 3}
+
+    # Missing cell in VLOOKUP target still raises WorkbookContextRequiredError.
+    with pytest.raises(WorkbookContextRequiredError, match="missing"):
+        graph.replace_node_formula("Sheet1!C1", "=VLOOKUP(1,A1:B4,2,FALSE)", None)
+
+
+def test_validation_and_graph_only_replace_scale_subquadratically_on_prefix_sums(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 4: validate_consistency and graph-only replace do not enumerate O(N^2) cells."""
+    import excel_grapher.grapher.range_index as range_index_mod
+
+    def _measure_prefix_validation(n: int) -> tuple[DependencyGraph, int, int]:
+        path = tmp_path / f"prefix_{n}.xlsx"
+        wb = xlsxwriter.Workbook(path)
+        ws = wb.add_worksheet("Sheet1")
+        for r in range(n):
+            ws.write_number(r, 0, r + 1)  # A1:A{n}
+            ws.write_number(r, 1, r + 1)  # B1:B{n}
+            ws.write_formula(r, 2, f"=SUM($A$1:A{r + 1})")  # C1:C{n} 1-D prefix sums
+            ws.write_formula(r, 3, f"=SUM($A$1:B{r + 1})")  # D1:D{n} 2-D prefix rects
+        wb.close()
+
+        graph = create_dependency_graph(path, [f"Sheet1!C1:D{n}"], load_values=False)
+
+        fmt_calls = 0
+        bisect_calls = 0
+        orig_gc_fmt = graph_consistency_mod._format_canonical_cell
+        orig_ap_fmt = ast_precedents_mod._format_canonical_cell
+        orig_ri_fmt = range_index_mod.format_key
+        orig_bisect_left = range_index_mod.bisect_left
+
+        def spy_gc_fmt(*args, **kwargs):
+            nonlocal fmt_calls
+            fmt_calls += 1
+            return orig_gc_fmt(*args, **kwargs)
+
+        def spy_ap_fmt(*args, **kwargs):
+            nonlocal fmt_calls
+            fmt_calls += 1
+            return orig_ap_fmt(*args, **kwargs)
+
+        def spy_ri_fmt(*args, **kwargs):
+            nonlocal fmt_calls
+            fmt_calls += 1
+            return orig_ri_fmt(*args, **kwargs)
+
+        def spy_bisect_left(*args, **kwargs):
+            nonlocal bisect_calls
+            bisect_calls += 1
+            return orig_bisect_left(*args, **kwargs)
+
+        monkeypatch.setattr(graph_consistency_mod, "_format_canonical_cell", spy_gc_fmt)
+        monkeypatch.setattr(ast_precedents_mod, "_format_canonical_cell", spy_ap_fmt)
+        monkeypatch.setattr(range_index_mod, "format_key", spy_ri_fmt)
+        monkeypatch.setattr(range_index_mod, "bisect_left", spy_bisect_left)
+        graph.validate_consistency()
+        monkeypatch.undo()
+        return graph, fmt_calls, bisect_calls
+
+    _g100, fmt_100, bisect_100 = _measure_prefix_validation(100)
+    g500, fmt_500, bisect_500 = _measure_prefix_validation(500)
+
+    # Previously N=500 formatted >125k member addresses; with NodeCoverageIndex it is O(1)
+    # (only the single collapsed 1x1 cell `A1` on C1 is formatted!).
+    assert fmt_100 <= 5
+    assert fmt_500 <= 5
+    # Coverage queries scale linearly with N (~5x for 5x N), NOT quadratically (~25x).
+    assert bisect_100 > 0
+    assert bisect_500 / bisect_100 < 6.0
+    assert g500.edge_count() == 1000
+    assert g500.expanded_edge_count() == 3 * (500 * 501 // 2)
+
+    # Graph-only replace of a 500-cell range must NOT expand 500 pairs or format 500 addresses!
+    replace_expand_calls = 0
+    replace_fmt_calls = 0
+    orig_expand_ref = formula_replace_mod.expand_range_ref
+    orig_ap_fmt = ast_precedents_mod._format_canonical_cell
+    orig_ri_fmt = range_index_mod.format_key
+
+    def spy_expand_ref(*args, **kwargs):
+        nonlocal replace_expand_calls
+        replace_expand_calls += 1
+        return orig_expand_ref(*args, **kwargs)
+
+    def spy_replace_fmt(*args, **kwargs):
+        nonlocal replace_fmt_calls
+        replace_fmt_calls += 1
+        return orig_ap_fmt(*args, **kwargs)
+
+    def spy_replace_ri_fmt(*args, **kwargs):
+        nonlocal replace_fmt_calls
+        replace_fmt_calls += 1
+        return orig_ri_fmt(*args, **kwargs)
+
+    monkeypatch.setattr(formula_replace_mod, "expand_range_ref", spy_expand_ref)
+    monkeypatch.setattr(ast_precedents_mod, "_format_canonical_cell", spy_replace_fmt)
+    monkeypatch.setattr(range_index_mod, "format_key", spy_replace_ri_fmt)
+
+    g500.replace_node_formula("Sheet1!C500", "=SUM($A$2:$A$500)", None)
+    assert replace_expand_calls == 0
+    assert replace_fmt_calls <= 5
+    assert g500.get_range_dependencies("Sheet1!C500") == frozenset({RangeKey("Sheet1!A2:A500")})
+    monkeypatch.undo()
+    g500.validate_consistency()
+
+    # Removing an interior node MUST still fail consistency closed!
+    g500.remove_node("Sheet1!A250")
+    issues = collect_graph_consistency_issues(g500)
+    missing_nodes = {
+        i.to_key for i in issues if i.kind is GraphConsistencyKind.missing_formula_edge
+    }
+    assert "Sheet1!A250" in missing_nodes

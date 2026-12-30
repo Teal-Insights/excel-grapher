@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 import fastpyxl.utils.cell
 
 from excel_grapher.core.address_keys import (
+    CellKey,
     RangeKey,
     format_key,
     format_range_key,
@@ -24,14 +25,23 @@ from excel_grapher.core.address_keys import (
     parse_address,
 )
 from excel_grapher.core.formula_ast import (
+    AstNode,
+    WholeColumnNode,
+    WholeRowNode,
     parse_formula_text,
     parse_preserving_axes_optional,
 )
 from excel_grapher.core.formula_normalization import DEFINED_NAME_TOKEN_RE
 
-from .ast_precedents import STATIC_RANGE_PROVENANCE
+from .ast_precedents import (
+    STATIC_RANGE_PROVENANCE,
+    collect_active_dynamic_calls,
+    compile_shape_precedents,
+    instantiate_shape_precedents,
+)
 from .dependency_provenance import DependencyCause, EdgeProvenance
 from .guard import GuardExpr
+from .lookup_index import LookupIndexContext, LookupIndexResolver
 from .node import Node, NodeKey, copy_node
 from .parser import (
     DEFAULT_MAX_RANGE_CELLS,
@@ -47,6 +57,7 @@ from .parser import (
     parse_range_refs_with_spans,
     parse_standalone_cell_refs_with_spans,
 )
+from .range_index import NodeCoverageIndex
 
 if TYPE_CHECKING:
     from .dynamic_refs import DynamicRefConfig
@@ -364,6 +375,114 @@ def _graph_only_edges(
             "on the graph; pass workbook= to resolve named ranges"
         )
 
+    formula_ast = parse_preserving_axes_optional(
+        text,
+        anchor=CellKey(nk),
+        named_ranges=named_ranges,
+        named_range_ranges=named_range_ranges,
+        name_state=normalizer.name_state,
+    )
+    if formula_ast is not None:
+        tpl = compile_shape_precedents(formula_ast, is_array_formula=False)
+        active_dyns = collect_active_dynamic_calls(
+            tpl,
+            include_literal_index_as_static=True,
+            include_dynamic_index_as_static=False,
+        )
+        if not active_dyns and not tpl.has_array_if_guards:
+            bounds = graph.sheet_bounds or {}
+            if expand_ranges:
+                for sr in tpl.static_ranges:
+                    for leaf in (sr.leaf, sr.criteria_leaf):
+                        if (
+                            isinstance(leaf, (WholeColumnNode, WholeRowNode))
+                            and leaf.sheet not in bounds
+                        ):
+                            raise WorkbookContextRequiredError(
+                                f"whole-column/row ref on {leaf.sheet!r} requires "
+                                "sheet_bounds or workbook="
+                            )
+
+            host_row = int(node.row) if node.row is not None else 1
+            host_col = (
+                int(fastpyxl.utils.cell.column_index_from_string(node.column))
+                if node.column is not None
+                else 1
+            )
+            lookup_resolver: LookupIndexResolver | None = None
+            ctx = graph.lookup_index_context or LookupIndexContext()
+            if tpl.has_non_literal_lookup:
+
+                def _graph_cell_ast(addr: str) -> AstNode | None:
+                    target = graph.get_node(addr)
+                    if target is None or target.is_array_formula:
+                        return None
+                    return target.formula_ast
+
+                def _graph_is_formula(addr: str) -> bool:
+                    target = graph.get_node(addr)
+                    return target is not None and target.has_formula
+
+                def _graph_cached_value(sh: str, cell_a1: str) -> object | None:
+                    ck = format_key(sh, cell_a1)
+                    target = graph.get_node(ck)
+                    if target is not None and (not target.has_formula or target.value is not None):
+                        return target.value
+                    return ctx.cached_formula_values.get(ck)
+
+                lookup_resolver = LookupIndexResolver(
+                    get_cell_ast=_graph_cell_ast,
+                    is_formula_cell=_graph_is_formula,
+                    dynamic_refs=ctx.dynamic_refs,
+                    use_cached_dynamic_refs=ctx.use_cached_dynamic_refs,
+                    resolve_cached_value=(
+                        _graph_cached_value if ctx.use_cached_dynamic_refs else None
+                    ),
+                    named_ranges=graph.named_ranges,
+                    named_range_ranges=graph.named_range_ranges,
+                    max_range_cells=max_range_cells,
+                    blank_rects=ctx.blank_rects or None,
+                )
+
+            try:
+                inst = instantiate_shape_precedents(
+                    tpl,
+                    host_row=host_row,
+                    host_col=host_col,
+                    host_sheet=sheet,
+                    expand_ranges=expand_ranges,
+                    max_range_cells=max_range_cells,
+                    sheet_bounds=graph.sheet_bounds,
+                    sheet_order=graph.sheet_order,
+                    lookup_index_resolver=lookup_resolver,
+                )
+            except ValueError as exc:
+                raise WorkbookContextRequiredError(f"range expansion failed: {exc}") from exc
+
+            missing_list: list[str] = [
+                str(dep_key) for dep_key in inst.direct_edges if str(dep_key) not in graph._nodes
+            ]
+            if inst.range_edges:
+                coverage = NodeCoverageIndex(graph._nodes, blank_rects=ctx.blank_rects)
+                for _rk, (_g, rect) in inst.range_edges.items():
+                    missing_list.extend(coverage.missing_members(rect))
+            if missing_list:
+                missing_sorted = sorted(set(missing_list))
+                raise WorkbookContextRequiredError(
+                    f"{nk} formula refs missing subgraph cells: {', '.join(missing_sorted)}; "
+                    "pass workbook= to materialize newly referenced cells"
+                )
+
+            edges = [
+                (str(dep_key), guard, EdgeProvenance(causes=cause))
+                for dep_key, (guard, cause) in inst.direct_edges.items()
+            ]
+            range_edges = [
+                (rk, guard, STATIC_RANGE_PROVENANCE)
+                for rk, (guard, _rect) in inst.range_edges.items()
+            ]
+            return tuple(edges), tuple(range_edges)
+
     deps, range_keys, member_keys, whole_ref_reason = _static_dep_keys(
         normalized,
         current_sheet=sheet,
@@ -383,13 +502,13 @@ def _graph_only_edges(
             "pass workbook= to materialize newly referenced cells"
         )
 
-    edges: list[tuple[NodeKey, GuardExpr | None, EdgeProvenance | None]] = []
+    edges_fb: list[tuple[NodeKey, GuardExpr | None, EdgeProvenance | None]] = []
     for dep_key, cause in deps.items():
-        edges.append((dep_key, None, EdgeProvenance(causes=cause)))
-    range_edges: list[tuple[RangeKey, GuardExpr | None, EdgeProvenance | None]] = [
+        edges_fb.append((dep_key, None, EdgeProvenance(causes=cause)))
+    range_edges_fb: list[tuple[RangeKey, GuardExpr | None, EdgeProvenance | None]] = [
         (rk, None, STATIC_RANGE_PROVENANCE) for rk in range_keys
     ]
-    return tuple(edges), tuple(range_edges)
+    return tuple(edges_fb), tuple(range_edges_fb)
 
 
 def _dynamic_ref_requires_workbook(

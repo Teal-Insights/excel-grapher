@@ -637,7 +637,12 @@ def _is_top_level_conditional_ast(node: AstNode) -> bool:
 
 
 def _collect_arg_cell_refs_inside_dynamic(node: AstNode, out: list[AstCellRef]) -> None:
-    """Collect `CellRefNode`s inside a dynamic call, skipping ref-only function calls."""
+    """Collect value-read argument `CellRefNode`s inside a dynamic call.
+
+    Skips ref-only function calls and the bare reference anchor/table (`args[0]`)
+    of `OFFSET`/`INDEX`, whose target cells come from dynamic resolution rather
+    than reading the anchor cell's value.
+    """
     match node:
         case CellRefNode(ref=ref):
             out.append(ref)
@@ -652,7 +657,13 @@ def _collect_arg_cell_refs_inside_dynamic(node: AstNode, out: list[AstCellRef]) 
             fn = normalize_excel_function_name(name)
             if fn in _REF_ONLY_FN_NAMES and not any(_contains_function_call(a) for a in args):
                 return
-            for arg in args:
+            for i, arg in enumerate(args):
+                if (
+                    i == 0
+                    and fn in ("OFFSET", "INDEX")
+                    and isinstance(arg, (CellRefNode, RangeNode, WholeColumnNode, WholeRowNode))
+                ):
+                    continue
                 _collect_arg_cell_refs_inside_dynamic(arg, out)
         case _:
             return
@@ -678,7 +689,7 @@ def compile_shape_precedents(
         formula_ast,
         is_array_formula=is_array_formula,
         allow_conditionals=True,
-        allow_dynamic_mask=True,
+        skip_root_dynamic_mask=False,
     )
 
 
@@ -729,7 +740,7 @@ def _compile_ast_node(
     *,
     is_array_formula: bool,
     allow_conditionals: bool,
-    allow_dynamic_mask: bool,
+    skip_root_dynamic_mask: bool,
 ) -> ShapePrecedentTemplate:
     has_dynamic_calls = False
     has_literal_index = False
@@ -835,7 +846,7 @@ def _compile_ast_node(
                     return
 
                 # 2) Dynamic calls (`OFFSET`, `INDIRECT`, `INDEX`).
-                if allow_dynamic_mask:
+                if not (skip_root_dynamic_mask and node is formula_ast):
                     dyn_kind = _dynamic_call_kind(node)
                     if dyn_kind is not None:
                         if dyn_kind == "index_literal":
@@ -850,8 +861,20 @@ def _compile_ast_node(
                                 node,
                                 is_array_formula=False,
                                 allow_conditionals=False,
-                                allow_dynamic_mask=False,
+                                skip_root_dynamic_mask=True,
                             )
+                            if sub_tpl.has_dynamic_calls:
+                                has_dynamic_calls = True
+                            if sub_tpl.has_literal_index:
+                                has_literal_index = True
+                            if sub_tpl.has_non_literal_lookup:
+                                has_non_literal_lookup = True
+                            if sub_tpl.has_ref_only_calls:
+                                has_ref_only_calls = True
+                            if sub_tpl.has_criteria_resize:
+                                has_criteria_resize = True
+                            if sub_tpl.has_array_if_guards:
+                                has_array_if_guards = True
                         out_dyns.append(
                             DynamicCallTemplate(
                                 call=node,
@@ -987,6 +1010,14 @@ def _compile_ast_node(
                         for idx in range(0, len(switch_pairs), 2):
                             val_node = switch_pairs[idx]
                             res_node = switch_pairs[idx + 1]
+                            collect_into(
+                                val_node,
+                                out_direct=out_direct,
+                                out_ranges=out_ranges,
+                                out_dyns=out_dyns,
+                                array_context=array_context,
+                                conditionals_enabled=False,
+                            )
                             val_g = _compile_rel_guard_expr(val_node)
                             match_g: RelativeGuardExpr | None = None
                             if expr_g is not None and val_g is not None:
@@ -1636,16 +1667,67 @@ def instantiate_shape_precedents(
                 _check_rect_budget(rng, max_range_cells)
             add_rect(rng, g)
 
+        for dyn in sub.dynamic_calls:
+            if (dyn.kind == "index_literal" and include_literal_index_as_static) or (
+                dyn.kind == "index_dynamic" and include_dynamic_index_as_static
+            ):
+                assert dyn.static_subtemplate is not None
+                dyn_g = resolve_guard(dyn.guard)
+                if enclosing_guard is None:
+                    nested_g = dyn_g
+                elif dyn_g is None:
+                    nested_g = enclosing_guard
+                else:
+                    nested_g = and_guard(enclosing_guard, dyn_g)
+                instantiate_subtemplate(dyn.static_subtemplate, nested_g)
+
     instantiate_subtemplate(template, None)
 
-    for dyn in template.dynamic_calls:
-        if (dyn.kind == "index_literal" and include_literal_index_as_static) or (
-            dyn.kind == "index_dynamic" and include_dynamic_index_as_static
-        ):
-            assert dyn.static_subtemplate is not None
-            instantiate_subtemplate(dyn.static_subtemplate, resolve_guard(dyn.guard))
-
     return InstantiatedPrecedents(direct_edges=direct_edges, range_edges=range_edges)
+
+
+def collect_active_dynamic_calls(
+    template: ShapePrecedentTemplate,
+    *,
+    include_literal_index_as_static: bool,
+    include_dynamic_index_as_static: bool,
+) -> tuple[DynamicCallTemplate, ...]:
+    """Return active dynamic calls, descending into statically-expanded `INDEX` calls.
+
+    When an outer `INDEX` is handled statically (e.g. literal `INDEX` under
+    `dynamic_refs=None` or any `INDEX` under `use_cached_dynamic_refs=True`),
+    any nested `OFFSET`/`INDIRECT`/`INDEX` calls inside its arguments are
+    returned with their combined branch guard so they are never silently dropped.
+    """
+    if not template.dynamic_calls:
+        return ()
+    active: list[DynamicCallTemplate] = []
+
+    def _walk(sub: ShapePrecedentTemplate, outer_guard: RelativeGuardExpr | None) -> None:
+        for dyn in sub.dynamic_calls:
+            combined_g = _conjoin_rel_guards(outer_guard, dyn.guard)
+            is_static_index = (dyn.kind == "index_literal" and include_literal_index_as_static) or (
+                dyn.kind == "index_dynamic" and include_dynamic_index_as_static
+            )
+            if is_static_index:
+                if dyn.static_subtemplate is not None and dyn.static_subtemplate.dynamic_calls:
+                    _walk(dyn.static_subtemplate, combined_g)
+            else:
+                if combined_g == dyn.guard:
+                    active.append(dyn)
+                else:
+                    active.append(
+                        DynamicCallTemplate(
+                            call=dyn.call,
+                            kind=dyn.kind,
+                            guard=combined_g,
+                            arg_cell_refs=dyn.arg_cell_refs,
+                            static_subtemplate=dyn.static_subtemplate,
+                        )
+                    )
+
+    _walk(template, None)
+    return tuple(active)
 
 
 # ---------------------------------------------------------------------------
@@ -1967,17 +2049,17 @@ def iter_static_consistency_expectations(
             if rng is not None:
                 add_rect(rng)
 
-    collect_sub(template)
+        for dyn in sub.dynamic_calls:
+            if dyn.kind == "index_literal":
+                assert dyn.static_subtemplate is not None
+                collect_sub(dyn.static_subtemplate)
+            else:
+                for ref in dyn.arg_cell_refs:
+                    try:
+                        expected_direct.add(resolve_cell_ref_key(ref, host_row, host_col))
+                    except ValueError as exc:
+                        errors.append(("unresolved_formula_ref", str(exc)))
 
-    for dyn in template.dynamic_calls:
-        if dyn.kind == "index_literal":
-            assert dyn.static_subtemplate is not None
-            collect_sub(dyn.static_subtemplate)
-        else:
-            for ref in dyn.arg_cell_refs:
-                try:
-                    expected_direct.add(resolve_cell_ref_key(ref, host_row, host_col))
-                except ValueError as exc:
-                    errors.append(("unresolved_formula_ref", str(exc)))
+    collect_sub(template)
 
     return expected_direct, expected_ranges, errors

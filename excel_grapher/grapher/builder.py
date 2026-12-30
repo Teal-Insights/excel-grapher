@@ -61,6 +61,7 @@ from .ast_precedents import (
     _col_letter,
     _format_canonical_cell,
     choose_branch_guard,
+    collect_active_dynamic_calls,
     collect_direct_ref_spans,
     compile_shape_precedents,
     instantiate_relative_guard,
@@ -1920,6 +1921,8 @@ def create_dependency_graph(
                 for i in range(0, len(switch_pairs), 2):
                     val_s = switch_pairs[i]
                     res_s = switch_pairs[i + 1]
+                    for sh, a1 in extract_expr_deps(val_s):
+                        _merge_guarded_dep(out, (sh, a1), None)
                     val_ge = parse_guard_expr(
                         val_s, current_sheet=current_sheet, named_ranges=named_ranges
                     )
@@ -2114,22 +2117,14 @@ def create_dependency_graph(
             total += area
         return total
 
+    include_literal_index_as_static = not (dynamic_refs is not None and not use_cached_dynamic_refs)
+
     def _active_dynamic_calls(tpl: ShapePrecedentTemplate) -> tuple[DynamicCallTemplate, ...]:
-        if not tpl.dynamic_calls:
-            return ()
-        active: list[DynamicCallTemplate] = []
-        for dyn in tpl.dynamic_calls:
-            if (
-                dyn.kind in ("offset", "indirect")
-                or (dyn.kind == "index_dynamic" and not use_cached_dynamic_refs)
-                or (
-                    dyn.kind == "index_literal"
-                    and dynamic_refs is not None
-                    and not use_cached_dynamic_refs
-                )
-            ):
-                active.append(dyn)
-        return tuple(active)
+        return collect_active_dynamic_calls(
+            tpl,
+            include_literal_index_as_static=include_literal_index_as_static,
+            include_dynamic_index_as_static=use_cached_dynamic_refs,
+        )
 
     _bfs_t0 = time.perf_counter()
     _bfs_count = 0
@@ -2140,7 +2135,6 @@ def create_dependency_graph(
     ast_has_deps_cache: dict[AstNode, bool] = {}
     _shape_tpl_cache: dict[tuple[int, str, bool], ShapePrecedentTemplate] = {}
     choose_env = dynamic_refs.cell_type_env if dynamic_refs is not None else None
-    include_literal_index_as_static = not (dynamic_refs is not None and not use_cached_dynamic_refs)
     range_prov_singleton = STATIC_RANGE_PROVENANCE if capture_dependency_provenance else None
 
     def _build_node_from_cell(
