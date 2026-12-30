@@ -59,3 +59,18 @@ def test_if_heavy_fixture_has_guarded_edges(capsys: pytest.CaptureFixture[str]) 
     assert payload["identity_distinct_guards"] > 0
     assert payload["edges_with_provenance"] > 0
     assert payload["identity_distinct_provenances"] >= 1
+
+
+def test_cold_warm_cli_json_emits_cold_and_warm_snapshots(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["--cold-warm", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["cold"]["spatial_index_forward_built"] is False
+    assert payload["cold"]["spatial_index_reverse_built"] is False
+    assert payload["warm_forward"]["spatial_index_forward_built"] is True
+    assert payload["warm_forward"]["spatial_index_reverse_built"] is False
+    assert payload["warm"]["spatial_index_forward_built"] is True
+    assert payload["warm"]["spatial_index_reverse_built"] is True
+    assert payload["forward_index_delta_bytes"] >= 0
+    assert payload["reverse_index_delta_bytes"] >= 0

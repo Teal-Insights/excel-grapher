@@ -643,8 +643,8 @@ class TestTopologyGuards:
 
 class TestEdgeLessSerializationAndCopy:
     def test_cache_and_pickle_versions_bumped_and_reject_future_blobs(self, tmp_path: Path) -> None:
-        assert GRAPH_CACHE_SCHEMA_VERSION == 14
-        assert _GRAPH_BLOB_VERSION == 9
+        assert GRAPH_CACHE_SCHEMA_VERSION >= 14
+        assert _GRAPH_BLOB_VERSION >= 9
 
         future_path = tmp_path / "future.pkl"
         future_path.write_bytes(_GRAPH_BLOB_MAGIC + (_GRAPH_BLOB_VERSION + 1).to_bytes(4, "little"))

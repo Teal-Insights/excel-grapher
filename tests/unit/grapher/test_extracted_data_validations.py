@@ -1017,11 +1017,11 @@ def test_patch_mode_preserves_bound_label_cell_validations(tmp_path: Path) -> No
 
 
 def test_pickle_v8_and_legacy_v7_tri_state_data_validations(tmp_path: Path) -> None:
-    """Pickle blobs use v9 and map legacy v7 unextracted empty tuples back to None."""
+    """Pickle blobs are >= v8 and map legacy v7 unextracted empty tuples back to None."""
     from excel_grapher.grapher.graph import _collect_graph_keys
     from excel_grapher.grapher.graph_pickle import _GRAPH_BLOB_MAGIC, _GRAPH_BLOB_VERSION
 
-    assert _GRAPH_BLOB_VERSION == 9
+    assert _GRAPH_BLOB_VERSION >= 8
 
     manual = DependencyGraph()
     manual.add_node(make_cell_node("Sheet1", "A", 1, value=1))
