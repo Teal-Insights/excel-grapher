@@ -71,6 +71,13 @@ from .dynamic_refs import (
     infer_dynamic_offset_targets,
     prepare_dynamic_selector_expr,
 )
+from .edge_budget import (
+    DEFAULT_MAX_EDGES,
+    EdgeBudgetExceededError,
+    build_streaming_budget_report,
+    estimate_static_edges_from_workbook,
+    validate_max_edges,
+)
 from .graph import DependencyGraph, NodeHook
 from .guard import (
     And,
@@ -592,6 +599,7 @@ def create_dependency_graph(
     max_depth: int = 50,
     expand_ranges: bool = True,
     max_range_cells: int = DEFAULT_MAX_RANGE_CELLS,
+    max_edges: int | None = DEFAULT_MAX_EDGES,
     hooks: list[NodeHook] | None = None,
     load_values: bool = True,
     dynamic_refs: DynamicRefConfig | None = None,
@@ -766,6 +774,16 @@ def create_dependency_graph(
     rest of the BFS still reads the workbook. Used by
     `DependencyGraph.replace_node_formula` to re-extract a cell whose in-memory
     formula has changed.
+
+    `max_edges` sets an edge budget (default `DEFAULT_MAX_EDGES`; pass `None`
+    to disable). Before materializing edges, a lightweight static reachability
+    pre-check counts per-formula range union areas without expanding ranges and
+    aborts early with `EdgeBudgetExceededError` if the guaranteed static edge
+    count exceeds `max_edges`. A streaming guard inside the BFS loop enforces
+    the same budget for dynamic references (`OFFSET`/`INDIRECT`/`INDEX`) before
+    adding overflowing edges to the graph. The error message reports the
+    observed/estimated edge count, top contributing sheets and formula/range
+    patterns, and actionable remediation guidance.
     """
     if not isinstance(workbook, (str, Path)):
         raise TypeError(
@@ -776,6 +794,7 @@ def create_dependency_graph(
             "`load_values=False`)."
         )
 
+    validate_max_edges(max_edges)
     blank_rects = normalize_blank_range_specs(blank_ranges)
     formula_override_map = (
         {normalize_key(k): v for k, v in formula_overrides.items()} if formula_overrides else {}
@@ -1829,9 +1848,45 @@ def create_dependency_graph(
     _bfs_t0 = time.perf_counter()
     _bfs_count = 0
     _bfs_next_log = 5000
+    _edges_added = 0
     formula_ast_intern: dict[AstNode, AstNode] = {}
 
     try:
+        if max_edges is not None:
+            precheck = estimate_static_edges_from_workbook(
+                wb_formulas,
+                target_roots,
+                normalizer=normalizer,
+                named_ranges=named_ranges,
+                named_range_ranges=named_range_ranges,
+                sheet_bounds=sheet_bounds,
+                get_ws_f=_get_ws_f,
+                ensure_sheet_bounds=_ensure_sheet_bounds,
+                max_depth=max_depth,
+                expand_ranges=expand_ranges,
+                max_range_cells=max_range_cells,
+                max_edges=max_edges,
+                blank_rects=blank_rects,
+                formula_override_map=formula_override_map,
+                collect_diagnostics=False,
+            )
+            if precheck.exceeded:
+                _emit_trace(
+                    DynamicRefTraceEvent(
+                        kind="edge-budget-exceeded",
+                        name="create_dependency_graph",
+                        elapsed_s=time.perf_counter() - _bfs_t0,
+                        detail={
+                            "phase": "precheck",
+                            "estimated_edges": precheck.estimated_edges,
+                            "max_edges": max_edges,
+                            "scanned_formulas": precheck.scanned_formulas,
+                            "queued": precheck.queued_formulas,
+                        },
+                    )
+                )
+                raise EdgeBudgetExceededError(precheck)
+
         while q:
             sheet, a1, depth = q.popleft()
             key = format_key(sheet, a1)
@@ -1954,6 +2009,43 @@ def create_dependency_graph(
                 array_formula=is_array_formula,
                 formula_ast=formula_ast,
             )
+
+            if max_edges is not None:
+                next_edges = _edges_added + len(deps_and_guards)
+                if next_edges > max_edges:
+                    report = build_streaming_budget_report(
+                        graph=graph,
+                        overflow_sheet=sheet,
+                        overflow_a1=a1,
+                        overflow_formula=formula_str,
+                        overflow_edge_count=len(deps_and_guards),
+                        total_edges=next_edges,
+                        max_edges=max_edges,
+                        queued_cells=len(q),
+                        normalizer=normalizer,
+                        named_ranges=named_ranges,
+                        named_range_ranges=named_range_ranges,
+                        sheet_bounds=sheet_bounds,
+                        ensure_sheet_bounds=_ensure_sheet_bounds,
+                        expand_ranges=expand_ranges,
+                        max_range_cells=max_range_cells,
+                    )
+                    _emit_trace(
+                        DynamicRefTraceEvent(
+                            kind="edge-budget-exceeded",
+                            name="create_dependency_graph",
+                            elapsed_s=time.perf_counter() - _bfs_t0,
+                            detail={
+                                "phase": "build",
+                                "estimated_edges": next_edges,
+                                "max_edges": max_edges,
+                                "scanned_formulas": report.scanned_formulas,
+                                "queued": len(q),
+                            },
+                        )
+                    )
+                    raise EdgeBudgetExceededError(report)
+                _edges_added = next_edges
 
             prov_map: dict[str, EdgeProvenance] | None = None
             if capture_dependency_provenance:
