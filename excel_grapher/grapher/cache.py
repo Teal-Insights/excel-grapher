@@ -15,7 +15,7 @@ from excel_grapher.core.formula_ast_json import ast_from_json, ast_to_json
 
 from .dependency_provenance import DependencyCause, EdgeProvenance
 from .graph import DependencyGraph
-from .guard import And, Arith, CellRef, Compare, GuardExpr, Neg, Not, Or, intern_guard
+from .guard import And, Arith, CellRef, Compare, GuardExpr, Neg, Not, Or, RangeRef, intern_guard
 from .guard import Literal as GuardLiteral
 from .node import Node, NodeKey
 
@@ -255,6 +255,8 @@ def _guard_to_json(g: GuardExpr | None) -> object:
         return None
     if isinstance(g, CellRef):
         return {"type": "cell", "key": g.key}
+    if isinstance(g, RangeRef):
+        return {"type": "range", "key": g.key}
     if isinstance(g, GuardLiteral):
         return {"type": "lit", "value": _value_to_json(g.value)}
     if isinstance(g, Compare):
@@ -294,6 +296,11 @@ def _guard_from_json(v: object) -> GuardExpr | None:
         if not isinstance(key, str):
             raise TypeError("cell guard key must be str")
         return intern_guard(CellRef(key=cast(NodeKey, key)))
+    if typ == "range":
+        key = d.get("key")
+        if not isinstance(key, str):
+            raise TypeError("range guard key must be str")
+        return intern_guard(RangeRef(key=cast(NodeKey, key)))
     if typ == "lit":
         return intern_guard(GuardLiteral(value=_value_from_json(d.get("value"))))
     if typ in ("cmp", "arith"):

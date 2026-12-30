@@ -65,6 +65,7 @@ from excel_grapher.grapher.guard import (
     Compare,
     GuardExpr,
     Literal,
+    Not,
     RangeRef,
     intern_guard,
     or_guard,
@@ -1510,3 +1511,210 @@ def test_long_guarded_cycle_600_nodes_matches_expanded_oracle() -> None:
     env_refuted = constraints_to_cell_type_env({"Sheet1!Z1": TypingLiteral[0]}, {})
     assert g.cycle_report(cell_type_env=env_refuted).has_may_cycles is False
     assert oracle.cycle_report(cell_type_env=env_refuted).has_may_cycles is False
+
+
+def test_move_node_split_rectangle_recomputes_per_occurrence_guards() -> None:
+    """Splitting an interned rectangle under IF preserves per-occurrence guards without false must-cycles."""
+    # Exact repro: C1 = IF(Z1=1,SUM(A1:B2),0)+SUM(B1:A2). Moving A1->D1 puts C1 inside B1:D2,
+    # which is guarded by Z1=1 (NOT unconditional!).
+    g = DependencyGraph()
+    _add_leaf(g, "Sheet1", "Z", 1, 0.0)
+    _add_leaf(g, "Sheet1", "A", 1, 1.0)
+    _add_leaf(g, "Sheet1", "A", 2, 2.0)
+    _add_leaf(g, "Sheet1", "B", 1, 3.0)
+    _add_leaf(g, "Sheet1", "B", 2, 4.0)
+    _add_formula(g, "Sheet1", "C", 1, "=IF(Z1=1,SUM(A1:B2),0)+SUM(B1:A2)")
+    cond_z1 = intern_guard(Compare(CellRef("Sheet1!Z1"), "=", Literal(1)))
+    g.add_edge("Sheet1!C1", "Sheet1!Z1")
+    g.add_range_edge("Sheet1!C1", "Sheet1!A1:B2", guard=cond_z1, provenance=_range_prov())
+    g.add_range_edge("Sheet1!C1", "Sheet1!B1:A2", guard=None, provenance=_range_prov())
+    g.rebuild_adjacency()
+
+    # Before move: both canonicalized to A1:B2, merged guard is None, and C1 is outside A1:B2.
+    assert g.get_range_edge_attrs("Sheet1!C1", "Sheet1!A1:B2").guard is None
+    assert g.cycle_report().has_must_cycles is False
+    assert g.cycle_report().has_may_cycles is False
+
+    g.move_node("Sheet1!A1", "Sheet1!D1")
+    assert g.get_range_dependencies("Sheet1!C1") == frozenset(
+        {RangeKey("Sheet1!A1:B2"), RangeKey("Sheet1!B1:D2")}
+    )
+    assert g.get_range_edge_attrs("Sheet1!C1", "Sheet1!B1:D2").guard == cond_z1
+    assert g.get_range_edge_attrs("Sheet1!C1", "Sheet1!A1:B2").guard is None
+
+    # With Z1 constrained to 0, the guarded self-reference is refuted (no must- or may-cycle)
+    env_zero = constraints_to_cell_type_env({"Sheet1!Z1": TypingLiteral[0]}, {})
+    rep_zero = g.cycle_report(cell_type_env=env_zero)
+    assert rep_zero.has_must_cycles is False
+    assert rep_zero.has_may_cycles is False
+
+    # Unconstrained Z1: guarded may-cycle {C1}, NOT an unconditional must-cycle
+    rep_unconstrained = g.cycle_report()
+    assert rep_unconstrained.has_must_cycles is False
+    assert rep_unconstrained.has_may_cycles is True
+    assert rep_unconstrained.may_cycles == [{"Sheet1!C1"}]
+
+    # Also test THEN vs ELSE split: C1 = IF(Z1=1,SUM(A1:B2),SUM(B1:A2))
+    g_else = DependencyGraph()
+    _add_leaf(g_else, "Sheet1", "Z", 1, 0.0)
+    _add_leaf(g_else, "Sheet1", "A", 1, 1.0)
+    _add_leaf(g_else, "Sheet1", "A", 2, 2.0)
+    _add_leaf(g_else, "Sheet1", "B", 1, 3.0)
+    _add_leaf(g_else, "Sheet1", "B", 2, 4.0)
+    _add_formula(g_else, "Sheet1", "C", 1, "=IF(Z1=1,SUM(A1:B2),SUM(B1:A2))")
+    g_else.add_edge("Sheet1!C1", "Sheet1!Z1")
+    g_else.add_range_edge("Sheet1!C1", "Sheet1!A1:B2", guard=cond_z1, provenance=_range_prov())
+    g_else.add_range_edge(
+        "Sheet1!C1", "Sheet1!B1:A2", guard=intern_guard(Not(cond_z1)), provenance=_range_prov()
+    )
+    g_else.rebuild_adjacency()
+
+    g_else.move_node("Sheet1!A1", "Sheet1!D1")
+    assert g_else.get_range_edge_attrs("Sheet1!C1", "Sheet1!B1:D2").guard == cond_z1
+    assert g_else.get_range_edge_attrs("Sheet1!C1", "Sheet1!A1:B2").guard == intern_guard(
+        Not(cond_z1)
+    )
+    assert g_else.cycle_report(cell_type_env=env_zero).has_may_cycles is False
+    assert g_else.cycle_report(cell_type_env=env_zero).has_must_cycles is False
+
+
+def test_compression_defers_forward_snapshot_avoiding_quadratic_node_copies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated transit/inline removals must not snapshot `tuple(self._nodes)` per removal."""
+    g = DependencyGraph()
+    # One unrelated range edge that activates the reverse containment index during compression
+    _add_leaf(g, "Sheet1", "Z", 1, 1.0)
+    _add_leaf(g, "Sheet1", "Z", 2, 2.0)
+    _add_formula(g, "Sheet1", "Z", 3, "=SUM(Z1:Z2)", is_target=True)
+    g.add_range_edge("Sheet1!Z3", "Sheet1!Z1:Z2", provenance=_range_prov())
+
+    # 120 independent identity transits: A{r} -> B{r} (=A{r}) -> C{r} (=B{r}+1, target)
+    n_transits = 120
+    for r in range(1, n_transits + 1):
+        _add_leaf(g, "Sheet1", "A", r, float(r))
+        _add_formula(g, "Sheet1", "B", r, f"=A{r}")
+        _add_formula(g, "Sheet1", "C", r, f"=B{r}+1", is_target=True)
+        g.add_edge(
+            f"Sheet1!B{r}", f"Sheet1!A{r}", provenance=_direct_prov(f"=Sheet1!A{r}", f"Sheet1!A{r}")
+        )
+        g.add_edge(
+            f"Sheet1!C{r}",
+            f"Sheet1!B{r}",
+            provenance=_direct_prov(f"=Sheet1!B{r}+1", f"Sheet1!B{r}"),
+        )
+    g.rebuild_adjacency()
+
+    forward_builds = 0
+    eager_snapshots = 0
+    orig_build_forward = RangeSpatialIndex.build_forward
+    orig_invalidate = RangeSpatialIndex.invalidate_forward
+
+    def counting_build_forward(self_idx: RangeSpatialIndex) -> None:
+        nonlocal forward_builds
+        forward_builds += 1
+        orig_build_forward(self_idx)
+
+    def counting_invalidate(self_idx: RangeSpatialIndex, cell_keys: Any = None) -> None:
+        nonlocal eager_snapshots
+        if cell_keys is not None:
+            eager_snapshots += 1
+        orig_invalidate(self_idx, cell_keys)
+
+    monkeypatch.setattr(RangeSpatialIndex, "build_forward", counting_build_forward)
+    monkeypatch.setattr(RangeSpatialIndex, "invalidate_forward", counting_invalidate)
+
+    # Verify reverse-only compression never builds the forward index or eagerly snapshots _nodes
+    g_id = g.copy()
+    removed_id = g_id.compress_identity_transits()
+    assert len(removed_id) == n_transits
+    assert forward_builds == 0
+    assert eager_snapshots == 0
+
+    g_opt = g.copy()
+    removed_opt = g_opt.compress_optimal()
+    assert len(removed_opt) == n_transits
+    assert forward_builds == 0
+    assert eager_snapshots == 0
+
+    # Verify deferred refresh still returns accurate members when a forward lookup DOES happen
+    g_mid = g.copy()
+    g_mid._ensure_staging()
+    idx = g_mid._get_spatial_index()
+    assert idx.has_containing_range("Sheet1", 1, 26) is True
+    assert idx.forward_built is False
+    idx.invalidate_forward()
+    assert idx._cell_keys == ()
+    assert g_mid.range_members("Sheet1!Z1:Z2") == frozenset({"Sheet1!Z1", "Sheet1!Z2"})
+
+
+def test_evaluation_order_is_independent_of_range_and_formula_insertion_order() -> None:
+    """Reversing insertion order of formulas and range edges yields identical evaluation_order."""
+
+    def _build(*, reverse: bool, sheet_order: list[str] | None) -> DependencyGraph:
+        g = DependencyGraph()
+        g.sheet_order = sheet_order
+        leaves = [
+            ("Sheet2", "A", 1),
+            ("Sheet2", "A", 2),
+            ("Sheet1", "A", 1),
+            ("Sheet1", "A", 2),
+            ("Sheet1", "B", 1),
+            ("Sheet1", "B", 2),
+        ]
+        if reverse:
+            leaves = list(reversed(leaves))
+        for sh, col, row in leaves:
+            _add_leaf(g, sh, col, row, 1.0)
+
+        formulas: list[tuple[str, str, int, str, list[str]]] = [
+            ("Sheet1", "D", 1, "=SUM(A1:A2)", ["Sheet1!A1:A2"]),
+            ("Sheet1", "D", 2, "=SUM(B1:B2)", ["Sheet1!B1:B2"]),
+            ("Sheet1", "D", 3, "=SUM(Sheet2!A1:A2)", ["Sheet2!A1:A2"]),
+        ]
+        if reverse:
+            formulas = list(reversed(formulas))
+        formulas.append(
+            (
+                "Sheet1",
+                "E",
+                1,
+                "=SUM(A1:A2)+SUM(B1:B2)+SUM(Sheet2!A1:A2)",
+                ["Sheet1!A1:A2", "Sheet1!B1:B2", "Sheet2!A1:A2"],
+            )
+        )
+        for sh, col, row, formula, ranges in formulas:
+            _add_formula(g, sh, col, row, formula)
+            for rk in reversed(ranges) if reverse else ranges:
+                g.add_range_edge(f"{sh}!{col}{row}", rk, provenance=_range_prov())
+        g.rebuild_adjacency()
+        return g
+
+    for sheet_order in (None, ["Sheet1", "Sheet2"], ["Sheet2", "Sheet1"]):
+        g_fwd = _build(reverse=False, sheet_order=sheet_order)
+        g_rev = _build(reverse=True, sheet_order=sheet_order)
+        # Confirm internal range registration order actually differed
+        assert g_fwd._range_keys != g_rev._range_keys
+        order_fwd = g_fwd.evaluation_order()
+        order_rev = g_rev.evaluation_order()
+        assert order_fwd == order_rev
+        _assert_valid_eval_order(g_fwd, order_fwd)
+
+
+def test_range_ref_guard_round_trips_through_json_and_pickle() -> None:
+    """Range edges carrying `RangeRef` guards round-trip cleanly across JSON and pickle."""
+    g = DependencyGraph()
+    _add_leaf(g, "Sheet1", "A", 1, 1.0)
+    _add_leaf(g, "Sheet1", "A", 2, 2.0)
+    _add_leaf(g, "Sheet1", "B", 1, 1.0)
+    _add_leaf(g, "Sheet1", "B", 2, 0.0)
+    _add_formula(g, "Sheet1", "C", 1, "=SUM(IF(B1:B2=1,A1:A2,0))")
+    rguard = intern_guard(Compare(RangeRef("Sheet1!B1:B2"), "=", Literal(1)))
+    g.add_range_edge("Sheet1!C1", "Sheet1!A1:A2", guard=rguard, provenance=_range_prov())
+    g.rebuild_adjacency()
+
+    from_json = dependency_graph_from_json(dependency_graph_to_json(g))
+    assert from_json.get_range_edge_attrs("Sheet1!C1", "Sheet1!A1:A2").guard == rguard
+
+    from_pickle = loads_graph_blob(dumps_graph_blob(g))
+    assert from_pickle.get_range_edge_attrs("Sheet1!C1", "Sheet1!A1:A2").guard == rguard

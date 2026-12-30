@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import array
 from bisect import bisect_left, bisect_right
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 
 from excel_grapher.core.address_keys import (
     CellKey,
@@ -160,6 +160,8 @@ class RangeSpatialIndex:
 
     __slots__ = (
         "_cell_keys",
+        "_cell_keys_supplier",
+        "_cell_keys_stale",
         "_range_keys",
         "_range_rects",
         "_forward_built",
@@ -178,8 +180,13 @@ class RangeSpatialIndex:
         cell_keys: Sequence[NodeKey],
         range_keys: Sequence[RangeKey],
         range_rects: Sequence[ExcelRange],
+        *,
+        cell_keys_supplier: Callable[[], Sequence[NodeKey]] | None = None,
+        defer_cell_keys: bool = False,
     ) -> None:
         self._cell_keys: Sequence[NodeKey] = cell_keys
+        self._cell_keys_supplier: Callable[[], Sequence[NodeKey]] | None = cell_keys_supplier
+        self._cell_keys_stale: bool = defer_cell_keys
         self._range_keys: Sequence[RangeKey] = range_keys
         self._range_rects: Sequence[ExcelRange] = range_rects
         self._forward_built: bool = False
@@ -206,6 +213,10 @@ class RangeSpatialIndex:
         """Construct the forward cell-grid sub-index if not already built."""
         if self._forward_built:
             return
+        if self._cell_keys_stale:
+            if self._cell_keys_supplier is not None:
+                self._cell_keys = self._cell_keys_supplier()
+            self._cell_keys_stale = False
         raw_by_col: dict[str, dict[int, list[tuple[int, int]]]] = {}
         raw_by_row: dict[str, dict[int, list[tuple[int, int]]]] = {}
         for cid, key in enumerate(self._cell_keys):
@@ -298,9 +309,18 @@ class RangeSpatialIndex:
         self._reverse_built = True
 
     def invalidate_forward(self, cell_keys: Sequence[NodeKey] | None = None) -> None:
-        """Drop the forward sub-index while preserving the reverse sub-index."""
+        """Drop the forward sub-index while preserving the reverse sub-index.
+
+        When `cell_keys` is omitted and a `cell_keys_supplier` was provided,
+        refreshing the cell-key snapshot is deferred until the next forward
+        lookup so repeated node removals stay `O(1)`.
+        """
         if cell_keys is not None:
             self._cell_keys = cell_keys
+            self._cell_keys_stale = False
+        elif self._cell_keys_supplier is not None:
+            self._cell_keys = ()
+            self._cell_keys_stale = True
         self._by_col = {}
         self._by_row = {}
         self._sorted_cols = {}
@@ -401,8 +421,18 @@ class RangeSpatialIndex:
         """Return materialized cell ids inside `rect`."""
         return list(self.iter_member_cell_ids(rect))
 
+    def iter_member_keys(self, rect: ExcelRange) -> Iterator[NodeKey]:
+        """Yield materialized cell keys inside `rect`."""
+        if not self._forward_built:
+            self.build_forward()
+        keys = self._cell_keys
+        for cid in self.iter_member_cell_ids(rect):
+            yield keys[cid]
+
     def member_keys(self, rect: ExcelRange) -> list[NodeKey]:
         """Return materialized cell keys inside `rect`."""
+        if not self._forward_built:
+            self.build_forward()
         keys = self._cell_keys
         return [keys[cid] for cid in self.iter_member_cell_ids(rect)]
 

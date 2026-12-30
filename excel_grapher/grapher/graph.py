@@ -24,6 +24,7 @@ from excel_grapher.core.address_keys import (
     CellKey,
     RangeKey,
     normalize_key,
+    parse_address,
     parse_node_key,
     sort_node_keys,
 )
@@ -80,6 +81,7 @@ from .guard import (
     rewrite_guard_aliases,
     rewrite_guard_keys,
 )
+from .guard import Literal as GuardLiteral
 from .may_cycle import GuardConeAbstraction, identity_alias_map
 from .node import Node, NodeKey, NodeView, copy_node, node_to_view
 from .range_index import (
@@ -809,14 +811,17 @@ class DependencyGraph:
         if idx is not None:
             return idx
         if self._staging:
-            cell_keys: Sequence[NodeKey] = tuple(self._nodes)
             range_keys = list(self._range_reverse_edges)
             range_rects = [range_key_to_rect(rk) for rk in range_keys]
+            idx = RangeSpatialIndex(
+                (),
+                range_keys,
+                range_rects,
+                cell_keys_supplier=lambda: tuple(self._nodes),
+                defer_cell_keys=True,
+            )
         else:
-            cell_keys = self._csr_keys
-            range_keys = self._range_keys
-            range_rects = self._range_rects
-        idx = RangeSpatialIndex(cell_keys, range_keys, range_rects)
+            idx = RangeSpatialIndex(self._csr_keys, self._range_keys, self._range_rects)
         self._spatial_index = idx
         return idx
 
@@ -1807,9 +1812,7 @@ class DependencyGraph:
             rect = self._range_rects[r] if r is not None else range_key_to_rect(range_key)
         else:
             rect = range_key_to_rect(range_key)
-        keys = idx._cell_keys
-        for cid in idx.iter_member_cell_ids(rect):
-            yield keys[cid]
+        return idx.iter_member_keys(rect)
 
     def _iter_dep_keys(self, key: NodeKey) -> Iterator[NodeKey]:
         """Iterate logical dependency keys (direct + materialized range members)."""
@@ -2252,7 +2255,10 @@ class DependencyGraph:
             rewrite_guard_keys(guard, old_nk, new_nk)
 
         has_ranges = self._has_range_edges()
-        range_rewrites: dict[NodeKey, dict[RangeKey, list[CellKey | RangeKey]]] = {}
+        range_rewrites: dict[
+            NodeKey,
+            dict[RangeKey, tuple[list[tuple[CellKey | RangeKey, GuardExpr | None]], bool]],
+        ] = {}
 
         new_host_ast: AstNode | None = node.formula_ast
         if node.formula_ast is not None:
@@ -2266,6 +2272,7 @@ class DependencyGraph:
                     new_host_ast,
                     old_anchor=old_nk,
                     new_anchor=new_nk,
+                    named_ranges=self.named_ranges,
                 )
                 if host_rr:
                     range_rewrites[old_nk] = host_rr
@@ -2290,6 +2297,7 @@ class DependencyGraph:
                     new_ast,
                     old_anchor=dep_anchor,
                     new_anchor=dep_anchor,
+                    named_ranges=self.named_ranges,
                 )
                 if dep_rr:
                     range_rewrites[dep_key] = dep_rr
@@ -2340,7 +2348,10 @@ class DependencyGraph:
         new_key: NodeKey,
         node: Node,
         rewritten_dependents: frozenset[NodeKey],
-        range_rewrites: Mapping[NodeKey, Mapping[RangeKey, Sequence[CellKey | RangeKey]]] = {},
+        range_rewrites: Mapping[
+            NodeKey,
+            Mapping[RangeKey, tuple[list[tuple[CellKey | RangeKey, GuardExpr | None]], bool]],
+        ] = {},
     ) -> None:
         self._ensure_staging()
         old_edges = {src: set(dsts) for src, dsts in self._edges.items() if dsts}
@@ -2375,7 +2386,10 @@ class DependencyGraph:
                 new_edges.setdefault(new_src, set()).add(new_dst)
                 new_reverse.setdefault(new_dst, set()).add(new_src)
                 new_ek = (new_src, new_dst)
-                guard_parts.setdefault(new_ek, []).append(old_guards.get((src, dst)))
+                g_old = old_guards.get((src, dst))
+                guard_parts.setdefault(new_ek, []).append(
+                    rewrite_guard_keys(g_old, old_key, new_key) if g_old is not None else None
+                )
                 prov_parts.setdefault(new_ek, []).append(old_prov.get((src, dst)))
 
         range_guard_parts: dict[RangeEdgeKey, list[GuardExpr | None]] = {}
@@ -2386,23 +2400,34 @@ class DependencyGraph:
             src_rewrites = range_rewrites.get(src)
             new_src = swap(src)
             for rk in sorted(rks):
-                targets: Sequence[CellKey | RangeKey] = (
-                    src_rewrites.get(rk, (rk,)) if src_rewrites is not None else (rk,)
+                rg_old = old_range_guards.get((src, rk))
+                rg_rewritten = (
+                    rewrite_guard_keys(rg_old, old_key, new_key) if rg_old is not None else None
                 )
-                rg = old_range_guards.get((src, rk))
                 rp = old_range_prov.get((src, rk))
-                for target in targets:
+                rewrite_entry = src_rewrites.get(rk) if src_rewrites is not None else None
+                if rewrite_entry is None:
+                    emitted: list[tuple[CellKey | RangeKey, GuardExpr | None]] = [
+                        (rk, rg_rewritten)
+                    ]
+                else:
+                    target_entries, has_any_ast_guard = rewrite_entry
+                    if len(target_entries) > 1 and has_any_ast_guard:
+                        emitted = target_entries
+                    else:
+                        emitted = [(target, rg_rewritten) for target, _ in target_entries]
+                for target, target_guard in emitted:
                     if isinstance(target, CellKey):
                         new_edges.setdefault(new_src, set()).add(target)
                         new_reverse.setdefault(target, set()).add(new_src)
                         new_ek = (new_src, target)
-                        guard_parts.setdefault(new_ek, []).append(rg)
+                        guard_parts.setdefault(new_ek, []).append(target_guard)
                         prov_parts.setdefault(new_ek, []).append(rp)
                     else:
                         new_range_edges.setdefault(new_src, set()).add(target)
                         new_range_reverse.setdefault(target, set()).add(new_src)
                         new_rek = (new_src, target)
-                        range_guard_parts.setdefault(new_rek, []).append(rg)
+                        range_guard_parts.setdefault(new_rek, []).append(target_guard)
                         range_prov_parts.setdefault(new_rek, []).append(rp)
 
         self._edges = new_edges
@@ -2414,7 +2439,7 @@ class DependencyGraph:
         for ek, parts in guard_parts.items():
             merged = _or_merge_optional_guards(parts)
             if merged is not None:
-                self._guards[ek] = rewrite_guard_keys(merged, old_key, new_key)
+                self._guards[ek] = merged
 
         self._edge_provenance = {}
         for ek, parts in prov_parts.items():
@@ -2428,7 +2453,7 @@ class DependencyGraph:
         for rek, parts in range_guard_parts.items():
             merged = _or_merge_optional_guards(parts)
             if merged is not None:
-                self._range_guards[rek] = rewrite_guard_keys(merged, old_key, new_key)
+                self._range_guards[rek] = merged
 
         self._range_provenance = {}
         for rek, parts in range_prov_parts.items():
@@ -2821,6 +2846,36 @@ class DependencyGraph:
         range_guard_id = self._range_guard_id
         range_rects = self._range_rects
         idx = self._get_spatial_index() if r_count > 0 else None
+        range_rank: list[int] = []
+        if r_count > 0:
+            if self.sheet_order:
+                sheet_pos = {s: i for i, s in enumerate(self.sheet_order)}
+                fallback_pos = len(sheet_pos)
+                range_order = sorted(
+                    range(r_count),
+                    key=lambda r: (
+                        sheet_pos.get(range_rects[r].sheet, fallback_pos),
+                        range_rects[r].sheet,
+                        range_rects[r].start_row,
+                        range_rects[r].start_col,
+                        range_rects[r].end_row,
+                        range_rects[r].end_col,
+                    ),
+                )
+            else:
+                range_order = sorted(
+                    range(r_count),
+                    key=lambda r: (
+                        range_rects[r].sheet,
+                        range_rects[r].start_row,
+                        range_rects[r].start_col,
+                        range_rects[r].end_row,
+                        range_rects[r].end_col,
+                    ),
+                )
+            range_rank = [0] * r_count
+            for pos_idx, r in enumerate(range_order):
+                range_rank[r] = pos_idx
 
         order: list[NodeKey] = []
         perm = bytearray(n + r_count)
@@ -2845,7 +2900,7 @@ class DependencyGraph:
                     n + cell_range_idx[k] for k in range(r_start, r_end) if not range_guard_id[k]
                 ]
                 if len(hubs) > 1:
-                    hubs.sort()
+                    hubs.sort(key=lambda h: range_rank[h - n])
                 yield from hubs
                 return
             assert idx is not None
@@ -3270,7 +3325,7 @@ class DependencyGraph:
         self._edges.pop(t_key, None)
         self._reverse_edges.pop(t_key, None)
         if self._spatial_index is not None:
-            self._spatial_index.invalidate_forward(tuple(self._nodes))
+            self._spatial_index.invalidate_forward()
 
     def _is_dependency_reachable(self, start: NodeKey, target: NodeKey) -> bool:
         """Return whether `target` is reachable from `start` along dependency edges."""
@@ -3405,7 +3460,18 @@ class DependencyGraph:
         self._edges.pop(t_key, None)
         self._reverse_edges.pop(t_key, None)
         if self._spatial_index is not None:
-            self._spatial_index.invalidate_forward(tuple(self._nodes))
+            self._spatial_index.invalidate_forward()
+
+
+def _conjoin_optional_guards(a: GuardExpr | None, b: GuardExpr | None) -> GuardExpr | None:
+    """Conjoin two optional branch guards (`None` is unconditional/opaque)."""
+    if a is None:
+        return b
+    if b is None:
+        return a
+    if a == b:
+        return a
+    return intern_guard(And((a, b)))
 
 
 def _collect_ast_range_targets(
@@ -3414,20 +3480,36 @@ def _collect_ast_range_targets(
     *,
     old_anchor: CellKey | str,
     new_anchor: CellKey | str,
-) -> dict[RangeKey, list[CellKey | RangeKey]]:
-    """Return `{old_range_key: [new_targets...]}` for `RangeNode`s affected by `move_node`.
+    named_ranges: dict[str, tuple[str, str]] | None = None,
+) -> dict[RangeKey, tuple[list[tuple[CellKey | RangeKey, GuardExpr | None]], bool]]:
+    """Return `{old_range_key: ([(new_target, branch_guard), ...], has_ast_guard)}`.
 
-    When multiple differently oriented references in one formula canonicalize
-    to the same `old_range_key` (for example `SUM(A1:B2) + SUM(B1:A2)`), moving
-    one corner (`A1 -> D1`) rewrites only the first occurrence while leaving
-    the second at `A1:B2`. Recording every resulting target per `old_range_key`
-    whenever at least one occurrence changed preserves both rewritten and
-    unchanged targets.
+    Walks `(old_ast, new_ast)` in lockstep while tracking enclosing conditional
+    branch guards (`IF`, `IFS`, `CHOOSE`, `SWITCH`) parsed from `new_ast`. When
+    multiple differently oriented references canonicalize to the same
+    `old_range_key` (for example `IF(Z1=1,SUM(A1:B2),0)+SUM(B1:A2)`), moving
+    one corner (`A1 -> D1`) splits them into distinct rectangles and preserves
+    each target's exact branch guard rather than copying the pre-move merged
+    guard onto every split target.
     """
-    all_targets: dict[RangeKey, list[CellKey | RangeKey]] = {}
-    changed_keys: set[RangeKey] = set()
+    from .parser import parse_guard_expr
 
-    def walk(old_cur: AstNode, new_cur: AstNode) -> None:
+    try:
+        new_sheet, _ = parse_address(str(new_anchor))
+    except ValueError:
+        new_sheet = ""
+
+    def _parse_cond(node: AstNode) -> GuardExpr | None:
+        rendered = unparse_normalized_formula(node, anchor=new_anchor)
+        expr_text = rendered[1:] if rendered.startswith("=") else rendered
+        return parse_guard_expr(expr_text, current_sheet=new_sheet, named_ranges=named_ranges)
+
+    # old_rk -> target -> list of occurrence branch guards
+    all_target_guards: dict[RangeKey, dict[CellKey | RangeKey, list[GuardExpr | None]]] = {}
+    changed_keys: set[RangeKey] = set()
+    ast_guarded_keys: set[RangeKey] = set()
+
+    def walk(old_cur: AstNode, new_cur: AstNode, branch_guard: GuardExpr | None) -> None:
         if isinstance(old_cur, RangeNode) and isinstance(new_cur, RangeNode):
             old_s = resolve_cell_ref(old_cur.start_ref, old_anchor)
             old_e = resolve_cell_ref(old_cur.end_ref, old_anchor)
@@ -3453,23 +3535,147 @@ def _collect_ast_range_targets(
                 new_parsed = parsed
                 if new_parsed != old_parsed:
                     changed_keys.add(old_parsed)
-            targets = all_targets.setdefault(old_parsed, [])
-            if new_parsed not in targets:
-                targets.append(new_parsed)
+            if branch_guard is not None:
+                ast_guarded_keys.add(old_parsed)
+            all_target_guards.setdefault(old_parsed, {}).setdefault(new_parsed, []).append(
+                branch_guard
+            )
             return
+
         if isinstance(old_cur, FunctionCallNode) and isinstance(new_cur, FunctionCallNode):
+            fn = new_cur.name.upper()
+            n_args = len(new_cur.args)
+            if fn == "IF" and n_args in (2, 3):
+                walk(old_cur.args[0], new_cur.args[0], branch_guard)
+                cond_guard = _parse_cond(new_cur.args[0])
+                walk(
+                    old_cur.args[1],
+                    new_cur.args[1],
+                    _conjoin_optional_guards(branch_guard, cond_guard),
+                )
+                if n_args == 3:
+                    else_cond = None if cond_guard is None else intern_guard(Not(cond_guard))
+                    walk(
+                        old_cur.args[2],
+                        new_cur.args[2],
+                        _conjoin_optional_guards(branch_guard, else_cond),
+                    )
+                return
+            if fn == "IFS" and n_args >= 2:
+                pair_count = n_args // 2
+                prev_negs: list[GuardExpr] = []
+                for idx_p in range(pair_count):
+                    c_i = idx_p * 2
+                    v_i = c_i + 1
+                    walk(old_cur.args[c_i], new_cur.args[c_i], branch_guard)
+                    cond_guard = _parse_cond(new_cur.args[c_i])
+                    if cond_guard is None:
+                        step_guard: GuardExpr | None = None
+                    else:
+                        ops: list[GuardExpr] = [cond_guard, *prev_negs]
+                        step_guard = ops[0] if len(ops) == 1 else intern_guard(And(tuple(ops)))
+                        prev_negs.append(intern_guard(Not(cond_guard)))
+                    walk(
+                        old_cur.args[v_i],
+                        new_cur.args[v_i],
+                        _conjoin_optional_guards(branch_guard, step_guard),
+                    )
+                if n_args % 2 == 1:
+                    default_guard: GuardExpr | None = (
+                        None
+                        if not prev_negs
+                        else (
+                            prev_negs[0]
+                            if len(prev_negs) == 1
+                            else intern_guard(And(tuple(prev_negs)))
+                        )
+                    )
+                    walk(
+                        old_cur.args[-1],
+                        new_cur.args[-1],
+                        _conjoin_optional_guards(branch_guard, default_guard),
+                    )
+                return
+            if fn == "CHOOSE" and n_args >= 2:
+                walk(old_cur.args[0], new_cur.args[0], branch_guard)
+                index_expr = _parse_cond(new_cur.args[0])
+                for choice_idx in range(1, n_args):
+                    choice_guard = (
+                        None
+                        if index_expr is None
+                        else intern_guard(Compare(index_expr, "=", GuardLiteral(choice_idx)))
+                    )
+                    walk(
+                        old_cur.args[choice_idx],
+                        new_cur.args[choice_idx],
+                        _conjoin_optional_guards(branch_guard, choice_guard),
+                    )
+                return
+            if fn == "SWITCH" and n_args >= 3:
+                walk(old_cur.args[0], new_cur.args[0], branch_guard)
+                expr_ge = _parse_cond(new_cur.args[0])
+                rem = n_args - 1
+                pair_count = rem // 2
+                match_negs: list[GuardExpr] = []
+                for idx_p in range(pair_count):
+                    v_i = 1 + idx_p * 2
+                    r_i = v_i + 1
+                    walk(old_cur.args[v_i], new_cur.args[v_i], branch_guard)
+                    val_ge = _parse_cond(new_cur.args[v_i])
+                    match_g = (
+                        None
+                        if expr_ge is None or val_ge is None
+                        else intern_guard(Compare(expr_ge, "=", val_ge))
+                    )
+                    if match_g is None:
+                        case_g: GuardExpr | None = None
+                    else:
+                        ops2: list[GuardExpr] = [match_g, *match_negs]
+                        case_g = ops2[0] if len(ops2) == 1 else intern_guard(And(tuple(ops2)))
+                        match_negs.append(intern_guard(Not(match_g)))
+                    walk(
+                        old_cur.args[r_i],
+                        new_cur.args[r_i],
+                        _conjoin_optional_guards(branch_guard, case_g),
+                    )
+                if rem % 2 == 1:
+                    default_sw: GuardExpr | None = (
+                        None
+                        if not match_negs
+                        else (
+                            match_negs[0]
+                            if len(match_negs) == 1
+                            else intern_guard(And(tuple(match_negs)))
+                        )
+                    )
+                    walk(
+                        old_cur.args[-1],
+                        new_cur.args[-1],
+                        _conjoin_optional_guards(branch_guard, default_sw),
+                    )
+                return
             for oa, na in zip(old_cur.args, new_cur.args, strict=True):
-                walk(oa, na)
+                walk(oa, na, branch_guard)
             return
+
         if isinstance(old_cur, BinaryOpNode) and isinstance(new_cur, BinaryOpNode):
-            walk(old_cur.left, new_cur.left)
-            walk(old_cur.right, new_cur.right)
+            walk(old_cur.left, new_cur.left, branch_guard)
+            walk(old_cur.right, new_cur.right, branch_guard)
             return
         if isinstance(old_cur, UnaryOpNode) and isinstance(new_cur, UnaryOpNode):
-            walk(old_cur.operand, new_cur.operand)
+            walk(old_cur.operand, new_cur.operand, branch_guard)
 
-    walk(old_ast, new_ast)
-    return {rk: all_targets[rk] for rk in all_targets if rk in changed_keys}
+    walk(old_ast, new_ast, None)
+    out: dict[RangeKey, tuple[list[tuple[CellKey | RangeKey, GuardExpr | None]], bool]] = {}
+    for rk in all_target_guards:
+        if rk not in changed_keys:
+            continue
+        entries = [
+            (target, _or_merge_optional_guards(guards))
+            for target, guards in all_target_guards[rk].items()
+        ]
+        out[rk] = (entries, rk in ast_guarded_keys)
+    return out
 
 
 def _collect_graph_keys(g: DependencyGraph) -> list[str]:
