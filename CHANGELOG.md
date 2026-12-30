@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.7.4 (2026-12-30)
+
+### Bug Fixes
+
+- **grapher**: Canonicalize defined-name and target root coordinates
+  ([#1175](https://github.com/Teal-Insights/excel-grapher/pull/1175),
+  [`7be14a9`](https://github.com/Teal-Insights/excel-grapher/commit/7be14a957298004009f86844e968323c4f8303e4))
+
+- **grapher**: Keep lookup consistency fail-closed and support cached MATCH
+  ([#1178](https://github.com/Teal-Insights/excel-grapher/pull/1178),
+  [`1ef0ae3`](https://github.com/Teal-Insights/excel-grapher/commit/1ef0ae353ee05a2b8d76b0ae5d3352c31f2d7e33))
+
+### Performance Improvements
+
+- **core,grapher**: Fast-path quoted keys in normalize_key and skip re-normalizing builder edges
+  ([#1175](https://github.com/Teal-Insights/excel-grapher/pull/1175),
+  [`7be14a9`](https://github.com/Teal-Insights/excel-grapher/commit/7be14a957298004009f86844e968323c4f8303e4))
+
+- **grapher**: Narrow non-literal HLOOKUP/VLOOKUP index arguments before range expansion
+  ([#1178](https://github.com/Teal-Insights/excel-grapher/pull/1178),
+  [`1ef0ae3`](https://github.com/Teal-Insights/excel-grapher/commit/1ef0ae353ee05a2b8d76b0ae5d3352c31f2d7e33))
+
+
 ## v25.7.3 (2026-12-30)
 
 ### Bug Fixes
