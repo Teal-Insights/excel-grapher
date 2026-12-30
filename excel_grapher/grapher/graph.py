@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from .compression import IdentityTransitCompressionRecord, OptimalCompressionRecord
     from .dynamic_refs import DynamicRefConfig
     from .graph_consistency import GraphConsistencyIssue
+    from .lookup_index import LookupIndexContext
 
 from excel_grapher.core.address_keys import (
     CellKey,
@@ -301,6 +302,9 @@ class DependencyGraph:
     data_validations: tuple[ValidationDomainSuggestion, ...] | None = field(
         default=None, repr=False
     )
+    # Build-time HLOOKUP/VLOOKUP index-narrowing configuration so
+    # `graph_consistency` re-resolves lookups with the builder's exact tiers.
+    lookup_index_context: LookupIndexContext | None = field(default=None, repr=False, compare=False)
     # Bumped by `set_node_value` so FormulaEvaluator can skip a full leaf poll
     # when no durable value write has happened since the last eager scan.
     _value_generation: int = field(default=0, repr=False, compare=False)
@@ -377,6 +381,7 @@ class DependencyGraph:
         cloned.data_validations = (
             copy.deepcopy(self.data_validations) if self.data_validations is not None else None
         )
+        cloned.lookup_index_context = self.lookup_index_context
         cloned._value_generation = self._value_generation
         return cloned
 

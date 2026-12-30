@@ -285,6 +285,9 @@ def _induced_dependency_subgraph(
     sub = DependencyGraph()
     if graph.sheet_order is not None:
         sub.sheet_order = list(graph.sheet_order)
+    if graph.sheet_bounds is not None:
+        sub.sheet_bounds = dict(graph.sheet_bounds)
+    sub.lookup_index_context = graph.lookup_index_context
     if graph.leaf_classification is not None:
         sub.leaf_classification = dict(graph.leaf_classification)
     if graph.domains is not None:

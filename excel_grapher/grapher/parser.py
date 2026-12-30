@@ -3,7 +3,7 @@ from __future__ import annotations
 import functools
 import re
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Literal as TypingLiteral
 
@@ -439,6 +439,137 @@ def expand_range_ref(
         end_col=end.column,
         end_row=end.row,
         max_cells=max_cells,
+    )
+
+
+def expand_lookup_table_lines(
+    rng: ExcelRange,
+    *,
+    fn: str,
+    indices: int | Iterable[int],
+    max_cells: int,
+    enforce_max_cells: bool = True,
+) -> list[tuple[str, str]]:
+    """Expand only the key line and selected result lines of an `HLOOKUP`/`VLOOKUP` table.
+
+    Narrows the table geometry before materializing any cell coordinates so
+    skipped columns/rows are never allocated or counted against `max_cells`.
+    Indices are 1-based relative to the table's top-left corner; out-of-range
+    indices keep only the key line (Excel returns `#REF!`).
+
+    Args:
+        rng: Normalized `ExcelRange` for the lookup table.
+        fn: `"HLOOKUP"` or `"VLOOKUP"`.
+        indices: One positive 1-based line index or an iterable of them.
+        max_cells: Inclusive expansion budget for materialized cells.
+        enforce_max_cells: When `False` (used for whole-column/row shorthands),
+            skip the `max_cells` check to match `expand_range_ref`.
+
+    Returns:
+        `(sheet, a1)` pairs in row-major order for the kept lines only.
+
+    Raises:
+        ValueError: If `enforce_max_cells` is true and the narrowed cell count
+            exceeds `max_cells`.
+    """
+    rlo, rhi = (
+        (rng.start_row, rng.end_row)
+        if rng.start_row <= rng.end_row
+        else (rng.end_row, rng.start_row)
+    )
+    clo, chi = (
+        (rng.start_col, rng.end_col)
+        if rng.start_col <= rng.end_col
+        else (rng.end_col, rng.start_col)
+    )
+    index_iter = (indices,) if isinstance(indices, int) else indices
+    horizontal = fn == "HLOOKUP"
+    sheet = rng.sheet
+
+    if horizontal:
+        candidate_rows = {rlo}
+        for idx in index_iter:
+            if idx >= 1:
+                candidate_rows.add(rlo + idx - 1)
+        kept_rows = sorted(r for r in candidate_rows if rlo <= r <= rhi)
+        n_cols = chi - clo + 1
+        n_cells = len(kept_rows) * n_cols
+        if enforce_max_cells and n_cells > max_cells:
+            label = format_range_key(
+                sheet,
+                f"{fastpyxl.utils.cell.get_column_letter(clo)}{rlo}",
+                f"{fastpyxl.utils.cell.get_column_letter(chi)}{rhi}",
+            )
+            raise ValueError(
+                f"Range {label} has {n_cells} narrowed lookup cells, exceeding max_cells={max_cells}"
+            )
+        col_letters = [fastpyxl.utils.cell.get_column_letter(cc) for cc in range(clo, chi + 1)]
+        return [(sheet, f"{col_letter}{rr}") for rr in kept_rows for col_letter in col_letters]
+
+    candidate_cols = {clo}
+    for idx in index_iter:
+        if idx >= 1:
+            candidate_cols.add(clo + idx - 1)
+    kept_cols = sorted(c for c in candidate_cols if clo <= c <= chi)
+    n_rows = rhi - rlo + 1
+    n_cells = n_rows * len(kept_cols)
+    if enforce_max_cells and n_cells > max_cells:
+        label = format_range_key(
+            sheet,
+            f"{fastpyxl.utils.cell.get_column_letter(clo)}{rlo}",
+            f"{fastpyxl.utils.cell.get_column_letter(chi)}{rhi}",
+        )
+        raise ValueError(
+            f"Range {label} has {n_cells} narrowed lookup cells, exceeding max_cells={max_cells}"
+        )
+    kept_col_letters = [fastpyxl.utils.cell.get_column_letter(cc) for cc in kept_cols]
+    return [
+        (sheet, f"{col_letter}{rr}")
+        for rr in range(rlo, rhi + 1)
+        for col_letter in kept_col_letters
+    ]
+
+
+def expand_lookup_table_range_ref(
+    *,
+    start: CellRef,
+    end: CellRef,
+    default_sheet: str,
+    fn: str,
+    indices: int | Iterable[int],
+    max_cells: int,
+    sheet_bounds: SheetBounds | None = None,
+) -> list[tuple[str, str]]:
+    """Expand only the key and selected result lines of a parsed range reference.
+
+    Handles rectangular ranges, whole-column spans, and whole-row spans without
+    materializing skipped columns or rows.
+    """
+    sheet = start.sheet if start.sheet is not None else default_sheet
+    bounds = sheet_bounds or {}
+
+    if start.range_kind == "whole_column":
+        rng = resolve_whole_column_span(sheet, start.column, end.column, bounds)
+        return expand_lookup_table_lines(
+            rng, fn=fn, indices=indices, max_cells=max_cells, enforce_max_cells=False
+        )
+    if start.range_kind == "whole_row":
+        rng = resolve_whole_row_span(sheet, start.row, end.row, bounds)
+        return expand_lookup_table_lines(
+            rng, fn=fn, indices=indices, max_cells=max_cells, enforce_max_cells=False
+        )
+
+    c1 = fastpyxl.utils.cell.column_index_from_string(start.column)
+    c2 = fastpyxl.utils.cell.column_index_from_string(end.column)
+    rng = ExcelRange(
+        sheet=sheet,
+        start_row=min(start.row, end.row),
+        start_col=min(c1, c2),
+        end_row=max(start.row, end.row),
+        end_col=max(c1, c2),
+    )
+    return expand_lookup_table_lines(
+        rng, fn=fn, indices=indices, max_cells=max_cells, enforce_max_cells=True
     )
 
 
@@ -1011,12 +1142,17 @@ def _top_level_arg_spans(s: str, start: int, end: int) -> list[tuple[int, int]] 
     spans: list[tuple[int, int]] = []
     depth = 0
     in_str = False
+    in_single_quote = False
     arg_start = start
     for i in range(start, end + 1):
         ch = s[i] if i < end else ","
-        if ch == '"':
+        if ch == '"' and not in_single_quote:
             in_str = not in_str
         elif in_str:
+            continue
+        elif ch == "'":
+            in_single_quote = not in_single_quote
+        elif in_single_quote:
             continue
         elif ch in "({":
             depth += 1
@@ -1030,29 +1166,71 @@ def _top_level_arg_spans(s: str, start: int, end: int) -> list[tuple[int, int]] 
                 b -= 1
             spans.append((a, b))
             arg_start = i + 1
-    if in_str or depth != 0:
+    if in_str or in_single_quote or depth != 0:
         return None
     return spans
+
+
+def _strip_wrapping_paren_span(s: str, span: tuple[int, int]) -> tuple[int, int]:
+    """Peel balanced outer parentheses and surrounding whitespace from `span`."""
+    a, b = span
+    while a < b:
+        while a < b and s[a].isspace():
+            a += 1
+        while b > a and s[b - 1].isspace():
+            b -= 1
+        if b - a < 2 or s[a] != "(" or s[b - 1] != ")":
+            break
+        depth = 0
+        in_str = False
+        in_sq = False
+        wraps = True
+        for i in range(a, b):
+            ch = s[i]
+            if ch == '"' and not in_sq:
+                in_str = not in_str
+            elif in_str:
+                continue
+            elif ch == "'":
+                in_sq = not in_sq
+            elif in_sq:
+                continue
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i < b - 1:
+                    wraps = False
+                    break
+        if not wraps or depth != 0:
+            break
+        a += 1
+        b -= 1
+    return a, b
 
 
 def lookup_table_line_cells(
     cells: list[tuple[str, str]],
     fn: str,
-    index: int,
+    index: int | Iterable[int],
     *,
     origin_col: int,
     origin_row: int,
 ) -> list[tuple[str, str]]:
-    """Keep the `(sheet, a1)` table cells a literal-index lookup can read.
+    """Keep the `(sheet, a1)` table cells a narrowed lookup can read.
 
-    `HLOOKUP` reads the key row and row `index`; `VLOOKUP` the key column and
-    column `index`. Lines are counted from the table origin (`origin_col`,
-    `origin_row`, both 1-based). An index past the table keeps the key line
-    only, since Excel then returns `#REF!`.
+    `HLOOKUP` reads the key row and row(s) `index`; `VLOOKUP` the key column
+    and column(s) `index`. Lines are counted from the table origin
+    (`origin_col`, `origin_row`, both 1-based). An index past the table keeps
+    the key line only, since Excel then returns `#REF!`.
+
+    Prefer `expand_lookup_table_range_ref` / `expand_lookup_table_lines` on hot
+    paths so skipped columns or rows are never materialized.
     """
     horizontal = fn == "HLOOKUP"
     origin = origin_row if horizontal else origin_col
-    lines = {origin, origin + index - 1}
+    index_iter = (index,) if isinstance(index, int) else index
+    lines = {origin} | {origin + idx - 1 for idx in index_iter if idx >= 1}
     kept: list[tuple[str, str]] = []
     for sheet, a1 in cells:
         col, row = fastpyxl.utils.cell.coordinate_from_string(a1)
@@ -1063,12 +1241,12 @@ def lookup_table_line_cells(
 
 
 def lookup_table_arg_spans(formula: str) -> dict[tuple[int, int], tuple[str, int]]:
-    """Map `HLOOKUP`/`VLOOKUP` table-argument spans to `(function, index)`.
+    """Map literal-index `HLOOKUP`/`VLOOKUP` table-argument spans to `(function, index)`.
 
-    Only calls whose index argument is a positive numeric literal are
-    included; Excel truncates a fractional index. Such a call reads just the
-    table's key line (first row or column) and line `index`, so extraction
-    can skip the other lines. Nested calls are included.
+    This helper matches bare positive numeric literals only (truncating
+    fractional indices). For non-literal expressions, affine chains, finite
+    branches, `dynamic_refs`, and cached evaluation, use
+    `excel_grapher.grapher.lookup_index.LookupIndexResolver.resolve_table_arg_spans`.
 
     Args:
         formula: Formula text with a leading `=`.
@@ -1076,6 +1254,8 @@ def lookup_table_arg_spans(formula: str) -> dict[tuple[int, int], tuple[str, int
     Returns:
         `{(start, end): (function_name, index)}` for each qualifying table arg.
     """
+    if "LOOKUP(" not in formula.upper():
+        return {}
     out: dict[tuple[int, int], tuple[str, int]] = {}
     for fn, inner, (_call_start, call_end) in _find_function_calls_with_spans(
         formula, _LOOKUP_LINE_FN_NAMES, include_nested=True
@@ -1091,7 +1271,7 @@ def lookup_table_arg_spans(formula: str) -> dict[tuple[int, int], tuple[str, int
         index = int(float(index_text))
         if index < 1:
             continue
-        out[arg_spans[1]] = (fn, index)
+        out[_strip_wrapping_paren_span(formula, arg_spans[1])] = (fn, index)
     return out
 
 
@@ -1273,14 +1453,22 @@ def _find_function_calls_with_spans(
     out: list[tuple[str, str, tuple[int, int]]] = []
     i = 0
     in_str = False
+    in_sq = False
     n = len(s)
     while i < n:
         ch = s[i]
-        if ch == '"':
+        if ch == '"' and not in_sq:
             in_str = not in_str
             i += 1
             continue
         if in_str:
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = not in_sq
+            i += 1
+            continue
+        if in_sq:
             i += 1
             continue
         if ch.isalpha() or ch == "_":
@@ -1305,14 +1493,22 @@ def _find_function_calls_with_spans(
                 if k < n and s[k] == "(":
                     depth = 0
                     in_call_str = False
+                    in_call_sq = False
                     m = k
                     while m < n:
                         ch2 = s[m]
-                        if ch2 == '"':
+                        if ch2 == '"' and not in_call_sq:
                             in_call_str = not in_call_str
                             m += 1
                             continue
                         if in_call_str:
+                            m += 1
+                            continue
+                        if ch2 == "'":
+                            in_call_sq = not in_call_sq
+                            m += 1
+                            continue
+                        if in_call_sq:
                             m += 1
                             continue
                         if ch2 == "(":
@@ -1796,15 +1992,25 @@ def _split_top_level_args(s: str) -> list[str] | None:
     args: list[str] = []
     depth = 0
     in_str = False
+    in_sq = False
     i = 0
     while i < len(s):
         ch = s[i]
-        if ch == '"':
+        if ch == '"' and not in_sq:
             in_str = not in_str
             buf.append(ch)
             i += 1
             continue
         if in_str:
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = not in_sq
+            buf.append(ch)
+            i += 1
+            continue
+        if in_sq:
             buf.append(ch)
             i += 1
             continue
@@ -1827,7 +2033,7 @@ def _split_top_level_args(s: str) -> list[str] | None:
             continue
         buf.append(ch)
         i += 1
-    if in_str or depth != 0:
+    if in_str or in_sq or depth != 0:
         return None
     args.append("".join(buf).strip())
     return [a for a in args if a != ""]
