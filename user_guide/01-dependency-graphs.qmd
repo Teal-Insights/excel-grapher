@@ -34,6 +34,30 @@ print(len(g))  # number of visited nodes
 print(to_graphviz(g))  # GraphViz DOT
 ```
 
+### Edge budget and estimation {#edge-budget}
+
+To inspect static edge counts and top contributing sheets/patterns/ranges ahead
+of time, call `estimate_dependency_graph_edges` (accepts a workbook path or an
+already-loaded formula-mode `fastpyxl.Workbook`). To raise or disable the
+default `5,000,000`-edge guard, pass `max_edges`:
+
+```python
+from excel_grapher.grapher import (
+    EdgeBudgetExceededError,
+    create_dependency_graph,
+    estimate_dependency_graph_edges,
+)
+
+report = estimate_dependency_graph_edges(wb_path, targets)
+print(report.format_message())
+
+try:
+    g = create_dependency_graph(wb_path, targets, max_edges=500_000)
+except EdgeBudgetExceededError as exc:
+    print(exc.report.top_sheets)
+    print(exc.report.top_ranges)
+```
+
 ### Writing a workbook {#write-workbook}
 
 `write_workbook` is the inverse of `create_dependency_graph`: it writes a

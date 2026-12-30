@@ -901,3 +901,38 @@ def test_three_d_sheet_ref_does_not_invent_edges(tmp_path: Path) -> None:
 
     report = estimate_dependency_graph_edges(path, ["Sheet1!B1"])
     assert report.estimated_edges == 0
+
+
+def test_max_depth_frontier_back_edges_cycles_and_overlaps(tmp_path: Path) -> None:
+    """Frontier formulas at `depth == max_depth` count exact surviving edges to already-materialized nodes."""
+    path = tmp_path / "frontier_back_edges.xlsx"
+    wb = xlsxwriter.Workbook(path)
+    ws = wb.add_worksheet("Sheet1")
+    # Shared node at depth=1: A1 -> B1, C1; B1 -> C1..C20 (only C1 survives at max_depth=1 -> 3 edges)
+    ws.write_formula(0, 0, "=B1+C1")
+    ws.write_formula(0, 1, "=SUM(C1:C20)")
+    ws.write_number(0, 2, 10)
+    # Cycle: D1=D2, D2=D1
+    ws.write_formula(0, 3, "=D2")
+    ws.write_formula(1, 3, "=D1")
+    # Overlapping frontier rect: E1=SUM(F1:F10), F5=SUM(F5:F20) -> 10 + 6 = 16 edges at max_depth=1
+    ws.write_formula(0, 4, "=SUM(F1:F10)")
+    ws.write_formula(4, 5, "=SUM(F5:F20)")
+    wb.close()
+
+    cases = [
+        (["Sheet1!A1"], 1, 3),
+        (["Sheet1!D1", "Sheet1!D2"], 0, 2),
+        (["Sheet1!D1"], 1, 2),
+        (["Sheet1!E1"], 1, 16),
+    ]
+    for targets, depth, expected in cases:
+        est = estimate_dependency_graph_edges(path, targets, max_depth=depth)
+        graph = create_dependency_graph(
+            path, targets, max_depth=depth, max_edges=expected, load_values=False
+        )
+        assert est.estimated_edges == graph.edge_count() == expected
+        with pytest.raises(EdgeBudgetExceededError):
+            create_dependency_graph(
+                path, targets, max_depth=depth, max_edges=expected - 1, load_values=False
+            )

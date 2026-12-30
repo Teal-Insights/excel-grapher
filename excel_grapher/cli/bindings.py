@@ -521,6 +521,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
                         smoke_test=True,
                         dynamic_refs=dynamic_refs,
                         use_cached_dynamic_refs=args.use_cached_dynamic_refs,
+                        max_edges=getattr(args, "max_edges", DEFAULT_MAX_EDGES),
                     )
             else:
                 module_dir = _module_dir(args.emit_dir, args.package_name)
@@ -532,6 +533,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
                     smoke_test=True,
                     dynamic_refs=dynamic_refs,
                     use_cached_dynamic_refs=args.use_cached_dynamic_refs,
+                    max_edges=getattr(args, "max_edges", DEFAULT_MAX_EDGES),
                 )
                 if not args.json:
                     _write_generated_files(check_result, module_dir)
@@ -544,6 +546,9 @@ def cmd_validate(args: argparse.Namespace) -> int:
             )
             _write_generated_files({"generated_files": files}, module_dir)
     except (BindingsSmokeError, InvertedTreeExportError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except EdgeBudgetExceededError as exc:
         print(str(exc), file=sys.stderr)
         return 1
     except (DynamicRefError, ValueError) as exc:

@@ -71,6 +71,7 @@ _MAX_TRACKED_BUCKETS = 4096
 _PRUNE_TO_BUCKETS = 1024
 _MAX_ANALYSIS_CACHE = 4096
 _MAX_EXACT_UNION_RECTS = 64
+_MAX_REACHED_POINTS = 100_000
 
 _DYNAMIC_REF_FN_NAMES = frozenset({"OFFSET", "INDIRECT", "INDEX"})
 _SAMPLE_FORMULA_MAX_LEN = 140
@@ -495,6 +496,42 @@ def _sheet_unique_cell_count(
             continue
         extra += 1
     return area + extra
+
+
+def _sheet_frontier_cell_count(
+    src_rects: list[_Rect],
+    src_points: set[tuple[int, int]],
+    reached_rects: list[_Rect],
+    reached_points: set[tuple[int, int]],
+    blanks: list[_Rect] | None,
+) -> int:
+    """Return unique cells in `(src_rects U src_points)` intersected with reached nodes, excluding `blanks`."""
+    if not reached_rects and not reached_points:
+        return 0
+
+    inter_rects: list[_Rect] = []
+    if src_rects and reached_rects:
+        for r1a, c1a, r2a, c2a in src_rects:
+            for r1b, c1b, r2b, c2b in reached_rects:
+                if r2a < r1b or r2b < r1a or c2a < c1b or c2b < c1a:
+                    continue
+                inter_rects.append((max(r1a, r1b), max(c1a, c1b), min(r2a, r2b), min(c2a, c2b)))
+
+    inter_pts: set[tuple[int, int]] = set()
+    if src_points:
+        for pt in src_points:
+            if pt in reached_points or any(
+                r1 <= pt[0] <= r2 and c1 <= pt[1] <= c2 for r1, c1, r2, c2 in reached_rects
+            ):
+                inter_pts.add(pt)
+    if src_rects and reached_points:
+        for pt in reached_points:
+            if any(r1 <= pt[0] <= r2 and c1 <= pt[1] <= c2 for r1, c1, r2, c2 in src_rects):
+                inter_pts.add(pt)
+
+    if not inter_rects and not inter_pts:
+        return 0
+    return _sheet_unique_cell_count(inter_rects, inter_pts, blanks)
 
 
 def _formula_pattern_signature(formula: str) -> str:
@@ -1046,14 +1083,38 @@ def estimate_static_edges_from_workbook(
         visited_formulas: set[tuple[str, int, int]] = set()
         scanned_rects: set[tuple[str, int, int, int, int]] = set()
         queue: deque[tuple[str, int, int, int]] = deque()
+        reached_points_by_sheet: dict[str, set[tuple[int, int]]] = {}
+        reached_points_total = 0
+        reached_rects_by_sheet: dict[str, list[_Rect]] = {}
+        reached_rects_seen: set[tuple[str, int, int, int, int]] = set()
 
-        if max_depth > 0:
+        def _record_reached_point(sh: str, pt: tuple[int, int]) -> None:
+            nonlocal reached_points_total
+            if reached_points_total >= _MAX_REACHED_POINTS:
+                return
+            pts_set = reached_points_by_sheet.setdefault(sh, set())
+            if pt not in pts_set:
+                pts_set.add(pt)
+                reached_points_total += 1
+
+        def _record_reached_rect(sh: str, rect: _Rect) -> None:
+            if len(reached_rects_seen) >= _MAX_TRACKED_BUCKETS:
+                return
+            rkey = (sh, rect[0], rect[1], rect[2], rect[3])
+            if rkey not in reached_rects_seen:
+                reached_rects_seen.add(rkey)
+                reached_rects_by_sheet.setdefault(sh, []).append(rect)
+
+        if max_depth >= 0:
             for sh, a1 in target_roots:
                 if sh not in valid_sheets:
                     continue
                 col_s, row_i = fastpyxl.utils.cell.coordinate_from_string(a1)
                 col_i = fastpyxl.utils.cell.column_index_from_string(col_s)
                 row_num = int(row_i)
+                if blank_rects and cell_in_blank_ranges(sh, row_num, col_i, blank_rects):
+                    continue
+                _record_reached_point(sh, (row_num, col_i))
                 idx = _get_index(sh)
                 if (row_num, col_i) not in idx.by_coord:
                     continue
@@ -1072,7 +1133,7 @@ def estimate_static_edges_from_workbook(
 
         while queue:
             sheet, row_num, col_num, depth = queue.popleft()
-            if depth >= max_depth:
+            if depth > max_depth:
                 continue
             formula_str = _get_index(sheet).by_coord[(row_num, col_num)]
             cache_key = (formula_str, sheet)
@@ -1094,7 +1155,24 @@ def estimate_static_edges_from_workbook(
                 )
                 if len(analysis_cache) < _MAX_ANALYSIS_CACHE:
                     analysis_cache[cache_key] = analysis
-            n_edges = analysis.edge_count
+
+            if depth < max_depth:
+                n_edges = analysis.edge_count
+            else:
+                # Frontier formula (`depth == max_depth`): only edges to nodes
+                # materialized at `<= max_depth` survive `rebuild_adjacency()`.
+                n_edges = 0
+                for dep_sh in analysis.rects_by_sheet.keys() | analysis.points_by_sheet.keys():
+                    if dep_sh not in valid_sheets:
+                        continue
+                    n_edges += _sheet_frontier_cell_count(
+                        analysis.rects_by_sheet.get(dep_sh, []),
+                        analysis.points_by_sheet.get(dep_sh, set()),
+                        reached_rects_by_sheet.get(dep_sh, []),
+                        reached_points_by_sheet.get(dep_sh, set()),
+                        blanks_by_sheet.get(dep_sh),
+                    )
+
             estimated_edges += n_edges
             scanned_formulas += 1
             if acc is not None and n_edges > 0:
@@ -1114,7 +1192,7 @@ def estimate_static_edges_from_workbook(
             if max_edges is not None and estimated_edges > max_edges:
                 exceeded = True
                 has_more = bool(queue)
-                if not has_more and depth + 1 < max_depth:
+                if not has_more and depth < max_depth:
                     for dep_sh, pts in analysis.points_by_sheet.items():
                         if dep_sh not in valid_sheets:
                             continue
@@ -1144,14 +1222,20 @@ def estimate_static_edges_from_workbook(
                 break
 
             next_depth = depth + 1
-            if next_depth >= max_depth:
+            if next_depth > max_depth:
                 continue
 
             for dep_sh, pts in analysis.points_by_sheet.items():
                 if dep_sh not in valid_sheets:
                     continue
+                dep_blanks = blanks_by_sheet.get(dep_sh)
                 dep_idx = _get_index(dep_sh)
                 for r, c in pts:
+                    if dep_blanks and any(
+                        br1 <= r <= br2 and bc1 <= c <= bc2 for br1, bc1, br2, bc2 in dep_blanks
+                    ):
+                        continue
+                    _record_reached_point(dep_sh, (r, c))
                     if (r, c) not in dep_idx.by_coord:
                         continue
                     coord = (dep_sh, r, c)
@@ -1164,6 +1248,7 @@ def estimate_static_edges_from_workbook(
                     continue
                 dep_idx = _get_index(dep_sh)
                 for r1, c1, r2, c2 in rects:
+                    _record_reached_rect(dep_sh, (r1, c1, r2, c2))
                     rkey = (dep_sh, r1, c1, r2, c2)
                     if rkey in scanned_rects:
                         continue

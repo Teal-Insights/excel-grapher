@@ -309,6 +309,7 @@ def run_binding_checks(
     smoke_test: bool = True,
     dynamic_refs: DynamicRefConfig | None = None,
     use_cached_dynamic_refs: bool = True,
+    max_edges: int | None = DEFAULT_MAX_EDGES,
 ) -> BindingsCheckResult:
     """Validate bindings, optionally smoke-test generated public functions."""
     result = validate_bindings_workbook(
@@ -316,6 +317,7 @@ def run_binding_checks(
         bindings_path,
         dynamic_refs=dynamic_refs,
         use_cached_dynamic_refs=use_cached_dynamic_refs,
+        max_edges=max_edges,
     )
     report = result["report"]
     if not report["ok"]:
