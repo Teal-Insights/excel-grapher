@@ -211,21 +211,24 @@ def npv_cells(rate: CellValue, *values: CellValue) -> float | XlError:
 
     Cash flows follow `SUM` argument semantics: text, booleans and blanks inside
     references are skipped (they do not occupy a period); direct arguments coerce.
+    Ranges with no numeric cells evaluate to `0.0`; omitting cash-flow arguments
+    entirely returns `#VALUE!`.
     """
     r = to_number(rate)
     if isinstance(r, XlError):
         return r
+    if not values:
+        return XlError.VALUE
     if r == -1:
+        for n in _iter_aggregate_numbers(*values):
+            if isinstance(n, XlError):
+                return n
         return XlError.DIV
     result = 0.0
-    count = 0
-    for n in _iter_aggregate_numbers(*values):
+    for period, n in enumerate(_iter_aggregate_numbers(*values), start=1):
         if isinstance(n, XlError):
             return n
-        count += 1
-        result += n / ((1 + r) ** count)
-    if count == 0:
-        return XlError.VALUE
+        result += n / ((1 + r) ** period)
     return result
 
 
