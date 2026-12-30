@@ -596,6 +596,27 @@ def mask_string_literals(formula: str) -> str:
     return mask_spans(formula, string_literal_spans(formula))
 
 
+def _has_unquoted_open_paren(text: str) -> bool:
+    """Return True when `text` contains `(` outside single- or double-quoted spans."""
+    quote: str | None = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            if ch == quote:
+                if i + 1 < n and text[i + 1] == quote:
+                    i += 2
+                    continue
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == "(":
+            return True
+        i += 1
+    return False
+
+
 def ref_only_function_spans(formula: str) -> list[tuple[int, int]]:
     """Return spans of address/shape-only `ROW`/`COLUMN`/`ROWS`/`COLUMNS` calls.
 
@@ -610,7 +631,7 @@ def ref_only_function_spans(formula: str) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
     for _fn, inner, span in _find_function_calls_with_spans(formula, ref_only_function_names()):
         # Nested calls may evaluate values (e.g. INDEX row selector); keep them.
-        if "(" in inner:
+        if _has_unquoted_open_paren(inner):
             continue
         spans.append(span)
     return spans

@@ -16,6 +16,7 @@ from fastpyxl.worksheet.worksheet import Worksheet
 
 from excel_grapher.core.address_keys import (
     CellKey,
+    RangeKey,
     format_range_key,
     normalize_key,
     parse_address,
@@ -50,7 +51,22 @@ from excel_grapher.core.formula_ast import (
 )
 from excel_grapher.core.formula_normalization import DEFINED_NAME_TOKEN_RE
 from excel_grapher.core.formula_shape import fingerprint_formula_shape
+from excel_grapher.core.types import ExcelRange
 
+from .ast_precedents import (
+    DIRECT_REF_PROVENANCE,
+    STATIC_RANGE_PROVENANCE,
+    DynamicCallTemplate,
+    ShapePrecedentTemplate,
+    _col_letter,
+    _format_canonical_cell,
+    choose_branch_guard,
+    collect_direct_ref_spans,
+    compile_shape_precedents,
+    instantiate_relative_guard,
+    instantiate_shape_precedents,
+    is_integer_valued_guard_expr,
+)
 from .blank_ranges import (
     address_in_blank_ranges,
     cell_in_blank_ranges,
@@ -79,6 +95,8 @@ from .dynamic_refs import (
 from .edge_budget import (
     DEFAULT_MAX_EDGES,
     EdgeBudgetExceededError,
+    _clip_rects_against_blanks,
+    _rects_union_area,
     build_streaming_budget_report,
     estimate_static_edges_from_workbook,
     validate_max_edges,
@@ -95,7 +113,6 @@ from .guard import (
     instantiate_element_guard,
     or_guard,
 )
-from .guard import CellRef as GuardCellRef
 from .lookup_index import LookupIndexContext, LookupIndexResolver
 from .node import Node
 from .parser import (
@@ -407,18 +424,7 @@ def _sequential_default_guard(negations: list[GuardExpr]) -> GuardExpr:
 
 def _is_integer_valued(expr: GuardExpr, cell_type_env: CellTypeEnv | None) -> bool:
     """Return whether `expr` provably holds only (non-bool) integers."""
-    if isinstance(expr, Literal):
-        return isinstance(expr.value, int) and not isinstance(expr.value, bool)
-    if not isinstance(expr, GuardCellRef) or cell_type_env is None:
-        return False
-    cell_type = cell_type_env.get(normalize_cell_type_env_key(str(expr.key)))
-    if cell_type is None or cell_type.real_interval is not None:
-        return False
-    if cell_type.enum is not None and not all(
-        isinstance(v, int) and not isinstance(v, bool) for v in cell_type.enum.values
-    ):
-        return False
-    return cell_type.interval is not None or cell_type.enum is not None
+    return is_integer_valued_guard_expr(expr, cell_type_env)
 
 
 def _choose_branch_guard(
@@ -429,14 +435,7 @@ def _choose_branch_guard(
     A provably integer index keeps the exact `index = i` form; otherwise the
     truncation window `index >= i AND index < i+1` stays sound for fractions.
     """
-    if _is_integer_valued(index_expr, cell_type_env):
-        return Compare(left=index_expr, op="=", right=Literal(i))
-    return And(
-        (
-            Compare(left=index_expr, op=">=", right=Literal(i)),
-            Compare(left=index_expr, op="<", right=Literal(i + 1)),
-        )
-    )
+    return choose_branch_guard(index_expr, i, cell_type_env)
 
 
 def _span_contains(outer: tuple[int, int], inner: tuple[int, int]) -> bool:
@@ -1149,6 +1148,7 @@ def create_dependency_graph(
         *,
         array_formula: bool = False,
         formula_ast: AstNode | None = None,
+        force_accumulate_prov: bool = False,
     ) -> tuple[list[tuple[str, str, GuardExpr | None]], dict[str, EdgeProvenance] | None]:
         if not formula.startswith("="):
             return [], {} if capture_dependency_provenance else None
@@ -1159,6 +1159,7 @@ def create_dependency_graph(
                 current_a1,
                 array_formula=array_formula,
                 formula_ast=formula_ast,
+                force_accumulate_prov=force_accumulate_prov,
             )
         except DynamicRefError:
             raise
@@ -1172,10 +1173,11 @@ def create_dependency_graph(
         *,
         array_formula: bool = False,
         formula_ast: AstNode | None = None,
+        force_accumulate_prov: bool = False,
     ) -> tuple[list[tuple[str, str, GuardExpr | None]], dict[str, EdgeProvenance] | None]:
         prov_acc: dict[str, EdgeProvenance] = {}
-        accumulate_extract_prov = capture_dependency_provenance and _top_level_conditional_formula(
-            formula
+        accumulate_extract_prov = capture_dependency_provenance and (
+            force_accumulate_prov or _top_level_conditional_formula(formula)
         )
 
         def _note_prov(
@@ -1975,6 +1977,8 @@ def create_dependency_graph(
         return guarded, prov_acc
 
     visited: set[str] = set()
+    enqueued: set[str] = set()
+    visited_ranges: set[RangeKey] = set()
     q: deque[tuple[str, str, int]] = deque()
     wb_sheetname_set = set(wb_formulas.sheetnames)
     target_roots: list[tuple[str, str]] = (
@@ -1992,21 +1996,152 @@ def create_dependency_graph(
     materialized_or_queued: set[str] = set()
     if materialize_edges:
         for sh, a1 in target_roots:
-            q.append((sh, a1, 0))
+            root_key = format_key(sh, a1)
+            if root_key not in enqueued:
+                enqueued.add(root_key)
+                q.append((sh, a1, 0))
             if max_depth >= 0 and sh in wb_sheetname_set:
                 if blank_rects:
                     t_col_s, t_row_i = fastpyxl.utils.cell.coordinate_from_string(a1)
                     t_col_i = fastpyxl.utils.cell.column_index_from_string(t_col_s)
                     if cell_in_blank_ranges(sh, int(t_row_i), t_col_i, blank_rects):
                         continue
-                materialized_or_queued.add(format_key(sh, a1))
+                materialized_or_queued.add(root_key)
+
+    blank_rects_by_sheet: dict[str, list[tuple[int, int, int, int]]] = {}
+    if blank_rects:
+        for br_sheet, br_r1, br_c1, br_r2, br_c2 in blank_rects:
+            blank_rects_by_sheet.setdefault(br_sheet, []).append((br_r1, br_c1, br_r2, br_c2))
+
+    def _enqueue_cell(dep_sheet: str, dep_a1: str, dep_key: str, next_depth: int) -> None:
+        if next_depth > max_depth or dep_key in enqueued:
+            return
+        if dep_sheet not in wb_sheetname_set:
+            return
+        enqueued.add(dep_key)
+        materialized_or_queued.add(dep_key)
+        q.append((dep_sheet, dep_a1, next_depth))
+
+    def _enqueue_range(rk: RangeKey, rect: ExcelRange, next_depth: int) -> None:
+        if rk in visited_ranges:
+            return
+        visited_ranges.add(rk)
+        if next_depth > max_depth or rect.sheet not in wb_sheetname_set:
+            return
+        rect_sheet = rect.sheet
+        for rr in range(rect.start_row, rect.end_row + 1):
+            for cc in range(rect.start_col, rect.end_col + 1):
+                if blank_rects and cell_in_blank_ranges(rect_sheet, rr, cc, blank_rects):
+                    continue
+                member_key = _format_canonical_cell(rect_sheet, rr, cc)
+                if member_key not in enqueued:
+                    enqueued.add(member_key)
+                    materialized_or_queued.add(member_key)
+                    q.append((rect_sheet, f"{_col_letter(cc)}{rr}", next_depth))
+
+    def _range_frontier_members(rect: ExcelRange) -> set[str]:
+        """Return cells of `rect` already in `materialized_or_queued` (for `depth >= max_depth`)."""
+        found: set[str] = set()
+        rect_sheet = rect.sheet
+        area = (rect.end_row - rect.start_row + 1) * (rect.end_col - rect.start_col + 1)
+        if len(materialized_or_queued) < area:
+            for cand in materialized_or_queued:
+                c_sheet, c_a1 = parse_address(cand)
+                if c_sheet != rect_sheet:
+                    continue
+                c_col_s, c_row = fastpyxl.utils.cell.coordinate_from_string(c_a1)
+                c_row_i = int(c_row)
+                if not (rect.start_row <= c_row_i <= rect.end_row):
+                    continue
+                c_col_i = fastpyxl.utils.cell.column_index_from_string(c_col_s)
+                if rect.start_col <= c_col_i <= rect.end_col:
+                    found.add(cand)
+        else:
+            for rr in range(rect.start_row, rect.end_row + 1):
+                for cc in range(rect.start_col, rect.end_col + 1):
+                    mk = _format_canonical_cell(rect_sheet, rr, cc)
+                    if mk in materialized_or_queued:
+                        found.add(mk)
+        return found
+
+    def _direct_survives(dep_sheet: str, dep_a1: str, dep_key: str, *, at_frontier: bool) -> bool:
+        if dep_sheet not in wb_sheetname_set:
+            return False
+        if blank_rects:
+            d_col_s, d_row_i = fastpyxl.utils.cell.coordinate_from_string(dep_a1)
+            d_col_i = fastpyxl.utils.cell.column_index_from_string(d_col_s)
+            if cell_in_blank_ranges(dep_sheet, int(d_row_i), d_col_i, blank_rects):
+                return False
+        return not (at_frontier and dep_key not in materialized_or_queued)
+
+    def _count_surviving_logical_edges(
+        surviving_direct_keys: list[str],
+        surviving_ranges: list[tuple[RangeKey, ExcelRange]],
+        *,
+        at_frontier: bool,
+    ) -> int:
+        """Count unique surviving logical cell edges without expanding ranges below `max_depth`."""
+        if not surviving_ranges:
+            return len(set(surviving_direct_keys))
+        if at_frontier:
+            cells: set[str] = set(surviving_direct_keys)
+            for _rk, rect in surviving_ranges:
+                cells.update(_range_frontier_members(rect))
+            return len(cells)
+        rects_by_sheet: dict[str, list[tuple[int, int, int, int]]] = {}
+        for _rk, rect in surviving_ranges:
+            rects_by_sheet.setdefault(rect.sheet, []).append(
+                (rect.start_row, rect.start_col, rect.end_row, rect.end_col)
+            )
+        direct_other_sheets: set[str] = set()
+        for dk in surviving_direct_keys:
+            d_sheet, d_a1 = parse_address(dk)
+            if d_sheet in rects_by_sheet:
+                d_col_s, d_row = fastpyxl.utils.cell.coordinate_from_string(d_a1)
+                d_col_i = fastpyxl.utils.cell.column_index_from_string(d_col_s)
+                d_row_i = int(d_row)
+                rects_by_sheet[d_sheet].append((d_row_i, d_col_i, d_row_i, d_col_i))
+            else:
+                direct_other_sheets.add(dk)
+        total = len(direct_other_sheets)
+        for sh, s_rects in rects_by_sheet.items():
+            area = _rects_union_area(s_rects)
+            sh_blanks = blank_rects_by_sheet.get(sh)
+            if sh_blanks:
+                clipped = _clip_rects_against_blanks(s_rects, sh_blanks)
+                if clipped:
+                    area -= _rects_union_area(clipped)
+            total += area
+        return total
+
+    def _active_dynamic_calls(tpl: ShapePrecedentTemplate) -> tuple[DynamicCallTemplate, ...]:
+        if not tpl.dynamic_calls:
+            return ()
+        active: list[DynamicCallTemplate] = []
+        for dyn in tpl.dynamic_calls:
+            if (
+                dyn.kind in ("offset", "indirect")
+                or (dyn.kind == "index_dynamic" and not use_cached_dynamic_refs)
+                or (
+                    dyn.kind == "index_literal"
+                    and dynamic_refs is not None
+                    and not use_cached_dynamic_refs
+                )
+            ):
+                active.append(dyn)
+        return tuple(active)
 
     _bfs_t0 = time.perf_counter()
     _bfs_count = 0
     _bfs_next_log = 5000
     _edges_added = 0
+    node_edge_counts: dict[str, int] = {}
     formula_ast_intern: dict[AstNode, AstNode] = {}
     ast_has_deps_cache: dict[AstNode, bool] = {}
+    _shape_tpl_cache: dict[tuple[int, str, bool], ShapePrecedentTemplate] = {}
+    choose_env = dynamic_refs.cell_type_env if dynamic_refs is not None else None
+    include_literal_index_as_static = not (dynamic_refs is not None and not use_cached_dynamic_refs)
+    range_prov_singleton = STATIC_RANGE_PROVENANCE if capture_dependency_provenance else None
 
     def _build_node_from_cell(
         sheet: str,
@@ -2053,13 +2188,14 @@ def create_dependency_graph(
             )
             if formula_ast is not None:
                 formula_ast = intern_formula_ast(formula_ast, formula_ast_intern)
-                if need_extraction_formula:
+                if materialize_edges:
                     ref_walk.store_cell_ast(key, formula_ast)
-                    extraction_formula = render_formula(
-                        formula_ast,
-                        anchor=CellKey(key),
-                        style=FormulaStyle.A1_ABSOLUTE,
-                    )
+                    if need_extraction_formula:
+                        extraction_formula = render_formula(
+                            formula_ast,
+                            anchor=CellKey(key),
+                            style=FormulaStyle.A1_ABSOLUTE,
+                        )
                 else:
                     has_deps = ast_has_deps_cache.get(formula_ast)
                     if has_deps is None:
@@ -2205,6 +2341,57 @@ def create_dependency_graph(
                     )
                     raise EdgeBudgetExceededError(precheck)
 
+            def _check_streaming_budget(
+                cell_key: str,
+                cell_sheet: str,
+                cell_a1: str,
+                cell_formula_str: str,
+                cell_formula_ast: AstNode | None,
+                n_logical: int,
+            ) -> None:
+                nonlocal _edges_added
+                if max_edges is None:
+                    return
+                next_edges = _edges_added + n_logical
+                if next_edges > max_edges:
+                    report = build_streaming_budget_report(
+                        graph=graph,
+                        overflow_sheet=cell_sheet,
+                        overflow_a1=cell_a1,
+                        overflow_formula=cell_formula_str,
+                        overflow_edge_count=n_logical,
+                        total_edges=next_edges,
+                        max_edges=max_edges,
+                        queued_cells=len(q),
+                        normalizer=normalizer,
+                        named_ranges=named_ranges,
+                        named_range_ranges=named_range_ranges,
+                        sheet_bounds=sheet_bounds,
+                        ensure_sheet_bounds=_ensure_sheet_bounds,
+                        expand_ranges=expand_ranges,
+                        max_range_cells=max_range_cells,
+                        overflow_formula_ast=cell_formula_ast,
+                        node_edge_counts=node_edge_counts,
+                    )
+                    _emit_trace(
+                        DynamicRefTraceEvent(
+                            kind="edge-budget-exceeded",
+                            name="create_dependency_graph",
+                            elapsed_s=time.perf_counter() - _bfs_t0,
+                            detail={
+                                "phase": "build",
+                                "estimated_edges": next_edges,
+                                "max_edges": max_edges,
+                                "scanned_formulas": report.scanned_formulas,
+                                "queued": len(q),
+                            },
+                        )
+                    )
+                    raise EdgeBudgetExceededError(report)
+                _edges_added = next_edges
+                if n_logical > 0:
+                    node_edge_counts[cell_key] = n_logical
+
             while q:
                 sheet, a1, depth = q.popleft()
                 key = format_key(sheet, a1)
@@ -2236,152 +2423,370 @@ def create_dependency_graph(
                 if depth > max_depth:
                     continue
 
-                if blank_rects:
-                    col_str, row_i = fastpyxl.utils.cell.coordinate_from_string(a1)
-                    col_idx = fastpyxl.utils.cell.column_index_from_string(col_str)
-                    if cell_in_blank_ranges(sheet, int(row_i), col_idx, blank_rects):
-                        continue
+                col, row = fastpyxl.utils.cell.coordinate_from_string(a1)
+                row_int = int(row)
+                col_idx = fastpyxl.utils.cell.column_index_from_string(col)
+                if blank_rects and cell_in_blank_ranges(sheet, row_int, col_idx, blank_rects):
+                    continue
 
                 ws_f = _get_ws_f(sheet)
                 cell = ws_f[a1]
-                col, row = fastpyxl.utils.cell.coordinate_from_string(a1)
-                node, is_formula, is_array_formula, extraction_formula, formula_ast, formula_str = (
-                    _build_node_from_cell(
-                        sheet,
-                        col,
-                        int(row),
-                        key,
-                        cell,
-                        need_extraction_formula=True,
-                    )
+                (
+                    node,
+                    is_formula,
+                    is_array_formula,
+                    extraction_formula,
+                    formula_ast,
+                    formula_str,
+                ) = _build_node_from_cell(
+                    sheet,
+                    col,
+                    row_int,
+                    key,
+                    cell,
+                    need_extraction_formula=False,
                 )
                 graph.add_node(node)
 
                 if not is_formula:
                     continue
-                assert extraction_formula is not None
                 assert formula_str is not None
 
-                # Run extraction first so that the constraint-based dynamic-ref expansion
-                # (_dyn_cache) is populated before provenance collection reads from it.
-                # Both extraction and provenance use the AST-rendered dialect (or the
-                # regex fallback when the cell is unparseable).
-                deps_and_guards, extract_prov = extract_deps_with_guards(
-                    extraction_formula,
-                    sheet,
-                    a1,
-                    array_formula=is_array_formula,
-                    formula_ast=formula_ast,
-                )
+                shape_tpl: ShapePrecedentTemplate | None = None
+                if formula_ast is not None:
+                    tkey = (id(formula_ast), sheet, is_array_formula)
+                    shape_tpl = _shape_tpl_cache.get(tkey)
+                    if shape_tpl is None:
+                        shape_tpl = compile_shape_precedents(
+                            formula_ast,
+                            is_array_formula=is_array_formula,
+                        )
+                        _shape_tpl_cache[tkey] = shape_tpl
 
-                # Only dependencies whose target cell will be materialized as a node
-                # survive `rebuild_adjacency()` (excluding unknown sheets, `blank_ranges`,
-                # and depth `max_depth + 1` cells not already materialized/queued).
-                if depth < max_depth and not blank_rects:
-                    surviving_deps = [
-                        (dep_sheet, dep_a1, guard, format_key(dep_sheet, dep_a1))
-                        for dep_sheet, dep_a1, guard in deps_and_guards
-                        if dep_sheet in wb_sheetname_set
-                    ]
-                else:
-                    surviving_deps = []
-                    for dep_sheet, dep_a1, guard in deps_and_guards:
-                        if dep_sheet not in wb_sheetname_set:
-                            continue
-                        if blank_rects:
-                            d_col_s, d_row_i = fastpyxl.utils.cell.coordinate_from_string(dep_a1)
-                            d_col_i = fastpyxl.utils.cell.column_index_from_string(d_col_s)
-                            if cell_in_blank_ranges(dep_sheet, int(d_row_i), d_col_i, blank_rects):
-                                continue
-                        dep_key = format_key(dep_sheet, dep_a1)
-                        if depth >= max_depth and dep_key not in materialized_or_queued:
-                            continue
-                        surviving_deps.append((dep_sheet, dep_a1, guard, dep_key))
+                next_depth = depth + 1
+                at_frontier = depth >= max_depth
+                has_any_dep = False
 
-                if max_edges is not None:
-                    next_edges = _edges_added + len(surviving_deps)
-                    if next_edges > max_edges:
-                        report = build_streaming_budget_report(
-                            graph=graph,
-                            overflow_sheet=sheet,
-                            overflow_a1=a1,
-                            overflow_formula=formula_str,
-                            overflow_edge_count=len(surviving_deps),
-                            total_edges=next_edges,
-                            max_edges=max_edges,
-                            queued_cells=len(q),
-                            normalizer=normalizer,
-                            named_ranges=named_ranges,
-                            named_range_ranges=named_range_ranges,
-                            sheet_bounds=sheet_bounds,
-                            ensure_sheet_bounds=_ensure_sheet_bounds,
+                if shape_tpl is not None and not shape_tpl.has_array_if_guards:
+                    active_dyns = _active_dynamic_calls(shape_tpl)
+                    try:
+                        inst = instantiate_shape_precedents(
+                            shape_tpl,
+                            host_row=row_int,
+                            host_col=col_idx,
+                            host_sheet=sheet,
                             expand_ranges=expand_ranges,
                             max_range_cells=max_range_cells,
-                            overflow_formula_ast=formula_ast,
+                            sheet_bounds=sheet_bounds,
+                            ensure_sheet_bounds=_ensure_sheet_bounds,
+                            cell_type_env=choose_env,
+                            include_literal_index_as_static=include_literal_index_as_static,
+                            include_dynamic_index_as_static=use_cached_dynamic_refs,
+                            sheet_order=sheet_order,
+                            lookup_index_resolver=lookup_index_resolver,
                         )
-                        _emit_trace(
-                            DynamicRefTraceEvent(
-                                kind="edge-budget-exceeded",
-                                name="create_dependency_graph",
-                                elapsed_s=time.perf_counter() - _bfs_t0,
-                                detail={
-                                    "phase": "build",
-                                    "estimated_edges": next_edges,
-                                    "max_edges": max_edges,
-                                    "scanned_formulas": report.scanned_formulas,
-                                    "queued": len(q),
-                                },
-                            )
-                        )
-                        raise EdgeBudgetExceededError(report)
-                    _edges_added = next_edges
+                    except ValueError as exc:
+                        raise ValueError(f"{sheet}!{a1}: {exc}") from exc
 
-                prov_map: dict[str, EdgeProvenance] | None = None
-                if capture_dependency_provenance and surviving_deps:
-                    provenance_cache_key = _dynamic_ref_cache_key(extraction_formula, sheet, a1)
-                    prov_map = _provenance_cache.get(provenance_cache_key)
-                    if prov_map is None:
-                        if _top_level_conditional_formula(extraction_formula):
-                            prov_map = extract_prov if extract_prov is not None else {}
+                    direct_keys = (
+                        sort_node_keys(inst.direct_edges, sheet_order=sheet_order)
+                        if len(inst.direct_edges) > 1
+                        else list(inst.direct_edges)
+                    )
+                    surviving_static_direct: list[
+                        tuple[str, str, str, GuardExpr | None, DependencyCause]
+                    ] = []
+                    for dep_key in direct_keys:
+                        guard, cause = inst.direct_edges[CellKey(dep_key)]
+                        has_any_dep = True
+                        dep_sheet, dep_a1 = parse_address(dep_key)
+                        if _direct_survives(dep_sheet, dep_a1, dep_key, at_frontier=at_frontier):
+                            surviving_static_direct.append(
+                                (dep_sheet, dep_a1, dep_key, guard, cause)
+                            )
+
+                    range_keys_ordered = (
+                        [
+                            RangeKey(rk_s)
+                            for rk_s in sort_node_keys(inst.range_edges, sheet_order=sheet_order)
+                        ]
+                        if len(inst.range_edges) > 1
+                        else list(inst.range_edges)
+                    )
+                    surviving_ranges: list[tuple[RangeKey, ExcelRange, GuardExpr | None]] = []
+                    for rk in range_keys_ordered:
+                        guard, rect = inst.range_edges[rk]
+                        has_any_dep = True
+                        if rect.sheet not in wb_sheetname_set:
+                            continue
+                        if at_frontier and not _range_frontier_members(rect):
+                            continue
+                        if blank_rects and rect.sheet in blank_rects_by_sheet:
+                            r_tuple = (rect.start_row, rect.start_col, rect.end_row, rect.end_col)
+                            area = (rect.end_row - rect.start_row + 1) * (
+                                rect.end_col - rect.start_col + 1
+                            )
+                            clipped = _clip_rects_against_blanks(
+                                [r_tuple], blank_rects_by_sheet[rect.sheet]
+                            )
+                            if clipped and _rects_union_area(clipped) >= area:
+                                continue
+                        surviving_ranges.append((rk, rect, guard))
+
+                    dyn_emits: list[
+                        tuple[str, str, str, GuardExpr | None, EdgeProvenance | None]
+                    ] = []
+                    if active_dyns:
+                        # When dynamic_refs is None and multiple dynamic calls exist without
+                        # guards, run them in one expression so DynamicRefError reports all
+                        # unresolved function names together.
+                        if (
+                            dynamic_refs is None
+                            and not use_cached_dynamic_refs
+                            and len(active_dyns) > 1
+                            and all(d.guard is None for d in active_dyns)
+                        ):
+                            combined_expr = "=" + "+".join(
+                                render_formula(
+                                    d.call,
+                                    anchor=CellKey(key),
+                                    style=FormulaStyle.A1_ABSOLUTE,
+                                )[1:]
+                                for d in active_dyns
+                            )
+                            dyn_deps, dyn_prov = extract_deps_with_guards(
+                                combined_expr,
+                                sheet,
+                                a1,
+                                array_formula=False,
+                                formula_ast=None,
+                                force_accumulate_prov=capture_dependency_provenance,
+                            )
+                            for dep_sheet, dep_a1, inner_g in dyn_deps:
+                                has_any_dep = True
+                                dep_key = format_key(dep_sheet, dep_a1)
+                                if not _direct_survives(
+                                    dep_sheet, dep_a1, dep_key, at_frontier=at_frontier
+                                ):
+                                    continue
+                                p = (
+                                    (
+                                        dyn_prov.get(dep_key, EdgeProvenance.empty())
+                                        if dyn_prov is not None
+                                        else EdgeProvenance.empty()
+                                    )
+                                    if capture_dependency_provenance
+                                    else None
+                                )
+                                dyn_emits.append((dep_sheet, dep_a1, dep_key, inner_g, p))
                         else:
-                            prov_map = collect_provenance_for_formula(
-                                extraction_formula,
-                                normalized_formula=extraction_formula,
-                                current_sheet=sheet,
-                                current_a1=a1,
-                                named_ranges=named_ranges,
-                                named_range_ranges=named_range_ranges,
-                                normalizer=normalizer,
-                                defined_names=defined_names,
-                                expand_ranges=expand_ranges,
-                                max_range_cells=max_range_cells,
-                                use_cached_dynamic_refs=use_cached_dynamic_refs,
-                                dynamic_refs=dynamic_refs,
-                                wb_formulas=wb_formulas,
-                                resolve_cached_value=resolve_cached_value,
-                                dynamic_expansion_cache=_dyn_cache,
-                                type_analysis_cache=type_analysis_cache,
-                                workbook_sha256=_wb_sha256,
-                                ref_walk=ref_walk,
-                                sheet_bounds=sheet_bounds,
-                                blank_rects=blank_rects,
-                                lookup_index_resolver=lookup_index_resolver,
+                            for dyn in active_dyns:
+                                call_formula = render_formula(
+                                    dyn.call,
+                                    anchor=CellKey(key),
+                                    style=FormulaStyle.A1_ABSOLUTE,
+                                )
+                                dyn_guard = instantiate_relative_guard(
+                                    dyn.guard,
+                                    host_row=row_int,
+                                    host_col=col_idx,
+                                    cell_type_env=choose_env,
+                                )
+                                dyn_deps, dyn_prov = extract_deps_with_guards(
+                                    call_formula,
+                                    sheet,
+                                    a1,
+                                    array_formula=False,
+                                    formula_ast=dyn.call,
+                                    force_accumulate_prov=capture_dependency_provenance,
+                                )
+                                for dep_sheet, dep_a1, inner_g in dyn_deps:
+                                    has_any_dep = True
+                                    dep_key = format_key(dep_sheet, dep_a1)
+                                    if not _direct_survives(
+                                        dep_sheet, dep_a1, dep_key, at_frontier=at_frontier
+                                    ):
+                                        continue
+                                    edge_g = _conjoin_guards(dyn_guard, inner_g)
+                                    p = (
+                                        (
+                                            dyn_prov.get(dep_key, EdgeProvenance.empty())
+                                            if dyn_prov is not None
+                                            else EdgeProvenance.empty()
+                                        )
+                                        if capture_dependency_provenance
+                                        else None
+                                    )
+                                    dyn_emits.append((dep_sheet, dep_a1, dep_key, edge_g, p))
+
+                    if max_edges is not None:
+                        all_direct_keys = [dk for _sh, _a1, dk, _g, _c in surviving_static_direct]
+                        if dyn_emits:
+                            all_direct_keys.extend(dk for _sh, _a1, dk, _g, _p in dyn_emits)
+                        n_logical = _count_surviving_logical_edges(
+                            all_direct_keys,
+                            [(rk, rect) for rk, rect, _g in surviving_ranges],
+                            at_frontier=at_frontier,
+                        )
+                        _check_streaming_budget(key, sheet, a1, formula_str, formula_ast, n_logical)
+
+                    direct_spans: dict[str, tuple[tuple[int, int], ...]] | None = None
+                    if (
+                        capture_dependency_provenance
+                        and not shape_tpl.is_top_level_conditional
+                        and surviving_static_direct
+                        and any(
+                            cause & DependencyCause.direct_ref
+                            for _sh, _a1, _dk, _g, cause in surviving_static_direct
+                        )
+                    ):
+                        assert formula_ast is not None
+                        rendered = render_formula(
+                            formula_ast,
+                            anchor=CellKey(key),
+                            style=FormulaStyle.A1_ABSOLUTE,
+                        )
+                        mask_dyn_fns: frozenset[str] | None = None
+                        if active_dyns:
+                            mask_dyn_fns = frozenset(
+                                "OFFSET"
+                                if d.kind == "offset"
+                                else ("INDIRECT" if d.kind == "indirect" else "INDEX")
+                                for d in active_dyns
                             )
-                        _provenance_cache[provenance_cache_key] = prov_map
+                        direct_spans = collect_direct_ref_spans(
+                            rendered,
+                            template=shape_tpl,
+                            current_sheet=sheet,
+                            expand_ranges=expand_ranges,
+                            sheet_bounds=sheet_bounds,
+                            ensure_sheet_bounds=_ensure_sheet_bounds,
+                            mask_dynamic_fns=mask_dyn_fns,
+                        )
 
-                for dep_sheet, dep_a1, guard, dep_key in surviving_deps:
-                    if prov_map is not None:
-                        p = prov_map.get(dep_key)
-                        if p is None:
-                            p = EdgeProvenance.empty()
-                        graph._add_edge_normalized(key, dep_key, guard=guard, provenance=p)
+                    for dep_sheet, dep_a1, dep_key, guard, cause in surviving_static_direct:
+                        if capture_dependency_provenance:
+                            if shape_tpl.is_top_level_conditional or not (
+                                cause & DependencyCause.direct_ref
+                            ):
+                                if cause == DependencyCause.direct_ref:
+                                    prov = DIRECT_REF_PROVENANCE
+                                elif cause == DependencyCause.static_range:
+                                    prov = STATIC_RANGE_PROVENANCE
+                                else:
+                                    prov = EdgeProvenance(causes=cause)
+                            else:
+                                spans = (
+                                    direct_spans.get(dep_key, ())
+                                    if direct_spans is not None
+                                    else ()
+                                )
+                                if cause == DependencyCause.direct_ref and not spans:
+                                    prov = DIRECT_REF_PROVENANCE
+                                else:
+                                    prov = EdgeProvenance(
+                                        causes=cause, direct_sites_normalized=spans
+                                    )
+                            graph._add_edge_normalized(key, dep_key, guard=guard, provenance=prov)
+                        else:
+                            graph._add_edge_normalized(key, dep_key, guard=guard)
+                        _enqueue_cell(dep_sheet, dep_a1, dep_key, next_depth)
+
+                    for rk, rect, guard in surviving_ranges:
+                        graph._add_range_edge_normalized(
+                            key, rk, guard=guard, provenance=range_prov_singleton
+                        )
+                        _enqueue_range(rk, rect, next_depth)
+
+                    for dep_sheet, dep_a1, dep_key, edge_g, p in dyn_emits:
+                        if p is not None:
+                            graph._add_edge_normalized(key, dep_key, guard=edge_g, provenance=p)
+                        else:
+                            graph._add_edge_normalized(key, dep_key, guard=edge_g)
+                        _enqueue_cell(dep_sheet, dep_a1, dep_key, next_depth)
+                else:
+                    # Fallback path: unparseable formulas (`formula_ast is None`),
+                    # unsupported defined names, and array-context `IF` per-element guards.
+                    if extraction_formula is None:
+                        assert formula_ast is not None
+                        extraction_formula = render_formula(
+                            formula_ast,
+                            anchor=CellKey(key),
+                            style=FormulaStyle.A1_ABSOLUTE,
+                        )
+                    deps_and_guards, extract_prov = extract_deps_with_guards(
+                        extraction_formula,
+                        sheet,
+                        a1,
+                        array_formula=is_array_formula,
+                        formula_ast=formula_ast,
+                    )
+                    if deps_and_guards:
+                        has_any_dep = True
+
+                    if depth < max_depth and not blank_rects:
+                        surviving_deps = [
+                            (dep_sheet, dep_a1, guard, format_key(dep_sheet, dep_a1))
+                            for dep_sheet, dep_a1, guard in deps_and_guards
+                            if dep_sheet in wb_sheetname_set
+                        ]
                     else:
-                        graph._add_edge_normalized(key, dep_key, guard=guard)
-                    if depth < max_depth and dep_key not in visited:
-                        materialized_or_queued.add(dep_key)
-                        q.append((dep_sheet, dep_a1, depth + 1))
+                        surviving_deps = []
+                        for dep_sheet, dep_a1, guard in deps_and_guards:
+                            dep_key = format_key(dep_sheet, dep_a1)
+                            if _direct_survives(
+                                dep_sheet, dep_a1, dep_key, at_frontier=at_frontier
+                            ):
+                                surviving_deps.append((dep_sheet, dep_a1, guard, dep_key))
 
-                if not deps_and_guards and not graph._has_dependencies_normalized(key):
+                    _check_streaming_budget(
+                        key, sheet, a1, formula_str, formula_ast, len(surviving_deps)
+                    )
+
+                    prov_map: dict[str, EdgeProvenance] | None = None
+                    if capture_dependency_provenance and surviving_deps:
+                        provenance_cache_key = _dynamic_ref_cache_key(extraction_formula, sheet, a1)
+                        prov_map = _provenance_cache.get(provenance_cache_key)
+                        if prov_map is None:
+                            if _top_level_conditional_formula(extraction_formula):
+                                prov_map = extract_prov if extract_prov is not None else {}
+                            else:
+                                prov_map = collect_provenance_for_formula(
+                                    extraction_formula,
+                                    normalized_formula=extraction_formula,
+                                    current_sheet=sheet,
+                                    current_a1=a1,
+                                    named_ranges=named_ranges,
+                                    named_range_ranges=named_range_ranges,
+                                    normalizer=normalizer,
+                                    defined_names=defined_names,
+                                    expand_ranges=expand_ranges,
+                                    max_range_cells=max_range_cells,
+                                    use_cached_dynamic_refs=use_cached_dynamic_refs,
+                                    dynamic_refs=dynamic_refs,
+                                    wb_formulas=wb_formulas,
+                                    resolve_cached_value=resolve_cached_value,
+                                    dynamic_expansion_cache=_dyn_cache,
+                                    type_analysis_cache=type_analysis_cache,
+                                    workbook_sha256=_wb_sha256,
+                                    ref_walk=ref_walk,
+                                    sheet_bounds=sheet_bounds,
+                                    blank_rects=blank_rects,
+                                    lookup_index_resolver=lookup_index_resolver,
+                                )
+                            _provenance_cache[provenance_cache_key] = prov_map
+
+                    for dep_sheet, dep_a1, guard, dep_key in surviving_deps:
+                        if prov_map is not None:
+                            p = prov_map.get(dep_key)
+                            if p is None:
+                                p = EdgeProvenance.empty()
+                            graph._add_edge_normalized(key, dep_key, guard=guard, provenance=p)
+                        else:
+                            graph._add_edge_normalized(key, dep_key, guard=guard)
+                        _enqueue_cell(dep_sheet, dep_a1, dep_key, next_depth)
+
+                if not has_any_dep:
                     node.is_leaf = True
         from excel_grapher.series_bindings.validation_domains import suggest_validation_domains
 

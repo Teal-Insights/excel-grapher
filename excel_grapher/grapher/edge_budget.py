@@ -1460,6 +1460,7 @@ def build_streaming_budget_report(
     expand_ranges: bool,
     max_range_cells: int,
     overflow_formula_ast: AstNode | None = None,
+    node_edge_counts: Mapping[str, int] | None = None,
     top_n: int = 5,
 ) -> EdgeBudgetReport:
     """Build an `EdgeBudgetReport` when the streaming BFS guard trips.
@@ -1537,15 +1538,19 @@ def build_streaming_budget_report(
     for key, node in graph._nodes.items():
         if key == overflow_key:
             continue
-        deps = graph._edges.get(key)
-        if not deps:
+        if node_edge_counts is not None:
+            n_node_edges = node_edge_counts.get(key, 0)
+        else:
+            deps = graph._edges.get(key)
+            n_node_edges = len(deps) if deps else 0
+        if n_node_edges <= 0:
             continue
         scanned_formulas += 1
         node_sheet = node.sheet if node.sheet is not None else parse_address(key)[0]
         _add_node(
             sheet=node_sheet,
             cell_key=key,
-            n_edges=len(deps),
+            n_edges=n_node_edges,
             formula_ast=node.formula_ast,
             get_formula=lambda n=node: n.formula or n.normalized_formula or "",
         )

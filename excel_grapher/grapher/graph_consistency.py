@@ -11,64 +11,38 @@ contains `OFFSET`, `INDIRECT`, or dynamic `INDEX`. Range interiors of those
 calls are not treated as static extraction edges. Resolve failures, ranges
 over `max_cells`, and whole-column/row refs without `sheet_bounds` are
 reported as issues rather than skipped.
+
+Static AST traversal is shared with `ast_precedents.py`. Formula static ranges
+are validated directly against stored `get_range_dependencies` in O(1) without
+expanding ranges to member cells, while still accepting legacy expanded direct
+cell edges.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-from fastpyxl.utils.cell import (
-    column_index_from_string,
-    coordinate_from_string,
-    get_column_letter,
-)
+from fastpyxl.utils.cell import column_index_from_string
 
-from excel_grapher.core.address_keys import (
-    format_key,
-    format_range_key,
-    normalize_key,
-    parse_address,
-)
-from excel_grapher.core.addressing import (
-    EXCEL_MAX_COL,
-    EXCEL_MAX_ROW,
-    resize_criteria_target_range,
-)
+from excel_grapher.core.address_keys import RangeKey, format_key
 from excel_grapher.core.cell_types import CellType, CellTypeEnvDict
-from excel_grapher.core.excel_function_meta import ref_only_function_names
-from excel_grapher.core.excel_function_names import normalize_excel_function_name
-from excel_grapher.core.formula_ast import (
-    AstNode,
-    BinaryOpNode,
-    CellRefNode,
-    FunctionCallNode,
-    NumberNode,
-    RangeNode,
-    UnaryOpNode,
-    WholeColumnNode,
-    WholeRowNode,
-    resolve_cell_ref,
-    resolve_whole_column_ref,
-    resolve_whole_row_ref,
-)
-from excel_grapher.core.range_shorthand import (
-    expand_whole_column_span_deps,
-    expand_whole_row_span_deps,
-    resolve_whole_column_span,
-    resolve_whole_row_span,
-)
+from excel_grapher.core.formula_ast import AstNode
 from excel_grapher.core.types import ExcelRange
+from excel_grapher.grapher.ast_precedents import (
+    ShapePrecedentTemplate,
+    _format_canonical_cell,
+    compile_shape_precedents,
+    iter_static_consistency_expectations,
+)
+from excel_grapher.grapher.blank_ranges import cell_in_blank_ranges
 from excel_grapher.grapher.dependency_provenance import DependencyCause, EdgeProvenance
 from excel_grapher.grapher.lookup_index import LookupIndexContext, LookupIndexResolver
 from excel_grapher.grapher.node import NodeKey
-from excel_grapher.grapher.parser import (
-    DEFAULT_MAX_RANGE_CELLS,
-    expand_lookup_table_lines,
-    expand_range,
-)
+from excel_grapher.grapher.parser import DEFAULT_MAX_RANGE_CELLS
+from excel_grapher.grapher.range_index import parse_cell_key_coords, range_key_to_rect
 
 if TYPE_CHECKING:
     from excel_grapher.grapher.graph import DependencyGraph
@@ -104,6 +78,13 @@ class GraphConsistencyKind(StrEnum):
     unbounded_whole_ref = "unbounded_whole_ref"
 
 
+_ERROR_KIND_MAP: dict[str, GraphConsistencyKind] = {
+    "unresolved_formula_ref": GraphConsistencyKind.unresolved_formula_ref,
+    "range_too_large": GraphConsistencyKind.range_too_large,
+    "unbounded_whole_ref": GraphConsistencyKind.unbounded_whole_ref,
+}
+
+
 @dataclass(frozen=True, slots=True)
 class GraphConsistencyIssue:
     """One structured consistency failure.
@@ -130,6 +111,24 @@ class GraphConsistencyError(ValueError):
         self.issues = issues
         summary = "; ".join(issue.message for issue in issues) or "unknown disagreement"
         super().__init__(f"graph consistency check failed: {summary}")
+
+
+def _cell_in_rect(sheet: str, row: int, col: int, rect: ExcelRange) -> bool:
+    return (
+        sheet == rect.sheet
+        and rect.start_row <= row <= rect.end_row
+        and rect.start_col <= col <= rect.end_col
+    )
+
+
+def _cell_key_in_any_rect(cell_key: str, rects: list[ExcelRange]) -> bool:
+    if not rects:
+        return False
+    coords = parse_cell_key_coords(cell_key)
+    if coords is None:
+        return False
+    sheet, row, col = coords
+    return any(_cell_in_rect(sheet, row, col, rect) for rect in rects)
 
 
 def collect_graph_consistency_issues(
@@ -251,9 +250,39 @@ def collect_graph_consistency_issues(
         blank_rects=ctx.blank_rects or None,
     )
 
+    tpl_cache: dict[tuple[int, bool], ShapePrecedentTemplate] = {}
+    range_rect_cache: dict[RangeKey, ExcelRange] = {}
+    missing_range_cache: dict[RangeKey, tuple[str, ...]] = {}
+    blank_rects = ctx.blank_rects
+
+    def _rect_for_range_key(rk: RangeKey) -> ExcelRange:
+        rect = range_rect_cache.get(rk)
+        if rect is None:
+            rect = range_key_to_rect(rk)
+            range_rect_cache[rk] = rect
+        return rect
+
+    def _missing_members_for_range(rk: RangeKey, rect: ExcelRange) -> tuple[str, ...]:
+        cached = missing_range_cache.get(rk)
+        if cached is not None:
+            return cached
+        missing: list[str] = []
+        sh = rect.sheet
+        for rr in range(rect.start_row, rect.end_row + 1):
+            for cc in range(rect.start_col, rect.end_col + 1):
+                if blank_rects and cell_in_blank_ranges(sh, rr, cc, blank_rects):
+                    continue
+                mk = str(_format_canonical_cell(sh, rr, cc))
+                if mk not in nodes:
+                    missing.append(mk)
+        res = tuple(missing)
+        missing_range_cache[rk] = res
+        return res
+
     for key, node in nodes.items():
-        deps = graph.get_dependencies(key)
-        has_outgoing = bool(deps)
+        direct_deps = graph.get_direct_dependencies(key)
+        range_deps = graph.get_range_dependencies(key)
+        has_outgoing = bool(direct_deps) or bool(range_deps)
         if node.is_leaf == has_outgoing:
             add(
                 GraphConsistencyIssue(
@@ -279,10 +308,14 @@ def collect_graph_consistency_issues(
             graph,
             node,
             key,
-            deps,
-            add,
+            direct_deps,
+            range_deps,
+            tpl_cache=tpl_cache,
+            rect_for_range_key=_rect_for_range_key,
+            missing_members_for_range=_missing_members_for_range,
             lookup_resolver=lookup_resolver,
             max_range_cells=ctx.max_range_cells,
+            add=add,
         )
 
     issues.sort(
@@ -364,37 +397,153 @@ def _add_formula_edge_issues(
     graph: DependencyGraph,
     node: Node,
     key: NodeKey,
-    deps: frozenset[NodeKey],
-    add: Callable[[GraphConsistencyIssue], None],
+    direct_deps: frozenset[NodeKey],
+    range_deps: frozenset[RangeKey],
     *,
+    tpl_cache: dict[tuple[int, bool], ShapePrecedentTemplate],
+    rect_for_range_key: Callable[[RangeKey], ExcelRange],
+    missing_members_for_range: Callable[[RangeKey, ExcelRange], tuple[str, ...]],
     lookup_resolver: LookupIndexResolver,
     max_range_cells: int = DEFAULT_MAX_RANGE_CELLS,
+    add: Callable[[GraphConsistencyIssue], None],
 ) -> None:
-    if node.formula_ast is None:
+    ast = node.formula_ast
+    if ast is None:
         return
-    host_has_dynamic = _formula_has_dynamic_call(node.formula_ast)
-    expected = _expected_formula_ref_keys(
-        graph,
-        node,
-        key,
-        add,
-        lookup_resolver=lookup_resolver,
+    tkey = (id(ast), node.is_array_formula)
+    tpl = tpl_cache.get(tkey)
+    if tpl is None:
+        tpl = compile_shape_precedents(ast, is_array_formula=node.is_array_formula)
+        tpl_cache[tkey] = tpl
+
+    host_has_dynamic = tpl.has_dynamic_calls
+    if node.row is not None and node.column is not None and node.sheet is not None:
+        host_sheet = node.sheet
+        host_row = int(node.row)
+        host_col = int(column_index_from_string(node.column))
+    else:
+        coords = parse_cell_key_coords(key)
+        if coords is None:
+            return
+        host_sheet, host_row, host_col = coords
+    expected_direct, expected_ranges, errors = iter_static_consistency_expectations(
+        tpl,
+        host_row=host_row,
+        host_col=host_col,
+        host_sheet=host_sheet,
+        sheet_bounds=graph.sheet_bounds,
         max_range_cells=max_range_cells,
+        sheet_order=graph.sheet_order,
+        lookup_index_resolver=lookup_resolver,
     )
-    for dest in sorted(expected - deps):
+
+    for err_kind_name, err_msg in errors:
+        add(
+            GraphConsistencyIssue(
+                kind=_ERROR_KIND_MAP[err_kind_name],
+                node=key,
+                from_key=key,
+                message=f"{key} {err_msg}",
+            )
+        )
+
+    nodes = graph._nodes
+    stored_range_rects = [rect_for_range_key(rk) for rk in range_deps] if range_deps else []
+
+    # 1) Expected direct cells: satisfied by direct edge OR any covering stored range edge
+    # (when the target node is still materialized in the graph).
+    for dest in sorted(expected_direct):
+        dest_str = str(dest)
+        if dest_str in direct_deps:
+            continue
+        if (
+            stored_range_rects
+            and dest_str in nodes
+            and _cell_key_in_any_rect(dest_str, stored_range_rects)
+        ):
+            continue
         add(
             GraphConsistencyIssue(
                 kind=GraphConsistencyKind.missing_formula_edge,
                 node=key,
                 from_key=key,
-                to_key=dest,
-                message=f"{key} formula refs {dest} but has no outgoing edge",
+                to_key=dest_str,
+                message=f"{key} formula refs {dest_str} but has no outgoing edge",
             )
         )
-    for dest in sorted(deps):
-        if dest in expected:
+
+    # 2) Expected static ranges: satisfied in O(1) by exact stored range edge (with a
+    # once-per-unique-RangeKey node-presence check so removing an interior node fails
+    # closed); fall back to per-member coverage check for legacy expanded graphs or
+    # distinct covering ranges.
+    expected_range_keys: set[RangeKey] = set()
+    expected_rects: list[ExcelRange] = []
+    for rk, rect in expected_ranges:
+        expected_range_keys.add(rk)
+        expected_rects.append(rect)
+        if rk in range_deps:
+            for missing_member in missing_members_for_range(rk, rect):
+                if missing_member in direct_deps:
+                    continue
+                add(
+                    GraphConsistencyIssue(
+                        kind=GraphConsistencyKind.missing_formula_edge,
+                        node=key,
+                        from_key=key,
+                        to_key=missing_member,
+                        message=(
+                            f"{key} formula refs {missing_member} but node is missing from graph"
+                        ),
+                    )
+                )
             continue
-        provenance = graph.get_edge_attrs(key, dest).provenance
+        # Legacy expanded graph (or distinct covering range): verify every member cell.
+        for r in range(rect.start_row, rect.end_row + 1):
+            for c in range(rect.start_col, rect.end_col + 1):
+                member_key = str(_format_canonical_cell(rect.sheet, r, c))
+                if member_key in direct_deps:
+                    continue
+                if (
+                    stored_range_rects
+                    and member_key in nodes
+                    and any(_cell_in_rect(rect.sheet, r, c, sr) for sr in stored_range_rects)
+                ):
+                    continue
+                add(
+                    GraphConsistencyIssue(
+                        kind=GraphConsistencyKind.missing_formula_edge,
+                        node=key,
+                        from_key=key,
+                        to_key=member_key,
+                        message=f"{key} formula refs {member_key} but has no outgoing edge",
+                    )
+                )
+
+    # 3) Extra stored range edges.
+    for rk in sorted(range_deps):
+        if rk in expected_range_keys:
+            continue
+        provenance = graph.get_range_edge_attrs(key, rk).provenance
+        if not _claims_formula_ref(provenance, host_has_dynamic=host_has_dynamic):
+            continue
+        add(
+            GraphConsistencyIssue(
+                kind=GraphConsistencyKind.extra_formula_edge,
+                node=key,
+                from_key=key,
+                to_key=rk,
+                message=f"{key} has formula-ref range edge to {rk} not present in formula",
+            )
+        )
+
+    # 4) Extra stored direct edges.
+    expected_direct_strs: set[str] = {str(ck) for ck in expected_direct}
+    for dest in sorted(direct_deps):
+        if dest in expected_direct_strs:
+            continue
+        if expected_rects and _cell_key_in_any_rect(dest, expected_rects):
+            continue
+        provenance = graph.get_direct_edge_attrs(key, dest).provenance
         if not _claims_formula_ref(provenance, host_has_dynamic=host_has_dynamic):
             continue
         add(
@@ -406,566 +555,3 @@ def _add_formula_edge_issues(
                 message=f"{key} has formula-ref edge to {dest} not present in formula",
             )
         )
-
-
-def _expected_formula_ref_keys(
-    graph: DependencyGraph,
-    node: Node,
-    key: NodeKey,
-    add: Callable[[GraphConsistencyIssue], None],
-    *,
-    lookup_resolver: LookupIndexResolver,
-    max_range_cells: int = DEFAULT_MAX_RANGE_CELLS,
-) -> set[NodeKey]:
-    ast = node.formula_ast
-    if ast is None:
-        return set()
-    anchor = str(node.address or key)
-    expected: set[NodeKey] = set()
-    for leaf, lookup, criteria_pair in _iter_static_address_leaves(
-        ast, anchor=anchor, lookup_resolver=lookup_resolver
-    ):
-        if criteria_pair is not None:
-            expected.update(
-                _keys_for_criteria_pair(
-                    graph,
-                    criteria_pair[0],
-                    criteria_pair[1],
-                    anchor=anchor,
-                    host_key=key,
-                    add=add,
-                )
-            )
-            continue
-        assert leaf is not None
-        if lookup is not None:
-            expected.update(
-                _lookup_table_keys(
-                    graph,
-                    leaf,
-                    lookup,
-                    anchor=anchor,
-                    host_key=key,
-                    add=add,
-                    max_range_cells=max_range_cells,
-                )
-            )
-            continue
-        expected.update(_keys_for_address_leaf(graph, leaf, anchor=anchor, host_key=key, add=add))
-    return expected
-
-
-@dataclass(frozen=True, slots=True)
-class _LookupSelection:
-    """Narrowed `HLOOKUP`/`VLOOKUP` table selection for consistency checking."""
-
-    fn: str
-    indices: frozenset[int]
-
-
-_AddressLeaf = CellRefNode | RangeNode | WholeColumnNode | WholeRowNode
-_CriteriaPair = tuple[_AddressLeaf, _AddressLeaf]
-
-
-def _lookup_table_keys(
-    graph: DependencyGraph,
-    leaf: _AddressLeaf,
-    lookup: _LookupSelection,
-    *,
-    anchor: str,
-    host_key: NodeKey,
-    add: Callable[[GraphConsistencyIssue], None],
-    max_range_cells: int = DEFAULT_MAX_RANGE_CELLS,
-) -> set[NodeKey]:
-    """Resolve narrowed `HLOOKUP`/`VLOOKUP` table keys directly from geometry (#1027, #1171).
-
-    Never materializes skipped columns or rows.
-    """
-    is_whole_axis = False
-    try:
-        match leaf:
-            case RangeNode():
-                start = normalize_key(resolve_cell_ref(leaf.start_ref, anchor))
-                end = normalize_key(resolve_cell_ref(leaf.end_ref, anchor))
-                start_sheet, start_a1 = parse_address(start)
-                end_sheet, end_a1 = parse_address(end)
-                if start_sheet != end_sheet:
-                    add(
-                        GraphConsistencyIssue(
-                            kind=GraphConsistencyKind.unresolved_formula_ref,
-                            node=host_key,
-                            from_key=host_key,
-                            message=(
-                                f"{host_key} range spans sheets {start_sheet!r} and {end_sheet!r}"
-                            ),
-                        )
-                    )
-                    return set()
-                c1_s, r1 = coordinate_from_string(start_a1)
-                c2_s, r2 = coordinate_from_string(end_a1)
-                c1, c2 = column_index_from_string(c1_s), column_index_from_string(c2_s)
-                rng = ExcelRange(
-                    start_sheet,
-                    min(int(r1), int(r2)),
-                    min(c1, c2),
-                    max(int(r1), int(r2)),
-                    max(c1, c2),
-                )
-            case WholeColumnNode():
-                is_whole_axis = True
-                sheet, start_letter, end_letter = resolve_whole_column_ref(leaf, anchor)
-                bounds = graph.sheet_bounds
-                if not bounds or sheet not in bounds:
-                    add(
-                        GraphConsistencyIssue(
-                            kind=GraphConsistencyKind.unbounded_whole_ref,
-                            node=host_key,
-                            from_key=host_key,
-                            message=(
-                                f"{host_key} whole-column ref "
-                                f"{format_range_key(sheet, start_letter, end_letter)} "
-                                "requires sheet_bounds"
-                            ),
-                        )
-                    )
-                    return set()
-                rng = resolve_whole_column_span(sheet, start_letter, end_letter, bounds)
-            case WholeRowNode():
-                is_whole_axis = True
-                sheet, start_row, end_row = resolve_whole_row_ref(leaf, anchor)
-                bounds = graph.sheet_bounds
-                if not bounds or sheet not in bounds:
-                    add(
-                        GraphConsistencyIssue(
-                            kind=GraphConsistencyKind.unbounded_whole_ref,
-                            node=host_key,
-                            from_key=host_key,
-                            message=(
-                                f"{host_key} whole-row ref "
-                                f"{format_range_key(sheet, str(start_row), str(end_row))} "
-                                "requires sheet_bounds"
-                            ),
-                        )
-                    )
-                    return set()
-                rng = resolve_whole_row_span(sheet, start_row, end_row, bounds)
-            case _:
-                return set()
-    except ValueError as exc:
-        add(
-            GraphConsistencyIssue(
-                kind=GraphConsistencyKind.unresolved_formula_ref,
-                node=host_key,
-                from_key=host_key,
-                message=f"{host_key} formula ref could not be resolved: {exc}",
-            )
-        )
-        return set()
-
-    try:
-        pairs = expand_lookup_table_lines(
-            rng,
-            fn=lookup.fn,
-            indices=lookup.indices,
-            max_cells=max_range_cells,
-            enforce_max_cells=not is_whole_axis,
-        )
-    except ValueError as exc:
-        add(
-            GraphConsistencyIssue(
-                kind=GraphConsistencyKind.range_too_large,
-                node=host_key,
-                from_key=host_key,
-                message=f"{host_key} range exceeds expansion budget: {exc}",
-            )
-        )
-        return set()
-
-    return {format_key(sheet, a1) for sheet, a1 in pairs}
-
-
-def _lookup_selection(
-    node: FunctionCallNode,
-    *,
-    anchor: str,
-    lookup_resolver: LookupIndexResolver,
-) -> _LookupSelection | None:
-    """Return a `_LookupSelection` when `HLOOKUP`/`VLOOKUP` narrows under the build tiers."""
-    name = normalize_excel_function_name(node.name)
-    if name not in {"HLOOKUP", "VLOOKUP"} or len(node.args) not in (3, 4):
-        return None
-    indices = lookup_resolver.resolve_index_ast(node.args[2], anchor=anchor)
-    if indices is None:
-        return None
-    return _LookupSelection(fn=name, indices=indices)
-
-
-def _ast_contains_function_call(node: AstNode) -> bool:
-    """Return True if `node` is or contains any `FunctionCallNode`."""
-    match node:
-        case FunctionCallNode():
-            return True
-        case BinaryOpNode(left=left, right=right):
-            return _ast_contains_function_call(left) or _ast_contains_function_call(right)
-        case UnaryOpNode(operand=operand):
-            return _ast_contains_function_call(operand)
-        case _:
-            return False
-
-
-def _iter_static_address_leaves(
-    node: AstNode,
-    *,
-    anchor: str,
-    lookup_resolver: LookupIndexResolver,
-    dynamic_mask: bool = False,
-) -> Iterator[tuple[_AddressLeaf | None, _LookupSelection | None, _CriteriaPair | None]]:
-    """Yield address leaves extraction would record as static formula refs.
-
-    CellRefs inside OFFSET/INDIRECT/dynamic INDEX still count (argument
-    refs). Range and whole-column/row leaves inside those calls are masked,
-    matching builder extraction. Ref-only `ROW`/`COLUMN`/`ROWS`/`COLUMNS`
-    calls without nested function calls are skipped, matching
-    `mask_ref_only_function_calls`. A leaf that is the table of an
-    H/VLOOKUP is paired with its `_LookupSelection`. Three-argument
-    SUMIF/AVERAGEIF calls with static worksheet references yield a
-    `CriteriaPair` so target resizing matches builder extraction.
-    """
-    match node:
-        case CellRefNode():
-            yield node, None, None
-        case RangeNode() | WholeColumnNode() | WholeRowNode() if dynamic_mask:
-            return
-        case RangeNode() | WholeColumnNode() | WholeRowNode():
-            yield node, None, None
-        case BinaryOpNode(left=left, right=right):
-            yield from _iter_static_address_leaves(
-                left, anchor=anchor, lookup_resolver=lookup_resolver, dynamic_mask=dynamic_mask
-            )
-            yield from _iter_static_address_leaves(
-                right, anchor=anchor, lookup_resolver=lookup_resolver, dynamic_mask=dynamic_mask
-            )
-        case UnaryOpNode(operand=operand):
-            yield from _iter_static_address_leaves(
-                operand,
-                anchor=anchor,
-                lookup_resolver=lookup_resolver,
-                dynamic_mask=dynamic_mask,
-            )
-        case FunctionCallNode(args=args):
-            name = normalize_excel_function_name(node.name)
-            if name in ref_only_function_names() and not any(
-                _ast_contains_function_call(arg) for arg in args
-            ):
-                return
-            nested = dynamic_mask or _masks_static_ranges(node)
-            if (
-                not nested
-                and name in {"SUMIF", "AVERAGEIF"}
-                and len(args) == 3
-                and isinstance(args[0], CellRefNode | RangeNode | WholeColumnNode | WholeRowNode)
-                and isinstance(args[2], CellRefNode | RangeNode | WholeColumnNode | WholeRowNode)
-            ):
-                yield None, None, (args[0], args[2])
-                yield from _iter_static_address_leaves(
-                    args[1], anchor=anchor, lookup_resolver=lookup_resolver, dynamic_mask=nested
-                )
-                return
-            lookup = _lookup_selection(node, anchor=anchor, lookup_resolver=lookup_resolver)
-            for i, arg in enumerate(args):
-                if (
-                    i == 1
-                    and lookup is not None
-                    and not nested
-                    and isinstance(arg, RangeNode | WholeColumnNode | WholeRowNode)
-                ):
-                    yield arg, lookup, None
-                    continue
-                yield from _iter_static_address_leaves(
-                    arg, anchor=anchor, lookup_resolver=lookup_resolver, dynamic_mask=nested
-                )
-        case _:
-            return
-
-
-def _formula_has_dynamic_call(node: AstNode) -> bool:
-    match node:
-        case FunctionCallNode() if _masks_static_ranges(node):
-            return True
-        case FunctionCallNode(args=args):
-            return any(_formula_has_dynamic_call(arg) for arg in args)
-        case BinaryOpNode(left=left, right=right):
-            return _formula_has_dynamic_call(left) or _formula_has_dynamic_call(right)
-        case UnaryOpNode(operand=operand):
-            return _formula_has_dynamic_call(operand)
-        case _:
-            return False
-
-
-def _masks_static_ranges(node: FunctionCallNode) -> bool:
-    name = normalize_excel_function_name(node.name)
-    if name in {"OFFSET", "INDIRECT"}:
-        return True
-    if name == "INDEX":
-        return _index_row_col_non_literal(node)
-    return False
-
-
-def _index_row_col_non_literal(node: FunctionCallNode) -> bool:
-    if len(node.args) < 2:
-        return False
-    return any(not _is_numeric_literal(arg) for arg in node.args[1:])
-
-
-def _is_numeric_literal(node: AstNode) -> bool:
-    match node:
-        case NumberNode():
-            return True
-        case UnaryOpNode(op=op, operand=operand) if op in {"+", "-"}:
-            return _is_numeric_literal(operand)
-        case _:
-            return False
-
-
-def _leaf_geometry(
-    graph: DependencyGraph,
-    leaf: _AddressLeaf,
-    *,
-    anchor: str,
-    is_criteria: bool,
-) -> ExcelRange | None:
-    """Resolve a static AST leaf to `ExcelRange`, or `None` if unresolvable."""
-    match leaf:
-        case CellRefNode():
-            resolved = normalize_key(resolve_cell_ref(leaf, anchor))
-            sheet, a1 = parse_address(resolved)
-            col_s, row = coordinate_from_string(a1)
-            col = column_index_from_string(col_s)
-            return ExcelRange(sheet, int(row), col, int(row), col)
-        case RangeNode():
-            start = normalize_key(resolve_cell_ref(leaf.start_ref, anchor))
-            end = normalize_key(resolve_cell_ref(leaf.end_ref, anchor))
-            s1, a1 = parse_address(start)
-            s2, a2 = parse_address(end)
-            if s1 != s2:
-                return None
-            c1_s, r1 = coordinate_from_string(a1)
-            c2_s, r2 = coordinate_from_string(a2)
-            c1, c2 = column_index_from_string(c1_s), column_index_from_string(c2_s)
-            return ExcelRange(
-                s1, min(int(r1), int(r2)), min(c1, c2), max(int(r1), int(r2)), max(c1, c2)
-            )
-        case WholeColumnNode():
-            sheet, start_letter, end_letter = resolve_whole_column_ref(leaf, anchor)
-            bounds = graph.sheet_bounds
-            if bounds and sheet in bounds:
-                return resolve_whole_column_span(sheet, start_letter, end_letter, bounds)
-            if is_criteria:
-                return None
-            c1 = column_index_from_string(start_letter.upper())
-            c2 = column_index_from_string(end_letter.upper())
-            return ExcelRange(sheet, 1, min(c1, c2), EXCEL_MAX_ROW, max(c1, c2))
-        case WholeRowNode():
-            sheet, start_row, end_row = resolve_whole_row_ref(leaf, anchor)
-            bounds = graph.sheet_bounds
-            if bounds and sheet in bounds:
-                return resolve_whole_row_span(sheet, start_row, end_row, bounds)
-            if is_criteria:
-                return None
-            return ExcelRange(
-                sheet, min(start_row, end_row), 1, max(start_row, end_row), EXCEL_MAX_COL
-            )
-
-
-def _expand_excel_range_keys(
-    rng: ExcelRange,
-    *,
-    host_key: NodeKey,
-    add: Callable[[GraphConsistencyIssue], None],
-) -> set[NodeKey]:
-    try:
-        pairs = expand_range(
-            sheet=rng.sheet,
-            start_col=get_column_letter(rng.start_col),
-            start_row=rng.start_row,
-            end_col=get_column_letter(rng.end_col),
-            end_row=rng.end_row,
-            max_cells=DEFAULT_MAX_RANGE_CELLS,
-        )
-    except ValueError as exc:
-        add(
-            GraphConsistencyIssue(
-                kind=GraphConsistencyKind.range_too_large,
-                node=host_key,
-                from_key=host_key,
-                message=f"{host_key} range exceeds expansion budget: {exc}",
-            )
-        )
-        return set()
-    return {format_key(sheet, a1) for sheet, a1 in pairs}
-
-
-def _keys_for_criteria_pair(
-    graph: DependencyGraph,
-    crit_leaf: _AddressLeaf,
-    target_leaf: _AddressLeaf,
-    *,
-    anchor: str,
-    host_key: NodeKey,
-    add: Callable[[GraphConsistencyIssue], None],
-) -> set[NodeKey]:
-    """Resolve static `(criteria_range, sum/average_range)` with top-left resizing."""
-    try:
-        crit_geom = _leaf_geometry(graph, crit_leaf, anchor=anchor, is_criteria=True)
-        target_geom = _leaf_geometry(graph, target_leaf, anchor=anchor, is_criteria=False)
-    except ValueError:
-        crit_geom = None
-        target_geom = None
-    if crit_geom is None or target_geom is None:
-        return _keys_for_address_leaf(
-            graph, crit_leaf, anchor=anchor, host_key=host_key, add=add
-        ) | _keys_for_address_leaf(graph, target_leaf, anchor=anchor, host_key=host_key, add=add)
-    try:
-        eff_crit, eff_target = resize_criteria_target_range(crit_geom, target_geom)
-    except ValueError:
-        return _keys_for_address_leaf(
-            graph, crit_leaf, anchor=anchor, host_key=host_key, add=add
-        ) | _keys_for_address_leaf(graph, target_leaf, anchor=anchor, host_key=host_key, add=add)
-    return _expand_excel_range_keys(
-        eff_crit, host_key=host_key, add=add
-    ) | _expand_excel_range_keys(eff_target, host_key=host_key, add=add)
-
-
-def _keys_for_address_leaf(
-    graph: DependencyGraph,
-    leaf: CellRefNode | RangeNode | WholeColumnNode | WholeRowNode,
-    *,
-    anchor: str,
-    host_key: NodeKey,
-    add: Callable[[GraphConsistencyIssue], None],
-) -> set[NodeKey]:
-    try:
-        match leaf:
-            case CellRefNode():
-                return {normalize_key(resolve_cell_ref(leaf, anchor))}
-            case RangeNode():
-                return _keys_for_range(graph, leaf, anchor=anchor, host_key=host_key, add=add)
-            case WholeColumnNode():
-                return _keys_for_whole_column(
-                    graph, leaf, anchor=anchor, host_key=host_key, add=add
-                )
-            case WholeRowNode():
-                return _keys_for_whole_row(graph, leaf, anchor=anchor, host_key=host_key, add=add)
-    except ValueError as exc:
-        add(
-            GraphConsistencyIssue(
-                kind=GraphConsistencyKind.unresolved_formula_ref,
-                node=host_key,
-                from_key=host_key,
-                message=f"{host_key} formula ref could not be resolved: {exc}",
-            )
-        )
-        return set()
-    return set()
-
-
-def _keys_for_range(
-    graph: DependencyGraph,
-    leaf: RangeNode,
-    *,
-    anchor: str,
-    host_key: NodeKey,
-    add: Callable[[GraphConsistencyIssue], None],
-) -> set[NodeKey]:
-    start = normalize_key(resolve_cell_ref(leaf.start_ref, anchor))
-    end = normalize_key(resolve_cell_ref(leaf.end_ref, anchor))
-    start_sheet, start_a1 = parse_address(start)
-    end_sheet, end_a1 = parse_address(end)
-    if start_sheet != end_sheet:
-        add(
-            GraphConsistencyIssue(
-                kind=GraphConsistencyKind.unresolved_formula_ref,
-                node=host_key,
-                from_key=host_key,
-                message=(f"{host_key} range spans sheets {start_sheet!r} and {end_sheet!r}"),
-            )
-        )
-        return set()
-    start_col, start_row = coordinate_from_string(start_a1)
-    end_col, end_row = coordinate_from_string(end_a1)
-    try:
-        pairs = expand_range(
-            sheet=start_sheet,
-            start_col=start_col,
-            start_row=int(start_row),
-            end_col=end_col,
-            end_row=int(end_row),
-            max_cells=DEFAULT_MAX_RANGE_CELLS,
-        )
-    except ValueError as exc:
-        add(
-            GraphConsistencyIssue(
-                kind=GraphConsistencyKind.range_too_large,
-                node=host_key,
-                from_key=host_key,
-                message=f"{host_key} range exceeds expansion budget: {exc}",
-            )
-        )
-        return set()
-    return {format_key(sheet, a1) for sheet, a1 in pairs}
-
-
-def _keys_for_whole_column(
-    graph: DependencyGraph,
-    leaf: WholeColumnNode,
-    *,
-    anchor: str,
-    host_key: NodeKey,
-    add: Callable[[GraphConsistencyIssue], None],
-) -> set[NodeKey]:
-    sheet, start_letter, end_letter = resolve_whole_column_ref(leaf, anchor)
-    bounds = graph.sheet_bounds
-    if not bounds or sheet not in bounds:
-        add(
-            GraphConsistencyIssue(
-                kind=GraphConsistencyKind.unbounded_whole_ref,
-                node=host_key,
-                from_key=host_key,
-                message=(
-                    f"{host_key} whole-column ref "
-                    f"{format_range_key(sheet, start_letter, end_letter)} "
-                    "requires sheet_bounds"
-                ),
-            )
-        )
-        return set()
-    pairs = expand_whole_column_span_deps(sheet, start_letter, end_letter, bounds)
-    return {format_key(dep_sheet, a1) for dep_sheet, a1 in pairs}
-
-
-def _keys_for_whole_row(
-    graph: DependencyGraph,
-    leaf: WholeRowNode,
-    *,
-    anchor: str,
-    host_key: NodeKey,
-    add: Callable[[GraphConsistencyIssue], None],
-) -> set[NodeKey]:
-    sheet, start_row, end_row = resolve_whole_row_ref(leaf, anchor)
-    bounds = graph.sheet_bounds
-    if not bounds or sheet not in bounds:
-        add(
-            GraphConsistencyIssue(
-                kind=GraphConsistencyKind.unbounded_whole_ref,
-                node=host_key,
-                from_key=host_key,
-                message=(
-                    f"{host_key} whole-row ref "
-                    f"{format_range_key(sheet, str(start_row), str(end_row))} "
-                    "requires sheet_bounds"
-                ),
-            )
-        )
-        return set()
-    pairs = expand_whole_row_span_deps(sheet, start_row, end_row, bounds)
-    return {format_key(dep_sheet, a1) for dep_sheet, a1 in pairs}

@@ -16,13 +16,20 @@ from typing import TYPE_CHECKING
 
 import fastpyxl.utils.cell
 
-from excel_grapher.core.address_keys import format_key, normalize_key, parse_address
+from excel_grapher.core.address_keys import (
+    RangeKey,
+    format_key,
+    format_range_key,
+    normalize_key,
+    parse_address,
+)
 from excel_grapher.core.formula_ast import (
     parse_formula_text,
     parse_preserving_axes_optional,
 )
 from excel_grapher.core.formula_normalization import DEFINED_NAME_TOKEN_RE
 
+from .ast_precedents import STATIC_RANGE_PROVENANCE
 from .dependency_provenance import DependencyCause, EdgeProvenance
 from .guard import GuardExpr
 from .node import Node, NodeKey, copy_node
@@ -111,7 +118,7 @@ def replace_node_formula(
         )
         return
 
-    edges = _graph_only_edges(
+    edges, range_edges = _graph_only_edges(
         graph,
         node,
         nk,
@@ -126,8 +133,10 @@ def replace_node_formula(
         named_ranges=graph.named_ranges,
         named_range_ranges=graph.named_range_ranges,
     )
-    _replace_outgoing(graph, nk, edges)
-    node.is_leaf = not bool(graph.get_dependencies(nk))
+    _replace_outgoing(graph, nk, edges, range_edges)
+    node.is_leaf = not (
+        bool(graph.get_direct_dependencies(nk)) or bool(graph.get_range_dependencies(nk))
+    )
     graph._invalidate_formula_shapes()
     graph.rebuild_adjacency()
 
@@ -167,6 +176,7 @@ def _replace_outgoing(
     graph: DependencyGraph,
     host: NodeKey,
     edges: tuple[tuple[NodeKey, GuardExpr | None, EdgeProvenance | None], ...],
+    range_edges: tuple[tuple[RangeKey, GuardExpr | None, EdgeProvenance | None], ...] = (),
 ) -> None:
     for dep in list(graph.get_direct_dependencies(host)):
         graph._remove_edge(host, dep)
@@ -174,6 +184,8 @@ def _replace_outgoing(
         graph._remove_range_edge(host, rk)
     for dep_key, guard, provenance in edges:
         graph.add_edge(host, dep_key, guard=guard, provenance=provenance)
+    for rk, guard, provenance in range_edges:
+        graph.add_range_edge(host, rk, guard=guard, provenance=provenance)
 
 
 def _replace_with_workbook(
@@ -211,8 +223,8 @@ def _replace_with_workbook(
     if extracted_host is None:
         raise WorkbookContextRequiredError(f"workbook extraction did not produce host cell {nk}")
 
-    new_deps = extracted.get_dependencies(nk)
-    missing_after = [dep for dep in sorted(new_deps) if dep not in extracted]
+    new_direct_deps = extracted.get_direct_dependencies(nk)
+    missing_after = [dep for dep in sorted(new_direct_deps) if dep not in extracted]
     if missing_after:
         raise WorkbookContextRequiredError(
             f"{nk} formula refs missing subgraph cells: {', '.join(missing_after)}"
@@ -226,7 +238,9 @@ def _replace_with_workbook(
         named_range_ranges=extracted.named_range_ranges or graph.named_range_ranges,
     )
     _merge_extracted_subgraph(graph, nk, extracted)
-    node.is_leaf = not bool(graph.get_dependencies(nk))
+    node.is_leaf = not (
+        bool(graph.get_direct_dependencies(nk)) or bool(graph.get_range_dependencies(nk))
+    )
     graph._invalidate_formula_shapes()
     graph.rebuild_adjacency()
 
@@ -239,8 +253,10 @@ def _merge_extracted_subgraph(
     existing = set(graph._nodes)
     new_keys = [key for key in extracted if key not in existing]
 
-    for dep in list(graph.get_dependencies(host)):
+    for dep in list(graph.get_direct_dependencies(host)):
         graph._remove_edge(host, dep)
+    for rk in list(graph.get_range_dependencies(host)):
+        graph._remove_range_edge(host, rk)
 
     previously_extracted = graph.extracted_keys
     for key in new_keys:
@@ -248,14 +264,13 @@ def _merge_extracted_subgraph(
     if new_keys and graph.extracted_keys is not None:
         graph.extracted_keys = graph.extracted_keys | frozenset(new_keys)
 
-    for dep in extracted.get_dependencies(host):
-        attrs = extracted.get_edge_attrs(host, dep)
-        graph.add_edge(host, dep, guard=attrs.guard, provenance=attrs.provenance)
-
-    for key in new_keys:
-        for dep in extracted.get_dependencies(key):
-            attrs = extracted.get_edge_attrs(key, dep)
-            graph.add_edge(key, dep, guard=attrs.guard, provenance=attrs.provenance)
+    for src in (host, *new_keys):
+        for dep in extracted.get_direct_dependencies(src):
+            attrs = extracted.get_direct_edge_attrs(src, dep)
+            graph.add_edge(src, dep, guard=attrs.guard, provenance=attrs.provenance)
+        for rk in extracted.get_range_dependencies(src):
+            attrs = extracted.get_range_edge_attrs(src, rk)
+            graph.add_range_edge(src, rk, guard=attrs.guard, provenance=attrs.provenance)
 
     if extracted.named_ranges:
         merged = dict(graph.named_ranges or {})
@@ -319,7 +334,10 @@ def _graph_only_edges(
     *,
     max_range_cells: int,
     expand_ranges: bool,
-) -> tuple[tuple[NodeKey, GuardExpr | None, EdgeProvenance | None], ...]:
+) -> tuple[
+    tuple[tuple[NodeKey, GuardExpr | None, EdgeProvenance | None], ...],
+    tuple[tuple[RangeKey, GuardExpr | None, EdgeProvenance | None], ...],
+]:
     sheet = node.sheet or parse_address(nk)[0]
     a1 = f"{node.column}{node.row}"
     named_ranges = dict(graph.named_ranges or {})
@@ -346,7 +364,7 @@ def _graph_only_edges(
             "on the graph; pass workbook= to resolve named ranges"
         )
 
-    deps, whole_ref_reason = _static_dep_keys(
+    deps, range_keys, member_keys, whole_ref_reason = _static_dep_keys(
         normalized,
         current_sheet=sheet,
         named_ranges=named_ranges,
@@ -358,7 +376,7 @@ def _graph_only_edges(
     if whole_ref_reason is not None:
         raise WorkbookContextRequiredError(whole_ref_reason)
 
-    missing = sorted(dep for dep in deps if dep not in graph._nodes)
+    missing = sorted(dep for dep in (set(deps) | member_keys) if dep not in graph._nodes)
     if missing:
         raise WorkbookContextRequiredError(
             f"{nk} formula refs missing subgraph cells: {', '.join(missing)}; "
@@ -368,7 +386,10 @@ def _graph_only_edges(
     edges: list[tuple[NodeKey, GuardExpr | None, EdgeProvenance | None]] = []
     for dep_key, cause in deps.items():
         edges.append((dep_key, None, EdgeProvenance(causes=cause)))
-    return tuple(edges)
+    range_edges: list[tuple[RangeKey, GuardExpr | None, EdgeProvenance | None]] = [
+        (rk, None, STATIC_RANGE_PROVENANCE) for rk in range_keys
+    ]
+    return tuple(edges), tuple(range_edges)
 
 
 def _dynamic_ref_requires_workbook(
@@ -460,8 +481,11 @@ def _static_dep_keys(
     sheet_bounds: dict[str, tuple[int, int]] | None,
     max_range_cells: int,
     expand_ranges: bool,
-) -> tuple[dict[NodeKey, DependencyCause], str | None]:
+) -> tuple[dict[NodeKey, DependencyCause], list[RangeKey], set[NodeKey], str | None]:
     deps: dict[NodeKey, DependencyCause] = {}
+    range_keys: list[RangeKey] = []
+    seen_ranges: set[RangeKey] = set()
+    member_keys: set[NodeKey] = set()
     masked = formula
     dyn_spans: list[tuple[int, int]] = []
     try:
@@ -488,7 +512,7 @@ def _static_dep_keys(
             ):
                 deps[format_key(dep_sheet, dep_a1)] = cause
         except ValueError as exc:
-            return {}, f"dynamic range expansion failed: {exc}"
+            return {}, [], set(), f"dynamic range expansion failed: {exc}"
         for ref in arg_refs:
             arg_sheet = ref.sheet if ref.sheet is not None else current_sheet
             deps[format_key(arg_sheet, f"{ref.column}{ref.row}")] = cause
@@ -496,29 +520,51 @@ def _static_dep_keys(
     masked = mask_ref_only_function_calls(masked)
     masked = mask_string_literals(masked)
 
+    def _record_static_range(pairs: list[tuple[str, str]]) -> None:
+        if not pairs:
+            return
+        if len(pairs) == 1:
+            dep_sheet, dep_a1 = pairs[0]
+            k = format_key(dep_sheet, dep_a1)
+            deps[k] = deps.get(k, DependencyCause(0)) | DependencyCause.static_range
+            return
+        first_sheet, first_a1 = pairs[0]
+        _last_sheet, last_a1 = pairs[-1]
+        rk = RangeKey(format_range_key(first_sheet, first_a1, last_a1))
+        if rk not in seen_ranges:
+            seen_ranges.add(rk)
+            range_keys.append(rk)
+        for dep_sheet, dep_a1 in pairs:
+            member_keys.add(format_key(dep_sheet, dep_a1))
+
     if expand_ranges:
         for start, end, _span in parse_range_refs_with_spans(masked):
             sheet = start.sheet if start.sheet is not None else current_sheet
             if start.range_kind in {"whole_column", "whole_row"} and (
                 not sheet_bounds or sheet not in sheet_bounds
             ):
-                return {}, (f"whole-column/row ref on {sheet!r} requires sheet_bounds or workbook=")
+                return (
+                    {},
+                    [],
+                    set(),
+                    f"whole-column/row ref on {sheet!r} requires sheet_bounds or workbook=",
+                )
             try:
-                for dep_sheet, dep_a1 in expand_range_ref(
+                pairs = expand_range_ref(
                     start=start,
                     end=end,
                     default_sheet=sheet,
                     max_cells=max_range_cells,
                     sheet_bounds=sheet_bounds,
-                ):
-                    deps[format_key(dep_sheet, dep_a1)] = DependencyCause.static_range
+                )
             except ValueError as exc:
-                return {}, f"range expansion failed: {exc}"
+                return {}, [], set(), f"range expansion failed: {exc}"
+            _record_static_range(pairs)
 
     for ref, _span in parse_standalone_cell_refs_with_spans(masked):
         sh = ref.sheet if ref.sheet is not None else current_sheet
         key = format_key(sh, f"{ref.column}{ref.row}")
-        deps.setdefault(key, DependencyCause.direct_ref)
+        deps[key] = deps.get(key, DependencyCause(0)) | DependencyCause.direct_ref
 
     for match in DEFINED_NAME_TOKEN_RE.finditer(masked):
         token = match.group("name")
@@ -531,21 +577,22 @@ def _static_dep_keys(
             continue
         resolved = named_ranges.get(token)
         if resolved is not None:
-            deps.setdefault(format_key(resolved[0], resolved[1]), DependencyCause.direct_ref)
+            key = format_key(resolved[0], resolved[1])
+            deps[key] = deps.get(key, DependencyCause(0)) | DependencyCause.direct_ref
             continue
         resolved_range = named_range_ranges.get(token)
         if resolved_range is not None and expand_ranges:
             rsh, start_a1, end_a1 = resolved_range
             start_col, start_row = fastpyxl.utils.cell.coordinate_from_string(start_a1)
             end_col, end_row = fastpyxl.utils.cell.coordinate_from_string(end_a1)
-            for dep_sheet, dep_a1 in expand_range(
+            pairs = expand_range(
                 sheet=rsh,
                 start_col=start_col,
                 start_row=int(start_row),
                 end_col=end_col,
                 end_row=int(end_row),
                 max_cells=max_range_cells,
-            ):
-                deps.setdefault(format_key(dep_sheet, dep_a1), DependencyCause.static_range)
+            )
+            _record_static_range(pairs)
 
-    return deps, None
+    return deps, range_keys, member_keys, None
