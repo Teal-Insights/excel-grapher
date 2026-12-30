@@ -15,7 +15,7 @@ reported as issues rather than skipped.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING
@@ -37,6 +37,8 @@ from excel_grapher.core.addressing import (
     EXCEL_MAX_ROW,
     resize_criteria_target_range,
 )
+from excel_grapher.core.cell_types import CellType, CellTypeEnvDict
+from excel_grapher.core.excel_function_meta import ref_only_function_names
 from excel_grapher.core.excel_function_names import normalize_excel_function_name
 from excel_grapher.core.formula_ast import (
     AstNode,
@@ -60,11 +62,12 @@ from excel_grapher.core.range_shorthand import (
 )
 from excel_grapher.core.types import ExcelRange
 from excel_grapher.grapher.dependency_provenance import DependencyCause, EdgeProvenance
+from excel_grapher.grapher.lookup_index import LookupIndexContext, LookupIndexResolver
 from excel_grapher.grapher.node import NodeKey
 from excel_grapher.grapher.parser import (
     DEFAULT_MAX_RANGE_CELLS,
+    expand_lookup_table_lines,
     expand_range,
-    lookup_table_line_cells,
 )
 
 if TYPE_CHECKING:
@@ -198,6 +201,43 @@ def collect_graph_consistency_issues(
                     )
                 )
 
+    ctx = graph.lookup_index_context or LookupIndexContext()
+
+    def _graph_cell_ast(addr: str) -> AstNode | None:
+        target = graph.get_node(addr)
+        if target is None or target.is_array_formula:
+            return None
+        return target.formula_ast
+
+    def _graph_is_formula(addr: str) -> bool:
+        target = graph.get_node(addr)
+        return target is not None and target.has_formula
+
+    def _graph_cached_value(sheet: str, a1: str) -> object | None:
+        cell_key = format_key(sheet, a1)
+        target = graph.get_node(cell_key)
+        if target is not None and (not target.has_formula or target.value is not None):
+            return target.value
+        return ctx.cached_formula_values.get(cell_key)
+
+    graph_ref_walk = (
+        _GraphLookupRefWalk(graph, max_range_cells=ctx.max_range_cells)
+        if ctx.dynamic_refs is not None
+        else None
+    )
+    lookup_resolver = LookupIndexResolver(
+        get_cell_ast=_graph_cell_ast,
+        is_formula_cell=_graph_is_formula,
+        dynamic_refs=ctx.dynamic_refs,
+        use_cached_dynamic_refs=ctx.use_cached_dynamic_refs,
+        resolve_cached_value=_graph_cached_value if ctx.use_cached_dynamic_refs else None,
+        ref_walk=graph_ref_walk,
+        named_ranges=graph.named_ranges,
+        named_range_ranges=graph.named_range_ranges,
+        max_range_cells=ctx.max_range_cells,
+        blank_rects=ctx.blank_rects or None,
+    )
+
     for key, node in nodes.items():
         deps = graph.get_dependencies(key)
         has_outgoing = bool(deps)
@@ -222,7 +262,15 @@ def collect_graph_consistency_issues(
                     message=f"{key} has dependency edges but no formula",
                 )
             )
-        _add_formula_edge_issues(graph, node, key, deps, add)
+        _add_formula_edge_issues(
+            graph,
+            node,
+            key,
+            deps,
+            add,
+            lookup_resolver=lookup_resolver,
+            max_range_cells=ctx.max_range_cells,
+        )
 
     issues.sort(
         key=lambda issue: (
@@ -233,6 +281,47 @@ def collect_graph_consistency_issues(
         )
     )
     return tuple(issues)
+
+
+class _GraphLookupRefWalk:
+    """Graph-backed adapter providing the `DynamicRefWalkContext` interface for Tier B replay."""
+
+    def __init__(self, graph: DependencyGraph, *, max_range_cells: int) -> None:
+        self._graph = graph
+        self._max_range_cells = max_range_cells
+        self.shared_cell_type_cache: dict[str, CellType] = CellTypeEnvDict()
+
+    def cell_formula(self, addr: str) -> str | None:
+        node = self._graph.get_node(addr)
+        if node is None or not node.has_formula:
+            return None
+        return node.normalized_formula or node.formula
+
+    def cell_ast(self, addr: str) -> AstNode | None:
+        node = self._graph.get_node(addr)
+        if node is None or node.is_array_formula:
+            return None
+        return node.formula_ast
+
+    def refs_in_formula_without_dynamic(self, formula_str: str, sheet_of_cell: str) -> set[str]:
+        _ = (formula_str, sheet_of_cell)
+        return set()
+
+    def argument_subgraph_refs(self, argument_addrs: Iterable[str]) -> tuple[set[str], set[str]]:
+        all_refs: set[str] = set()
+        leaves: set[str] = set()
+        to_visit = set(argument_addrs)
+        while to_visit:
+            addr = to_visit.pop()
+            if addr in all_refs:
+                continue
+            all_refs.add(addr)
+            node = self._graph.get_node(addr)
+            if node is None or not node.has_formula:
+                leaves.add(addr)
+                continue
+            to_visit.update(self._graph.get_dependencies(addr))
+        return all_refs, leaves
 
 
 def validate_graph_consistency(graph: DependencyGraph) -> None:
@@ -264,11 +353,21 @@ def _add_formula_edge_issues(
     key: NodeKey,
     deps: frozenset[NodeKey],
     add: Callable[[GraphConsistencyIssue], None],
+    *,
+    lookup_resolver: LookupIndexResolver,
+    max_range_cells: int = DEFAULT_MAX_RANGE_CELLS,
 ) -> None:
     if node.formula_ast is None:
         return
     host_has_dynamic = _formula_has_dynamic_call(node.formula_ast)
-    expected = _expected_formula_ref_keys(graph, node, key, add)
+    expected = _expected_formula_ref_keys(
+        graph,
+        node,
+        key,
+        add,
+        lookup_resolver=lookup_resolver,
+        max_range_cells=max_range_cells,
+    )
     for dest in sorted(expected - deps):
         add(
             GraphConsistencyIssue(
@@ -301,84 +400,221 @@ def _expected_formula_ref_keys(
     node: Node,
     key: NodeKey,
     add: Callable[[GraphConsistencyIssue], None],
+    *,
+    lookup_resolver: LookupIndexResolver,
+    max_range_cells: int = DEFAULT_MAX_RANGE_CELLS,
 ) -> set[NodeKey]:
     ast = node.formula_ast
     if ast is None:
         return set()
-    anchor = node.address or key
+    anchor = str(node.address or key)
     expected: set[NodeKey] = set()
-    for leaf, lookup, criteria_pair in _iter_static_address_leaves(ast):
+    for leaf, lookup, criteria_pair in _iter_static_address_leaves(
+        ast, anchor=anchor, lookup_resolver=lookup_resolver
+    ):
         if criteria_pair is not None:
             expected.update(
                 _keys_for_criteria_pair(
                     graph,
                     criteria_pair[0],
                     criteria_pair[1],
-                    anchor=str(anchor),
+                    anchor=anchor,
                     host_key=key,
                     add=add,
                 )
             )
             continue
         assert leaf is not None
-        keys = _keys_for_address_leaf(graph, leaf, anchor=str(anchor), host_key=key, add=add)
-        if lookup is not None and keys:
-            keys = _lookup_table_line_keys(keys, leaf, lookup, anchor=str(anchor))
-        expected.update(keys)
+        if lookup is not None:
+            expected.update(
+                _lookup_table_keys(
+                    graph,
+                    leaf,
+                    lookup,
+                    anchor=anchor,
+                    host_key=key,
+                    add=add,
+                    max_range_cells=max_range_cells,
+                )
+            )
+            continue
+        expected.update(_keys_for_address_leaf(graph, leaf, anchor=anchor, host_key=key, add=add))
     return expected
 
 
-_LookupSelection = tuple[str, int]
+@dataclass(frozen=True, slots=True)
+class _LookupSelection:
+    """Narrowed `HLOOKUP`/`VLOOKUP` table selection for consistency checking."""
+
+    fn: str
+    indices: frozenset[int]
+
+
 _AddressLeaf = CellRefNode | RangeNode | WholeColumnNode | WholeRowNode
 _CriteriaPair = tuple[_AddressLeaf, _AddressLeaf]
 
 
-def _lookup_table_line_keys(
-    keys: set[NodeKey], leaf: _AddressLeaf, lookup: _LookupSelection, *, anchor: str
+def _lookup_table_keys(
+    graph: DependencyGraph,
+    leaf: _AddressLeaf,
+    lookup: _LookupSelection,
+    *,
+    anchor: str,
+    host_key: NodeKey,
+    add: Callable[[GraphConsistencyIssue], None],
+    max_range_cells: int = DEFAULT_MAX_RANGE_CELLS,
 ) -> set[NodeKey]:
-    """Narrow a literal-index H/VLOOKUP table to its key and result lines (#1027)."""
-    match leaf:
-        case RangeNode():
-            _sheet, a1 = parse_address(normalize_key(resolve_cell_ref(leaf.start_ref, anchor)))
-            col, row = coordinate_from_string(a1)
-            origin_col, origin_row = column_index_from_string(col), int(row)
-        case WholeColumnNode():
-            _sheet, start_letter, _end = resolve_whole_column_ref(leaf, anchor)
-            origin_col, origin_row = column_index_from_string(start_letter), 1
-        case WholeRowNode():
-            _sheet, start_row, _end = resolve_whole_row_ref(leaf, anchor)
-            origin_col, origin_row = 1, start_row
-        case _:
-            return keys
-    cells = [parse_address(k) for k in keys]
-    kept = lookup_table_line_cells(
-        cells, lookup[0], lookup[1], origin_col=origin_col, origin_row=origin_row
-    )
-    return {format_key(sheet, a1) for sheet, a1 in kept}
+    """Resolve narrowed `HLOOKUP`/`VLOOKUP` table keys directly from geometry (#1027, #1171).
+
+    Never materializes skipped columns or rows.
+    """
+    is_whole_axis = False
+    try:
+        match leaf:
+            case RangeNode():
+                start = normalize_key(resolve_cell_ref(leaf.start_ref, anchor))
+                end = normalize_key(resolve_cell_ref(leaf.end_ref, anchor))
+                start_sheet, start_a1 = parse_address(start)
+                end_sheet, end_a1 = parse_address(end)
+                if start_sheet != end_sheet:
+                    add(
+                        GraphConsistencyIssue(
+                            kind=GraphConsistencyKind.unresolved_formula_ref,
+                            node=host_key,
+                            from_key=host_key,
+                            message=(
+                                f"{host_key} range spans sheets {start_sheet!r} and {end_sheet!r}"
+                            ),
+                        )
+                    )
+                    return set()
+                c1_s, r1 = coordinate_from_string(start_a1)
+                c2_s, r2 = coordinate_from_string(end_a1)
+                c1, c2 = column_index_from_string(c1_s), column_index_from_string(c2_s)
+                rng = ExcelRange(
+                    start_sheet,
+                    min(int(r1), int(r2)),
+                    min(c1, c2),
+                    max(int(r1), int(r2)),
+                    max(c1, c2),
+                )
+            case WholeColumnNode():
+                is_whole_axis = True
+                sheet, start_letter, end_letter = resolve_whole_column_ref(leaf, anchor)
+                bounds = graph.sheet_bounds
+                if not bounds or sheet not in bounds:
+                    add(
+                        GraphConsistencyIssue(
+                            kind=GraphConsistencyKind.unbounded_whole_ref,
+                            node=host_key,
+                            from_key=host_key,
+                            message=(
+                                f"{host_key} whole-column ref "
+                                f"{format_range_key(sheet, start_letter, end_letter)} "
+                                "requires sheet_bounds"
+                            ),
+                        )
+                    )
+                    return set()
+                rng = resolve_whole_column_span(sheet, start_letter, end_letter, bounds)
+            case WholeRowNode():
+                is_whole_axis = True
+                sheet, start_row, end_row = resolve_whole_row_ref(leaf, anchor)
+                bounds = graph.sheet_bounds
+                if not bounds or sheet not in bounds:
+                    add(
+                        GraphConsistencyIssue(
+                            kind=GraphConsistencyKind.unbounded_whole_ref,
+                            node=host_key,
+                            from_key=host_key,
+                            message=(
+                                f"{host_key} whole-row ref "
+                                f"{format_range_key(sheet, str(start_row), str(end_row))} "
+                                "requires sheet_bounds"
+                            ),
+                        )
+                    )
+                    return set()
+                rng = resolve_whole_row_span(sheet, start_row, end_row, bounds)
+            case _:
+                return set()
+    except ValueError as exc:
+        add(
+            GraphConsistencyIssue(
+                kind=GraphConsistencyKind.unresolved_formula_ref,
+                node=host_key,
+                from_key=host_key,
+                message=f"{host_key} formula ref could not be resolved: {exc}",
+            )
+        )
+        return set()
+
+    try:
+        pairs = expand_lookup_table_lines(
+            rng,
+            fn=lookup.fn,
+            indices=lookup.indices,
+            max_cells=max_range_cells,
+            enforce_max_cells=not is_whole_axis,
+        )
+    except ValueError as exc:
+        add(
+            GraphConsistencyIssue(
+                kind=GraphConsistencyKind.range_too_large,
+                node=host_key,
+                from_key=host_key,
+                message=f"{host_key} range exceeds expansion budget: {exc}",
+            )
+        )
+        return set()
+
+    return {format_key(sheet, a1) for sheet, a1 in pairs}
 
 
-def _lookup_selection(node: FunctionCallNode) -> _LookupSelection | None:
-    """Return `(name, index)` for an H/VLOOKUP whose index is a positive numeric literal."""
+def _lookup_selection(
+    node: FunctionCallNode,
+    *,
+    anchor: str,
+    lookup_resolver: LookupIndexResolver,
+) -> _LookupSelection | None:
+    """Return a `_LookupSelection` when `HLOOKUP`/`VLOOKUP` narrows under the build tiers."""
     name = normalize_excel_function_name(node.name)
     if name not in {"HLOOKUP", "VLOOKUP"} or len(node.args) not in (3, 4):
         return None
-    index_arg = node.args[2]
-    if isinstance(index_arg, UnaryOpNode) and index_arg.op == "+":
-        index_arg = index_arg.operand
-    if not isinstance(index_arg, NumberNode) or int(index_arg.value) < 1:
+    indices = lookup_resolver.resolve_index_ast(node.args[2], anchor=anchor)
+    if indices is None:
         return None
-    return name, int(index_arg.value)
+    return _LookupSelection(fn=name, indices=indices)
+
+
+def _ast_contains_function_call(node: AstNode) -> bool:
+    """Return True if `node` is or contains any `FunctionCallNode`."""
+    match node:
+        case FunctionCallNode():
+            return True
+        case BinaryOpNode(left=left, right=right):
+            return _ast_contains_function_call(left) or _ast_contains_function_call(right)
+        case UnaryOpNode(operand=operand):
+            return _ast_contains_function_call(operand)
+        case _:
+            return False
 
 
 def _iter_static_address_leaves(
-    node: AstNode, *, dynamic_mask: bool = False
+    node: AstNode,
+    *,
+    anchor: str,
+    lookup_resolver: LookupIndexResolver,
+    dynamic_mask: bool = False,
 ) -> Iterator[tuple[_AddressLeaf | None, _LookupSelection | None, _CriteriaPair | None]]:
     """Yield address leaves extraction would record as static formula refs.
 
     CellRefs inside OFFSET/INDIRECT/dynamic INDEX still count (argument
     refs). Range and whole-column/row leaves inside those calls are masked,
-    matching builder extraction. A leaf that is the table of a literal-index
-    H/VLOOKUP is paired with its `(name, index)` selection. Three-argument
+    matching builder extraction. Ref-only `ROW`/`COLUMN`/`ROWS`/`COLUMNS`
+    calls without nested function calls are skipped, matching
+    `mask_ref_only_function_calls`. A leaf that is the table of an
+    H/VLOOKUP is paired with its `_LookupSelection`. Three-argument
     SUMIF/AVERAGEIF calls with static worksheet references yield a
     `CriteriaPair` so target resizing matches builder extraction.
     """
@@ -390,13 +626,26 @@ def _iter_static_address_leaves(
         case RangeNode() | WholeColumnNode() | WholeRowNode():
             yield node, None, None
         case BinaryOpNode(left=left, right=right):
-            yield from _iter_static_address_leaves(left, dynamic_mask=dynamic_mask)
-            yield from _iter_static_address_leaves(right, dynamic_mask=dynamic_mask)
+            yield from _iter_static_address_leaves(
+                left, anchor=anchor, lookup_resolver=lookup_resolver, dynamic_mask=dynamic_mask
+            )
+            yield from _iter_static_address_leaves(
+                right, anchor=anchor, lookup_resolver=lookup_resolver, dynamic_mask=dynamic_mask
+            )
         case UnaryOpNode(operand=operand):
-            yield from _iter_static_address_leaves(operand, dynamic_mask=dynamic_mask)
+            yield from _iter_static_address_leaves(
+                operand,
+                anchor=anchor,
+                lookup_resolver=lookup_resolver,
+                dynamic_mask=dynamic_mask,
+            )
         case FunctionCallNode(args=args):
-            nested = dynamic_mask or _masks_static_ranges(node)
             name = normalize_excel_function_name(node.name)
+            if name in ref_only_function_names() and not any(
+                _ast_contains_function_call(arg) for arg in args
+            ):
+                return
+            nested = dynamic_mask or _masks_static_ranges(node)
             if (
                 not nested
                 and name in {"SUMIF", "AVERAGEIF"}
@@ -405,9 +654,11 @@ def _iter_static_address_leaves(
                 and isinstance(args[2], CellRefNode | RangeNode | WholeColumnNode | WholeRowNode)
             ):
                 yield None, None, (args[0], args[2])
-                yield from _iter_static_address_leaves(args[1], dynamic_mask=nested)
+                yield from _iter_static_address_leaves(
+                    args[1], anchor=anchor, lookup_resolver=lookup_resolver, dynamic_mask=nested
+                )
                 return
-            lookup = _lookup_selection(node)
+            lookup = _lookup_selection(node, anchor=anchor, lookup_resolver=lookup_resolver)
             for i, arg in enumerate(args):
                 if (
                     i == 1
@@ -417,7 +668,9 @@ def _iter_static_address_leaves(
                 ):
                     yield arg, lookup, None
                     continue
-                yield from _iter_static_address_leaves(arg, dynamic_mask=nested)
+                yield from _iter_static_address_leaves(
+                    arg, anchor=anchor, lookup_resolver=lookup_resolver, dynamic_mask=nested
+                )
         case _:
             return
 

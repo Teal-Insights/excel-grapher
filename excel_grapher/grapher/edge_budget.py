@@ -32,13 +32,14 @@ from fastpyxl.worksheet.formula import ArrayFormula
 from fastpyxl.worksheet.worksheet import Worksheet
 
 from excel_grapher.core.address_keys import (
+    CellKey,
     format_key,
     format_range_key,
     needs_quoting,
     normalize_key,
     parse_address,
 )
-from excel_grapher.core.formula_ast import AstNode
+from excel_grapher.core.formula_ast import AstNode, parse_preserving_axes_optional
 from excel_grapher.core.formula_normalization import DEFINED_NAME_TOKEN_RE, string_literal_spans
 from excel_grapher.core.range_shorthand import (
     SheetBounds,
@@ -48,6 +49,7 @@ from excel_grapher.core.range_shorthand import (
 
 from .blank_ranges import BlankRangeRect, cell_in_blank_ranges, normalize_blank_range_specs
 from .graph import DependencyGraph
+from .lookup_index import LookupIndexResolver
 from .parser import (
     DEFAULT_MAX_RANGE_CELLS,
     FormulaNormalizer,
@@ -55,7 +57,6 @@ from .parser import (
     _scan_cell_refs,
     _scan_range_refs_with_spans,
     criteria_resized_ranges,
-    lookup_table_arg_spans,
     mask_ref_only_function_calls,
     mask_spans,
     mask_string_literals,
@@ -92,6 +93,7 @@ _THREE_D_REF_RE = re.compile(
     re.IGNORECASE,
 )
 _SIG_RANGE_RE = re.compile(r"([?$A-Z0-9#]+):([?$A-Z0-9#]+)")
+_POS_SENSITIVE_LOOKUP_RE = re.compile(r"\b(?:ROW|COLUMN)\s*\(\s*\)", re.IGNORECASE)
 
 _Rect = tuple[int, int, int, int]  # (r1, c1, r2, c2), 1-based inclusive
 
@@ -330,7 +332,7 @@ def _extract_formula_text(raw: object) -> str | None:
 class _SheetFormulaIndex:
     """Sparse row/column index of populated formula cells on a single worksheet."""
 
-    __slots__ = ("rows", "by_row", "by_coord")
+    __slots__ = ("rows", "by_row", "by_coord", "array_coords")
 
     def __init__(
         self,
@@ -341,6 +343,7 @@ class _SheetFormulaIndex:
         overrides_for_sheet: Mapping[tuple[int, int], str] | None,
     ) -> None:
         by_coord: dict[tuple[int, int], str] = {}
+        array_coords: set[tuple[int, int]] = set()
         raw_cells = getattr(ws, "_cells", None)
         if raw_cells is not None:
             for (r, c), cell in raw_cells.items():
@@ -349,9 +352,12 @@ class _SheetFormulaIndex:
                 formula = _extract_formula_text(cell.value)
                 if formula is not None:
                     by_coord[(r, c)] = formula
+                    if isinstance(cell.value, ArrayFormula):
+                        array_coords.add((r, c))
 
         if overrides_for_sheet:
             for (r, c), raw_override in overrides_for_sheet.items():
+                array_coords.discard((r, c))
                 if blank_rects and cell_in_blank_ranges(sheet, r, c, blank_rects):
                     by_coord.pop((r, c), None)
                     continue
@@ -368,6 +374,7 @@ class _SheetFormulaIndex:
             cols.sort(key=lambda pair: pair[0])
 
         self.by_coord = by_coord
+        self.array_coords = array_coords
         self.by_row = by_row
         self.rows = sorted(by_row)
 
@@ -579,20 +586,24 @@ def _needs_normalization(formula: str, normalizer: FormulaNormalizer) -> bool:
 def _lookup_line_rects(
     *,
     fn: str,
-    index: int,
+    indices: Iterable[int],
     r1: int,
     c1: int,
     r2: int,
     c2: int,
-    origin_row: int,
-    origin_col: int,
 ) -> list[_Rect]:
-    """Return 1 or 2 thin rectangles matching `lookup_table_line_cells`."""
+    """Return thin rectangles matching `expand_lookup_table_range_ref`."""
     if fn == "HLOOKUP":
-        rows = sorted({origin_row, origin_row + index - 1})
-        return [(r, c1, r, c2) for r in rows if r1 <= r <= r2]
-    cols = sorted({origin_col, origin_col + index - 1})
-    return [(r1, c, r2, c) for c in cols if c1 <= c <= c2]
+        candidate_rows = {r1}
+        for idx in indices:
+            if idx >= 1:
+                candidate_rows.add(r1 + idx - 1)
+        return [(r, c1, r, c2) for r in sorted(candidate_rows) if r1 <= r <= r2]
+    candidate_cols = {c1}
+    for idx in indices:
+        if idx >= 1:
+            candidate_cols.add(c1 + idx - 1)
+    return [(r1, c, r2, c) for c in sorted(candidate_cols) if c1 <= c <= c2]
 
 
 def _has_expanding_range_in_sig(sig: str) -> bool:
@@ -621,6 +632,7 @@ def _analyze_formula_static(
     formula_str: str,
     current_sheet: str,
     *,
+    current_a1: str,
     normalizer: FormulaNormalizer,
     named_ranges: dict[str, tuple[str, str]],
     named_range_ranges: dict[str, tuple[str, str, str]],
@@ -631,6 +643,7 @@ def _analyze_formula_static(
     valid_sheets: set[str],
     blanks_by_sheet: Mapping[str, list[_Rect]],
     collect_ranges: bool,
+    lookup_index_resolver: LookupIndexResolver,
 ) -> _StaticFormulaAnalysis:
     """Compute exact static edge count and referenced geometry without expanding ranges."""
     f = (
@@ -640,6 +653,7 @@ def _analyze_formula_static(
     )
     upper = f.upper()
     masked = f
+    lookup_source = f
 
     if "OFFSET" in upper or "INDIRECT" in upper or "INDEX" in upper:
         dyn_spans = [
@@ -647,6 +661,7 @@ def _analyze_formula_static(
         ]
         if dyn_spans:
             masked = mask_spans(masked, dyn_spans)
+            lookup_source = masked
 
     if "ROW" in upper or "COL" in upper or "SHEET" in upper or "AREA" in upper:
         masked = mask_ref_only_function_calls(masked)
@@ -708,7 +723,13 @@ def _analyze_formula_static(
 
         if has_colon:
             lookup_tables = (
-                lookup_table_arg_spans(masked) if ("VLOOKUP" in upper or "HLOOKUP" in upper) else {}
+                lookup_index_resolver.resolve_table_arg_spans(
+                    lookup_source,
+                    current_sheet=current_sheet,
+                    current_a1=current_a1,
+                )
+                if ("VLOOKUP" in upper or "HLOOKUP" in upper)
+                else {}
             )
             range_spans: list[tuple[int, int]] = []
             for start, end, span in _scan_range_refs_with_spans(masked):
@@ -718,47 +739,40 @@ def _analyze_formula_static(
                 if start.range_kind == "whole_column":
                     rng = resolve_whole_column_span(sheet, start.column, end.column, sheet_bounds)
                     r1, c1, r2, c2 = rng.start_row, rng.start_col, rng.end_row, rng.end_col
-                    origin_col = fastpyxl.utils.cell.column_index_from_string(start.column.upper())
-                    origin_row = 1
                     skip_cap = True
                 elif start.range_kind == "whole_row":
                     rng = resolve_whole_row_span(sheet, start.row, end.row, sheet_bounds)
                     r1, c1, r2, c2 = rng.start_row, rng.start_col, rng.end_row, rng.end_col
-                    origin_col = 1
-                    origin_row = start.row
                     skip_cap = True
                 else:
                     sc = fastpyxl.utils.cell.column_index_from_string(start.column)
                     ec = fastpyxl.utils.cell.column_index_from_string(end.column)
                     r1, r2 = (start.row, end.row) if start.row <= end.row else (end.row, start.row)
                     c1, c2 = (sc, ec) if sc <= ec else (ec, sc)
-                    origin_col = sc
-                    origin_row = start.row
                     skip_cap = False
-
-                raw_area = (r2 - r1 + 1) * (c2 - c1 + 1)
-                if not skip_cap and raw_area > max_range_cells:
-                    # Let normal `expand_range` raise its max_cells ValueError in BFS.
-                    continue
 
                 lookup = lookup_tables.get(span)
                 if lookup is not None:
-                    fn, index = lookup
+                    fn, indices = lookup
                     eff_rects = _lookup_line_rects(
                         fn=fn,
-                        index=index,
+                        indices=indices,
                         r1=r1,
                         c1=c1,
                         r2=r2,
                         c2=c2,
-                        origin_row=origin_row,
-                        origin_col=origin_col,
                     )
+                    eff_area = _rects_union_area(eff_rects)
+                    if not skip_cap and eff_area > max_range_cells:
+                        continue
                     if eff_rects:
                         rects_by_sheet.setdefault(sheet, []).extend(eff_rects)
-                        eff_area = _rects_union_area(eff_rects)
                         _note_range(sheet, r1, c1, r2, c2, eff_area)
                 else:
+                    raw_area = (r2 - r1 + 1) * (c2 - c1 + 1)
+                    if not skip_cap and raw_area > max_range_cells:
+                        # Let normal `expand_range` raise its max_cells ValueError in BFS.
+                        continue
                     rects_by_sheet.setdefault(sheet, []).append((r1, c1, r2, c2))
                     _note_range(sheet, r1, c1, r2, c2, raw_area)
 
@@ -1050,6 +1064,7 @@ def estimate_static_edges_from_workbook(
     max_edges: int | None,
     blank_rects: tuple[BlankRangeRect, ...],
     formula_override_map: Mapping[str, str],
+    lookup_index_resolver: LookupIndexResolver | None = None,
     collect_diagnostics: bool = True,
     top_n: int = 5,
 ) -> EdgeBudgetReport:
@@ -1078,6 +1093,63 @@ def estimate_static_edges_from_workbook(
             )
             sheet_indexes[sheet] = idx
         return idx
+
+    if lookup_index_resolver is None:
+        ast_cache: dict[str, AstNode | None] = {}
+
+        def _get_cell_ast(addr: str) -> AstNode | None:
+            if addr in ast_cache:
+                return ast_cache[addr]
+            try:
+                sh, cell_a1 = parse_address(addr)
+            except ValueError:
+                ast_cache[addr] = None
+                return None
+            if sh not in valid_sheets:
+                ast_cache[addr] = None
+                return None
+            col_s, row_i = fastpyxl.utils.cell.coordinate_from_string(cell_a1)
+            coord = (int(row_i), fastpyxl.utils.cell.column_index_from_string(col_s))
+            idx = _get_index(sh)
+            if coord in idx.array_coords:
+                ast_cache[addr] = None
+                return None
+            formula = idx.by_coord.get(coord)
+            if formula is None:
+                ast_cache[addr] = None
+                return None
+            ast = parse_preserving_axes_optional(
+                formula,
+                anchor=CellKey(addr),
+                named_ranges=named_ranges,
+                named_range_ranges=named_range_ranges,
+                name_state=normalizer.name_state,
+            )
+            ast_cache[addr] = ast
+            return ast
+
+        def _is_formula_cell(addr: str) -> bool:
+            try:
+                sh, cell_a1 = parse_address(addr)
+            except ValueError:
+                return False
+            if sh not in valid_sheets:
+                return False
+            col_s, row_i = fastpyxl.utils.cell.coordinate_from_string(cell_a1)
+            coord = (int(row_i), fastpyxl.utils.cell.column_index_from_string(col_s))
+            return coord in _get_index(sh).by_coord
+
+        resolved_lookup_resolver = LookupIndexResolver(
+            get_cell_ast=_get_cell_ast,
+            is_formula_cell=_is_formula_cell,
+            normalizer=normalizer,
+            named_ranges=named_ranges,
+            named_range_ranges=named_range_ranges,
+            max_range_cells=max_range_cells,
+            blank_rects=blank_rects or None,
+        )
+    else:
+        resolved_lookup_resolver = lookup_index_resolver
 
     def _run_pass(*, with_diagnostics: bool) -> EdgeBudgetReport:
         visited_formulas: set[tuple[str, int, int]] = set()
@@ -1129,19 +1201,29 @@ def estimate_static_edges_from_workbook(
         exceeded = False
         truncated = False
         acc = _DiagnosticAccumulator() if with_diagnostics else None
-        analysis_cache: dict[tuple[str, str], _StaticFormulaAnalysis] = {}
+        analysis_cache: dict[
+            tuple[str, str] | tuple[str, str, int, int],
+            _StaticFormulaAnalysis,
+        ] = {}
 
         while queue:
             sheet, row_num, col_num, depth = queue.popleft()
             if depth > max_depth:
                 continue
             formula_str = _get_index(sheet).by_coord[(row_num, col_num)]
-            cache_key = (formula_str, sheet)
+            is_pos_sensitive = "LOOKUP(" in formula_str.upper() and bool(
+                _POS_SENSITIVE_LOOKUP_RE.search(formula_str)
+            )
+            cache_key: tuple[str, str] | tuple[str, str, int, int] = (
+                (formula_str, sheet, row_num, col_num) if is_pos_sensitive else (formula_str, sheet)
+            )
             analysis = analysis_cache.get(cache_key)
             if analysis is None:
+                current_a1 = f"{fastpyxl.utils.cell.get_column_letter(col_num)}{row_num}"
                 analysis = _analyze_formula_static(
                     formula_str,
                     sheet,
+                    current_a1=current_a1,
                     normalizer=normalizer,
                     named_ranges=named_ranges,
                     named_range_ranges=named_range_ranges,
@@ -1152,6 +1234,7 @@ def estimate_static_edges_from_workbook(
                     valid_sheets=valid_sheets,
                     blanks_by_sheet=blanks_by_sheet,
                     collect_ranges=with_diagnostics,
+                    lookup_index_resolver=resolved_lookup_resolver,
                 )
                 if len(analysis_cache) < _MAX_ANALYSIS_CACHE:
                     analysis_cache[cache_key] = analysis

@@ -91,6 +91,7 @@ from .guard import (
     or_guard,
 )
 from .guard import CellRef as GuardCellRef
+from .lookup_index import LookupIndexContext, LookupIndexResolver
 from .node import Node
 from .parser import (
     DEFAULT_MAX_RANGE_CELLS,
@@ -100,11 +101,10 @@ from .parser import (
     _split_function_args,
     criteria_resized_ranges,
     element_aligned_range_cells,
+    expand_lookup_table_range_ref,
     expand_range,
     expand_range_ref,
     format_key,
-    lookup_table_arg_spans,
-    lookup_table_line_cells,
     mask_ref_only_function_calls,
     mask_spans,
     mask_string_literals,
@@ -946,6 +946,34 @@ def create_dependency_graph(
             wb_values = load_wb(data_only=True)
         return _get_ws_v(sheet)[a1].value
 
+    _sheet_names_set = set(wb_formulas.sheetnames)
+
+    def _is_formula_cell_addr(addr: str) -> bool:
+        try:
+            sh, cell_a1 = parse_address(addr)
+        except ValueError:
+            return False
+        if sh not in _sheet_names_set:
+            return False
+        raw = _cell_value(sh, cell_a1)
+        return isinstance(raw, ArrayFormula) or (isinstance(raw, str) and raw.startswith("="))
+
+    lookup_index_resolver = LookupIndexResolver(
+        get_cell_ast=ref_walk.cell_ast,
+        is_formula_cell=_is_formula_cell_addr,
+        dynamic_refs=dynamic_refs,
+        use_cached_dynamic_refs=use_cached_dynamic_refs,
+        resolve_cached_value=resolve_cached_value,
+        ref_walk=ref_walk,
+        normalizer=normalizer,
+        named_ranges=named_ranges,
+        named_range_ranges=named_range_ranges,
+        max_range_cells=max_range_cells,
+        type_analysis_cache=type_analysis_cache,
+        workbook_sha256=_wb_sha256,
+        blank_rects=blank_rects or None,
+    )
+
     def _contains_volatile_function(formula_or_expr: str) -> bool:
         formula_text = formula_or_expr if formula_or_expr.startswith("=") else "=" + formula_or_expr
         upper_formula = formula_text.upper()
@@ -1077,7 +1105,11 @@ def create_dependency_graph(
             prev = prov_acc.get(key)
             prov_acc[key] = prev.merge(new) if prev is not None else new
 
-        def extract_expr_deps(expr: str) -> list[tuple[str, str]]:
+        def extract_expr_deps(
+            expr: str,
+            *,
+            unmasked_for_lookup: str | None = None,
+        ) -> list[tuple[str, str]]:
             """Extract dependencies from an expression fragment (no leading '=')."""
             f = "=" + expr if not expr.startswith("=") else expr
             deps: list[tuple[str, str]] = []
@@ -1505,30 +1537,43 @@ def create_dependency_graph(
                         ):
                             deps.append((dep_sheet, dep_a1))
                             _note_prov(dep_sheet, dep_a1, DependencyCause.static_range)
-                lookup_tables = lookup_table_arg_spans(masked)
+                lookup_base = (
+                    (
+                        "=" + unmasked_for_lookup
+                        if not unmasked_for_lookup.startswith("=")
+                        else unmasked_for_lookup
+                    )
+                    if unmasked_for_lookup is not None
+                    else f
+                )
+                lookup_source = mask_spans(lookup_base, dyn_spans)
+                lookup_tables = lookup_index_resolver.resolve_table_arg_spans(
+                    lookup_source,
+                    current_sheet=current_sheet,
+                    current_a1=current_a1,
+                )
                 for start, end, span in parse_range_refs_with_spans(masked):
                     sheet = start.sheet if start.sheet is not None else current_sheet
                     _ensure_sheet_bounds(sheet)
-                    range_cells = expand_range_ref(
-                        start=start,
-                        end=end,
-                        default_sheet=sheet,
-                        max_cells=max_range_cells,
-                        sheet_bounds=sheet_bounds,
-                    )
                     lookup = lookup_tables.get(span)
                     if lookup is not None:
-                        # Literal-index H/VLOOKUP reads only the key and result lines (#1027).
-                        range_cells = lookup_table_line_cells(
-                            range_cells,
-                            lookup[0],
-                            lookup[1],
-                            origin_col=(
-                                fastpyxl.utils.cell.column_index_from_string(start.column)
-                                if start.column
-                                else 1
-                            ),
-                            origin_row=start.row or 1,
+                        # Narrow H/VLOOKUP table geometry before expanding cells (#1027, #1171).
+                        range_cells = expand_lookup_table_range_ref(
+                            start=start,
+                            end=end,
+                            default_sheet=sheet,
+                            fn=lookup[0],
+                            indices=lookup[1],
+                            max_cells=max_range_cells,
+                            sheet_bounds=sheet_bounds,
+                        )
+                    else:
+                        range_cells = expand_range_ref(
+                            start=start,
+                            end=end,
+                            default_sheet=sheet,
+                            max_cells=max_range_cells,
+                            sheet_bounds=sheet_bounds,
                         )
                     for dep_sheet, dep_a1 in range_cells:
                         deps.append((dep_sheet, dep_a1))
@@ -1816,7 +1861,10 @@ def create_dependency_graph(
                         f[start:end], array_context=nested_array_context
                     ).items():
                         _merge_guarded_dep(out, key, guard)
-                for sh, a1 in extract_expr_deps(mask_spans(f, embedded_spans)):
+                for sh, a1 in extract_expr_deps(
+                    mask_spans(f, embedded_spans),
+                    unmasked_for_lookup=f,
+                ):
                     _merge_guarded_dep(out, (sh, a1), None)
                 return out
 
@@ -1881,6 +1929,7 @@ def create_dependency_graph(
                 max_edges=max_edges,
                 blank_rects=blank_rects,
                 formula_override_map=formula_override_map,
+                lookup_index_resolver=lookup_index_resolver,
                 collect_diagnostics=False,
             )
             if precheck.exceeded:
@@ -2114,6 +2163,7 @@ def create_dependency_graph(
                             ref_walk=ref_walk,
                             sheet_bounds=sheet_bounds,
                             blank_rects=blank_rects,
+                            lookup_index_resolver=lookup_index_resolver,
                         )
                     _provenance_cache[provenance_cache_key] = prov_map
 
@@ -2122,14 +2172,14 @@ def create_dependency_graph(
                     p = prov_map.get(dep_key)
                     if p is None:
                         p = EdgeProvenance.empty()
-                    graph.add_edge(key, dep_key, guard=guard, provenance=p)
+                    graph._add_edge_normalized(key, dep_key, guard=guard, provenance=p)
                 else:
-                    graph.add_edge(key, dep_key, guard=guard)
+                    graph._add_edge_normalized(key, dep_key, guard=guard)
                 if depth < max_depth and dep_key not in visited:
                     materialized_or_queued.add(dep_key)
                     q.append((dep_sheet, dep_a1, depth + 1))
 
-            if not deps_and_guards:
+            if not deps_and_guards and not graph._has_dependencies_normalized(key):
                 node.is_leaf = True
         from excel_grapher.series_bindings.validation_domains import suggest_validation_domains
 
@@ -2171,6 +2221,13 @@ def create_dependency_graph(
     graph.named_ranges = dict(named_ranges)
     graph.named_range_ranges = dict(named_range_ranges)
     graph.sheet_bounds = dict(sheet_bounds)
+    graph.lookup_index_context = LookupIndexContext(
+        dynamic_refs=dynamic_refs,
+        use_cached_dynamic_refs=use_cached_dynamic_refs,
+        blank_rects=tuple(blank_rects),
+        max_range_cells=max_range_cells,
+        cached_formula_values=dict(lookup_index_resolver.cached_formula_values),
+    )
     graph.extracted_keys = frozenset(graph._nodes)
     if warm_ast_cache or warm_formula_shapes:
         from .formula_shapes import warm_formula_shapes as intern_graph_formula_shapes

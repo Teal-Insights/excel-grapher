@@ -124,14 +124,16 @@ def test_literal_vlookup_narrowing_respected_by_precheck(tmp_path: Path) -> None
     path = tmp_path / "vlookup.xlsx"
     wb = xlsxwriter.Workbook(path)
     ws = wb.add_worksheet("Sheet1")
-    ws.write_number(0, 0, 1)
+    ws.write_number(0, 0, 2)
     for r in range(10):
         for c in range(1, 26):
             ws.write_number(r, c, r + c)
     # Literal index 3 narrows B1:Z10 (250 cells) to col B (10) + col D (10) = 20, plus A1 = 21.
     ws.write_formula(0, 26, "=VLOOKUP(A1,B1:Z10,3,FALSE)")
-    # Non-literal index cannot narrow: A1 (1) + B1:K10 (100) = 101 edges.
+    # Tier-A static narrowing: COLUMN() in AA2 is 27 -> 27 - 24 = 3 -> 21 edges.
     ws.write_formula(1, 26, "=VLOOKUP(A1,B1:K10,COLUMN()-24,FALSE)")
+    # Unconstrained leaf index A1 falls back to full table: A1 (1) + B1:K10 (100) = 101 edges.
+    ws.write_formula(2, 26, "=VLOOKUP(A1,B1:K10,A1,FALSE)")
     wb.close()
 
     g_lit = create_dependency_graph(path, ["Sheet1!AA1"], max_edges=21)
@@ -139,9 +141,45 @@ def test_literal_vlookup_narrowing_respected_by_precheck(tmp_path: Path) -> None
     with pytest.raises(EdgeBudgetExceededError):
         create_dependency_graph(path, ["Sheet1!AA1"], max_edges=20)
 
+    # Tier-A non-literal narrowing matches both estimator and builder.
+    est_col = estimate_dependency_graph_edges(path, ["Sheet1!AA2"])
+    g_col = create_dependency_graph(path, ["Sheet1!AA2"], max_edges=21)
+    assert est_col.estimated_edges == g_col.edge_count() == 21
+    with pytest.raises(EdgeBudgetExceededError):
+        create_dependency_graph(path, ["Sheet1!AA2"], max_edges=20)
+
+    # Unconstrained leaf index expands the full table in pre-check.
     with pytest.raises(EdgeBudgetExceededError) as exc_info:
-        create_dependency_graph(path, ["Sheet1!AA2"], max_edges=100)
+        create_dependency_graph(path, ["Sheet1!AA3"], max_edges=100)
     assert exc_info.value.estimated_edges == 101
+
+    # Tier-B dynamic_refs narrows A1 in [2, 3] -> cols B, C, D (30) + A1 (1) = 31 edges.
+    narrow_cfg = DynamicRefConfig(
+        cell_type_env={
+            "Sheet1!A1": CellType(kind=CellKind.NUMBER, interval=IntervalDomain(min=2, max=3))
+        },
+        limits=DynamicRefLimits(),
+    )
+    g_tier_b = create_dependency_graph(
+        path, ["Sheet1!AA3"], load_values=False, dynamic_refs=narrow_cfg, max_edges=31
+    )
+    assert g_tier_b.edge_count() == 31
+    with pytest.raises(EdgeBudgetExceededError) as exc_b:
+        create_dependency_graph(
+            path, ["Sheet1!AA3"], load_values=False, dynamic_refs=narrow_cfg, max_edges=30
+        )
+    assert exc_b.value.phase == "precheck"
+    assert exc_b.value.estimated_edges == 31
+
+    # Tier-C cached value (A1=2) narrows to cols B, C (20) + A1 (1) = 21 edges.
+    g_tier_c = create_dependency_graph(
+        path, ["Sheet1!AA3"], use_cached_dynamic_refs=True, max_edges=21
+    )
+    assert g_tier_c.edge_count() == 21
+    with pytest.raises(EdgeBudgetExceededError) as exc_c:
+        create_dependency_graph(path, ["Sheet1!AA3"], use_cached_dynamic_refs=True, max_edges=20)
+    assert exc_c.value.phase == "precheck"
+    assert exc_c.value.estimated_edges == 21
 
 
 def test_criteria_resized_ranges_and_ref_only_calls(tmp_path: Path) -> None:
@@ -367,14 +405,16 @@ def test_mtds_style_range_blowup_fails_fast_with_actionable_diagnostics(tmp_path
         for c in range(3, 65):
             ws_macro.write_number(r, c, r + c)
 
-    # 300 VLOOKUP rows -> 300 * 1,240 = 372,000+ edges on New_Debt (Original Currency)
+    # Unconstrained leaf index `$A$1` cannot be statically narrowed, so 300 VLOOKUP rows
+    # expand the full 1,240-cell table -> 300 * 1,242 = 372,600+ edges.
+    ws_debt.write_number(0, 0, 3)
     n_rows = 300
     for r in range(1, n_rows + 1):
         ws_debt.write_string(r, 1, f"ID{r:03d}")
         ws_debt.write_formula(
             r,
             5,
-            f"=VLOOKUP(LEFT($B{r + 1},5),'Macro and Market Data'!$D$1:$BM$20,COLUMN()-3,FALSE)",
+            f"=VLOOKUP(LEFT($B{r + 1},5),'Macro and Market Data'!$D$1:$BM$20,$A$1,FALSE)",
         )
     # Single target cell summing column F -> fans out to all 300 VLOOKUP rows!
     ws_debt.write_formula(0, 5, f"=SUM(F2:F{n_rows + 1})")
@@ -382,7 +422,15 @@ def test_mtds_style_range_blowup_fails_fast_with_actionable_diagnostics(tmp_path
 
     with (
         patch.object(DependencyGraph, "add_edge", autospec=True) as spy_add_edge,
+        patch.object(
+            DependencyGraph, "_add_edge_normalized", autospec=True
+        ) as spy_add_edge_normalized,
         patch.object(parser_mod, "expand_range", wraps=parser_mod.expand_range) as spy_expand_range,
+        patch.object(
+            parser_mod,
+            "expand_lookup_table_range_ref",
+            wraps=parser_mod.expand_lookup_table_range_ref,
+        ) as spy_expand_lookup,
     ):
         with pytest.raises(EdgeBudgetExceededError) as exc_info:
             create_dependency_graph(
@@ -394,7 +442,9 @@ def test_mtds_style_range_blowup_fails_fast_with_actionable_diagnostics(tmp_path
 
         # Aborted in static pre-check: zero edges added to graph, zero range expansions!
         assert spy_add_edge.call_count == 0
+        assert spy_add_edge_normalized.call_count == 0
         assert spy_expand_range.call_count == 0
+        assert spy_expand_lookup.call_count == 0
 
     err = exc_info.value
     msg = str(err)
@@ -747,14 +797,18 @@ def test_reversed_vlookup_range_origin_and_lowercase_formulas(tmp_path: Path) ->
             ws_tbl.write_number(r, c, r + c)
     ws = wb.add_worksheet("Calc")
     ws.write_number(0, 0, 1)
-    # Reversed range J10:A1 has origin_col=10 (J); index=3 => col 12 out of bounds => only col J (10) + A1 (1) = 11 edges.
+    # Reversed range J10:A1 normalizes to canonical A1:J10; index=3 => cols A & C (20) + A1 (1) = 21 edges.
     ws.write_formula(0, 1, "=VLOOKUP(A1,Table!$J$10:$A$1,3,FALSE)")
     # Lowercase range ref: 100 cells.
     ws.write_formula(0, 2, "=sum(Table!a1:j10)")
     wb.close()
 
-    graph = create_dependency_graph(path, ["Calc!B1"], load_values=False, max_edges=11)
-    assert graph.edge_count() == 11
+    est = estimate_dependency_graph_edges(path, ["Calc!B1"])
+    graph = create_dependency_graph(path, ["Calc!B1"], load_values=False, max_edges=21)
+    assert est.estimated_edges == graph.edge_count() == 21
+    with pytest.raises(EdgeBudgetExceededError) as exc_rev:
+        create_dependency_graph(path, ["Calc!B1"], load_values=False, max_edges=20)
+    assert exc_rev.value.estimated_edges == 21
 
     with pytest.raises(EdgeBudgetExceededError) as exc_info:
         create_dependency_graph(path, ["Calc!C1"], load_values=False, max_edges=50)
