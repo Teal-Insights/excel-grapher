@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.11.1 (2026-12-31)
+
+### Bug Fixes
+
+- **grapher,exporter**: Eliminate per-consumer path cache, preserve guard merge order, and avoid
+  staging range counts ([#1185](https://github.com/Teal-Insights/excel-grapher/pull/1185),
+  [`e69e87f`](https://github.com/Teal-Insights/excel-grapher/commit/e69e87f94116fd00fad0c5b70303b6864b9d56ff))
+
+### Performance Improvements
+
+- **grapher**: Add range-aware disjoint fast paths to sheet and series quotients
+  ([#1185](https://github.com/Teal-Insights/excel-grapher/pull/1185),
+  [`e69e87f`](https://github.com/Teal-Insights/excel-grapher/commit/e69e87f94116fd00fad0c5b70303b6864b9d56ff))
+
+- **grapher,exporter**: Add range-aware fast paths in downstream graph consumers
+  ([#1185](https://github.com/Teal-Insights/excel-grapher/pull/1185),
+  [`e69e87f`](https://github.com/Teal-Insights/excel-grapher/commit/e69e87f94116fd00fad0c5b70303b6864b9d56ff))
+
+- **grapher,exporter**: Add range-aware fast paths in subgraph slicing and inverted-tree helpers
+  ([#1185](https://github.com/Teal-Insights/excel-grapher/pull/1185),
+  [`e69e87f`](https://github.com/Teal-Insights/excel-grapher/commit/e69e87f94116fd00fad0c5b70303b6864b9d56ff))
+
+### Testing
+
+- **suite**: Guard view boundaries and cover selection hooks
+  ([#1186](https://github.com/Teal-Insights/excel-grapher/pull/1186),
+  [`a4a2a37`](https://github.com/Teal-Insights/excel-grapher/commit/a4a2a37b34cd863ef30cb4d318ef8c9b46275bca))
+
+- **suite**: Reuse export runtime sources and select affected tests
+  ([#1186](https://github.com/Teal-Insights/excel-grapher/pull/1186),
+  [`a4a2a37`](https://github.com/Teal-Insights/excel-grapher/commit/a4a2a37b34cd863ef30cb4d318ef8c9b46275bca))
+
+
 ## v25.11.0 (2026-12-30)
 
 ### Bug Fixes
