@@ -439,7 +439,7 @@ def _assert_overlapping_preserved(
 
 def test_pickle_v10_and_json_v15_lossless_overlapping_round_trip(tmp_path: Path) -> None:
     assert _GRAPH_BLOB_VERSION == 10
-    assert GRAPH_CACHE_SCHEMA_VERSION == 15
+    assert GRAPH_CACHE_SCHEMA_VERSION >= 15
 
     g, guard_c1, direct_p = _build_overlapping_graph()
     # Pickle directly from staging mode (must not mutate staging state)

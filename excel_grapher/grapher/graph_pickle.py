@@ -102,7 +102,9 @@ def load_graph(path: str | Path) -> Any:
     shape helpers from a later rewarm; construct a new evaluator.
     """
     source = Path(path)
-    opener = gzip.open if source.suffix == ".gz" else open
+    with source.open("rb") as probe:
+        is_gz = probe.read(len(_GZIP_MAGIC)) == _GZIP_MAGIC
+    opener = gzip.open if is_gz else open
     with opener(source, "rb") as handle:
         binary = cast(BinaryIO, handle)
         header = binary.read(len(_GRAPH_BLOB_HEADER))
@@ -295,13 +297,12 @@ def _write_graph_frames(graph: Any, buf: BinaryIO) -> None:
     node_keys = csr_keys
     nodes = [graph._nodes[k] for k in node_keys]
 
-    # Frame 1: nodes + graph-level metadata (no adjacency).
+    # Frame 1: nodes + graph-level metadata (no adjacency; runtime `_hooks` omitted).
     pickle.dump(
         {
             "keys": keys_sorted,
             "node_keys": node_keys,
             "nodes": nodes,
-            "_hooks": graph._hooks,
             "leaf_classification": graph.leaf_classification,
             "sheet_order": list(graph.sheet_order) if graph.sheet_order is not None else None,
             "sheet_bounds": dict(graph.sheet_bounds) if graph.sheet_bounds is not None else None,
@@ -357,7 +358,7 @@ def _read_graph_frames(buf: BinaryIO, *, version: int) -> Any:
     graph = DependencyGraph.__new__(DependencyGraph)
     interned_nodes = {keys[key_index[k]]: n for k, n in zip(node_keys, nodes, strict=True)}
     graph._nodes = interned_nodes
-    graph._hooks = part1["_hooks"]
+    graph._hooks = []
     lc = part1["leaf_classification"]
     if lc:
         graph.leaf_classification = {keys[key_index[k]]: v for k, v in lc.items()}

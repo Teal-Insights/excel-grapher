@@ -16,11 +16,13 @@ from .blank_ranges import normalize_blank_range_specs
 from .builder import create_dependency_graph, list_dynamic_ref_constraint_candidates
 from .cache import (
     GRAPH_CACHE_SCHEMA_VERSION,
-    CacheValidationPolicy,
-    build_graph_cache_meta,
-    build_graph_cache_meta_portable,
+    GraphCacheKey,
+    GraphCacheLoadResult,
+    GraphCacheStatus,
+    WorkbookFingerprint,
+    get_or_build_graph_cache,
+    load_graph_cache,
     save_graph_cache,
-    try_load_graph_cache,
 )
 from .dependency_provenance import DependencyCause, EdgeProvenance
 from .dynamic_refs import (
@@ -73,7 +75,6 @@ from .graph_consistency import (
     GraphConsistencyIssue,
     GraphConsistencyKind,
 )
-from .graph_pickle import dump_graph, load_graph
 from .guard import And, Arith, Compare, GuardExpr, Literal, Neg, Not, Or
 from .guard import CellRef as GuardCellRef
 from .guard import RangeRef as GuardRangeRef
@@ -91,6 +92,14 @@ from .range_compression import (
     build_taco_index,
     input_keys_from_graph,
 )
+from .serialization import (
+    GRAPH_SCHEMA_VERSION,
+    GraphFormat,
+    dump_graph,
+    graph_from_dict,
+    graph_to_dict,
+    load_graph,
+)
 from .series_graph import SeriesGraph, SeriesGraphEdge, SeriesGraphNode, to_series_graph
 from .sheet_graph import SheetGraph, SheetGraphEdge, SheetGraphNode, to_sheet_graph
 from .validation import ValidationResult, WorkbookCalcSettings, get_calc_settings, validate_graph
@@ -106,17 +115,23 @@ __all__ = [
     "normalize_blank_range_specs",
     "list_dynamic_ref_constraint_candidates",
     "GRAPH_CACHE_SCHEMA_VERSION",
-    "build_graph_cache_meta",
-    "build_graph_cache_meta_portable",
-    "CacheValidationPolicy",
+    "GRAPH_SCHEMA_VERSION",
+    "GraphFormat",
+    "WorkbookFingerprint",
+    "GraphCacheKey",
+    "GraphCacheStatus",
+    "GraphCacheLoadResult",
     "save_graph_cache",
-    "try_load_graph_cache",
+    "load_graph_cache",
+    "get_or_build_graph_cache",
     "warm_preparsed_formulas",
     "warm_formula_shapes",
     "DependencyCause",
     "DependencyGraph",
     "dump_graph",
     "load_graph",
+    "graph_to_dict",
+    "graph_from_dict",
     "GraphReadView",
     "EdgeProvenance",
     "DynamicRefConfig",

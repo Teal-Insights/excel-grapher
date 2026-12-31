@@ -28,11 +28,11 @@ from excel_grapher.grapher import (
     write_workbook,
 )
 from excel_grapher.grapher.cache import (
-    build_graph_cache_meta,
+    GraphCacheKey,
     dependency_graph_from_json,
     dependency_graph_to_json,
+    load_graph_cache,
     save_graph_cache,
-    try_load_graph_cache,
 )
 from excel_grapher.grapher.graph_pickle import dump_graph, load_graph
 from excel_grapher.series_bindings import validate_bindings_document
@@ -221,9 +221,9 @@ def test_data_validations_tristate_none_vs_empty_persists_across_copy_projection
     assert projection.data_validations == ()
 
     cache_path = tmp_path / "empty_dv.json"
-    meta = build_graph_cache_meta(empty_wb_path, ["Sheet1!C1"], extraction_params={})
-    save_graph_cache(cache_path, extracted, meta)
-    from_cache = try_load_graph_cache(cache_path, expected_meta=meta)
+    key = GraphCacheKey.from_workbook(empty_wb_path, ["Sheet1!C1"], extraction_params={})
+    save_graph_cache(cache_path, extracted, key)
+    from_cache = load_graph_cache(cache_path, expected=key).graph
     assert from_cache is not None
     assert from_cache.data_validations == ()
 
@@ -256,9 +256,9 @@ def test_remove_node_drops_validation_and_clears_vacated_cell_after_cache_roundt
     assert pickled.extracted_keys == graph.extracted_keys
 
     cache = tmp_path / "graph.json"
-    meta = build_graph_cache_meta(source, ["Sheet1!B1", "Sheet1!C1"], extraction_params={})
-    save_graph_cache(cache, graph, meta)
-    loaded = try_load_graph_cache(cache, expected_meta=meta)
+    key = GraphCacheKey.from_workbook(source, ["Sheet1!B1", "Sheet1!C1"], extraction_params={})
+    save_graph_cache(cache, graph, key)
+    loaded = load_graph_cache(cache, expected=key).graph
     assert loaded is not None
     assert loaded.data_validations == graph.data_validations
 
@@ -769,9 +769,9 @@ def test_json_cache_roundtrips_date_enum_validation_domain(tmp_path: Path) -> No
     }
 
     cache = tmp_path / "dates.json"
-    meta = build_graph_cache_meta(source, ["Sheet1!A1"], extraction_params={})
-    save_graph_cache(cache, graph, meta)
-    loaded = try_load_graph_cache(cache, expected_meta=meta)
+    key = GraphCacheKey.from_workbook(source, ["Sheet1!A1"], extraction_params={})
+    save_graph_cache(cache, graph, key)
+    loaded = load_graph_cache(cache, expected=key).graph
     assert loaded is not None
     assert loaded.data_validations == graph.data_validations
 

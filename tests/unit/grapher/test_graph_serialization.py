@@ -249,3 +249,122 @@ def test_dump_graph_load_graph_round_trip(tmp_path: Path) -> None:
         assert restored.get_dependents(key) == original.get_dependents(key)
     assert restored.get_edge_guard("Sheet1!D1", "Sheet1!A1") is not None
     assert restored.named_ranges == {"OneCell": ("Sheet1", "A1")}
+
+
+# -------------------------------------------------------------------
+# Layer 1 serialization: to_dict / from_dict, format=, fidelity (#353)
+# -------------------------------------------------------------------
+
+
+def test_to_dict_from_dict_self_describing_and_named_ranges() -> None:
+    """`DependencyGraph.to_dict` embeds format/schema_version and preserves named ranges."""
+    from excel_grapher.grapher.serialization import GRAPH_SCHEMA_VERSION
+
+    g = _make_test_graph()
+    g.sheet_order = ["Sheet1"]
+    g.sheet_bounds = {"Sheet1": (10, 4)}
+    g.named_ranges = {"Rate": ("Sheet1", "A1")}
+    g.named_range_ranges = {"Inputs": ("Sheet1", "A1", "C1")}
+
+    payload = g.to_dict()
+    assert payload["format"] == "json"
+    assert payload["schema_version"] == GRAPH_SCHEMA_VERSION
+    assert payload["named_ranges"] == {"Rate": ["Sheet1", "A1"]}
+    assert payload["named_range_ranges"] == {"Inputs": ["Sheet1", "A1", "C1"]}
+
+    restored = DependencyGraph.from_dict(payload)
+    assert len(restored) == len(g)
+    assert restored.get_dependencies("Sheet1!D1") == g.get_dependencies("Sheet1!D1")
+    assert restored.get_edge_guard("Sheet1!D1", "Sheet1!A1") == g.get_edge_guard(
+        "Sheet1!D1", "Sheet1!A1"
+    )
+    assert restored.named_ranges == {"Rate": ("Sheet1", "A1")}
+    assert restored.named_range_ranges == {"Inputs": ("Sheet1", "A1", "C1")}
+    assert restored.sheet_order == ["Sheet1"]
+    assert restored.sheet_bounds == {"Sheet1": (10, 4)}
+
+
+def test_from_dict_rejects_unsupported_format_or_schema_version() -> None:
+    """`DependencyGraph.from_dict` validates payload format and schema_version."""
+    from excel_grapher.grapher.serialization import GRAPH_SCHEMA_VERSION
+
+    payload = _make_test_graph().to_dict()
+
+    bad_format = dict(payload, format="yaml")
+    with pytest.raises(ValueError, match="format"):
+        DependencyGraph.from_dict(bad_format)
+
+    future_version = dict(payload, schema_version=GRAPH_SCHEMA_VERSION + 1)
+    with pytest.raises(ValueError, match="schema_version"):
+        DependencyGraph.from_dict(future_version)
+
+    bool_version = dict(payload, schema_version=True)
+    with pytest.raises(TypeError, match="schema_version"):
+        DependencyGraph.from_dict(bool_version)
+
+
+def test_hooks_omitted_in_pickle_and_json(tmp_path: Path) -> None:
+    """Runtime `_hooks` (including unpicklable closures) are omitted in all formats."""
+    from excel_grapher import dump_graph, load_graph
+
+    seen: list[str] = []
+    g = _make_test_graph()
+    g.register_hook(lambda key, _node: seen.append(key))
+
+    # Pickle reduce path
+    restored_reduce: DependencyGraph = pickle.loads(pickle.dumps(g))
+    assert restored_reduce._hooks == []
+
+    # File pickle path
+    pkl_path = tmp_path / "graph.pkl"
+    dump_graph(g, pkl_path, format="pickle")
+    restored_pkl = load_graph(pkl_path)
+    assert restored_pkl._hooks == []
+
+    # JSON path
+    json_path = tmp_path / "graph.json"
+    dump_graph(g, json_path, format="json")
+    restored_json = load_graph(json_path)
+    assert restored_json._hooks == []
+
+
+def test_dump_load_graph_json_and_pickle_formats_and_sniffing(tmp_path: Path) -> None:
+    """Unified `dump_graph`/`load_graph` supports JSON, pickle, gzip, and sniffing."""
+    from excel_grapher import dump_graph, load_graph
+
+    original = _make_test_graph()
+    original.named_ranges = {"OneCell": ("Sheet1", "A1")}
+    original.named_range_ranges = {"Span": ("Sheet1", "A1", "B1")}
+
+    # Extension inference: .json and .json.gz
+    json_path = tmp_path / "graph.json"
+    dump_graph(original, json_path)
+    assert json_path.read_text(encoding="utf-8").lstrip().startswith("{")
+    loaded_json = load_graph(json_path)
+    assert loaded_json.named_ranges == original.named_ranges
+    assert loaded_json.named_range_ranges == original.named_range_ranges
+    assert loaded_json.get_dependencies("Sheet1!D1") == original.get_dependencies("Sheet1!D1")
+
+    json_gz = tmp_path / "graph.json.gz"
+    dump_graph(original, json_gz)
+    loaded_json_gz = load_graph(json_gz)
+    assert loaded_json_gz.named_ranges == original.named_ranges
+
+    # Content sniffing regardless of suffix (uncompressed JSON + gzipped JSON + pickle)
+    ambiguous_json = tmp_path / "graph.dat"
+    dump_graph(original, ambiguous_json, format="json")
+    assert load_graph(ambiguous_json).named_ranges == original.named_ranges
+
+    ambiguous_json_gz = tmp_path / "graph_gz.dat"
+    dump_graph(original, ambiguous_json_gz, format="json", compress=True)
+    assert load_graph(ambiguous_json_gz).named_ranges == original.named_ranges
+
+    ambiguous_pkl = tmp_path / "graph_pkl.dat"
+    dump_graph(original, ambiguous_pkl, format="pickle", compress=True)
+    assert load_graph(ambiguous_pkl).named_ranges == original.named_ranges
+
+    # Invalid format raises ValueError
+    with pytest.raises(ValueError, match="format"):
+        dump_graph(original, tmp_path / "bad.bin", format="msgpack")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="format"):
+        load_graph(json_path, format="msgpack")  # type: ignore[arg-type]
