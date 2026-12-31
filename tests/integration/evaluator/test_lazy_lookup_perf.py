@@ -6,11 +6,15 @@ wall-clock thresholds that vary with host load.
 
 from __future__ import annotations
 
+import pytest
+
 from excel_grapher import DependencyGraph, Node
 from excel_grapher.core.address_keys import parse_address
 from excel_grapher.evaluator import FormulaEvaluator
 
-LARGE_LOOKUP_ROWS = 10_000
+pytestmark = pytest.mark.parametrize(
+    "rows", [256, pytest.param(10_000, marks=[pytest.mark.slow, pytest.mark.stress])]
+)
 
 
 def _make_node(address: str, formula: str | None, value: object) -> Node:
@@ -47,45 +51,44 @@ def _lookup_table_graph(
     return graph
 
 
-def test_large_exact_match_last_key_evaluates_each_lookup_cell_once() -> None:
+def test_large_exact_match_last_key_evaluates_each_lookup_cell_once(rows: int) -> None:
     """A last-key exact MATCH evaluates the lookup column and target once."""
     graph = _lookup_table_graph(
-        rows=LARGE_LOOKUP_ROWS,
-        formula=f'=MATCH("k{LARGE_LOOKUP_ROWS}", S!A1:S!A{LARGE_LOOKUP_ROWS}, 0)',
+        rows=rows,
+        formula=f'=MATCH("k{rows}", S!A1:S!A{rows}, 0)',
     )
     evaluated: list[str] = []
     with FormulaEvaluator(
         graph, on_cell_evaluated=lambda address, _value: evaluated.append(address)
     ) as ev:
         result = ev.evaluate(["S!Z1"])
-    assert result == {"S!Z1": LARGE_LOOKUP_ROWS}
-    assert len(evaluated) == LARGE_LOOKUP_ROWS + 1
-    assert set(evaluated) == {"S!Z1", *(f"S!A{row}" for row in range(1, LARGE_LOOKUP_ROWS + 1))}
+    assert result == {"S!Z1": rows}
+    assert len(evaluated) == rows + 1
+    assert set(evaluated) == {"S!Z1", *(f"S!A{row}" for row in range(1, rows + 1))}
 
 
-def test_large_exact_vlookup_last_key_evaluates_lookup_column_and_result() -> None:
+def test_large_exact_vlookup_last_key_evaluates_lookup_column_and_result(rows: int) -> None:
     """A last-key exact VLOOKUP scans column A and reads one result cell."""
     graph = _lookup_table_graph(
-        rows=LARGE_LOOKUP_ROWS,
-        formula=(f'=VLOOKUP("k{LARGE_LOOKUP_ROWS}", S!A1:S!B{LARGE_LOOKUP_ROWS}, 2, FALSE)'),
+        rows=rows,
+        formula=(f'=VLOOKUP("k{rows}", S!A1:S!B{rows}, 2, FALSE)'),
     )
     evaluated: list[str] = []
     with FormulaEvaluator(
         graph, on_cell_evaluated=lambda address, _value: evaluated.append(address)
     ) as ev:
         result = ev.evaluate(["S!Z1"])
-    assert result == {"S!Z1": LARGE_LOOKUP_ROWS}
-    assert len(evaluated) == LARGE_LOOKUP_ROWS + 2
+    assert result == {"S!Z1": rows}
+    assert len(evaluated) == rows + 2
     assert set(evaluated) == {
         "S!Z1",
-        f"S!B{LARGE_LOOKUP_ROWS}",
-        *(f"S!A{row}" for row in range(1, LARGE_LOOKUP_ROWS + 1)),
+        f"S!B{rows}",
+        *(f"S!A{row}" for row in range(1, rows + 1)),
     }
 
 
-def test_large_exact_match_early_hit_evaluates_only_first_lookup_cell() -> None:
+def test_large_exact_match_early_hit_evaluates_only_first_lookup_cell(rows: int) -> None:
     """Early exact MATCH must not evaluate trailing formula rows."""
-    rows = LARGE_LOOKUP_ROWS
     graph = _lookup_table_graph(
         rows=rows,
         formula=f'=MATCH("k1", S!A1:S!A{rows}, 0)',
@@ -100,9 +103,8 @@ def test_large_exact_match_early_hit_evaluates_only_first_lookup_cell() -> None:
     assert evaluated == ["S!A1", "S!Z1"]
 
 
-def test_large_exact_vlookup_early_hit_evaluates_only_first_lookup_row() -> None:
+def test_large_exact_vlookup_early_hit_evaluates_only_first_lookup_row(rows: int) -> None:
     """Early exact VLOOKUP must not evaluate trailing formula rows."""
-    rows = LARGE_LOOKUP_ROWS
     graph = _lookup_table_graph(
         rows=rows,
         formula=f'=VLOOKUP("k1", S!A1:S!B{rows}, 2, FALSE)',

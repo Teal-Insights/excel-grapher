@@ -9,6 +9,7 @@ import pytest
 from excel_grapher.exporter.inverted_tree.errors import InvertedTreeExportError
 from tests.unit.exporter.inverted_tree.helpers import (
     bindings_document,
+    compute_scalar_cases,
     generate_inverted,
     invoke_public_compute,
     load_package,
@@ -52,25 +53,37 @@ def _compute(
     return invoke_public_compute(package, package.compute_result, {})
 
 
+_CASES = [
+    ("=AVERAGEIF(A1:A4,2,C1:C4)", 12.5),
+    ('=AVERAGEIF(A1:A4,">1",C1:C4)', 12.5),
+    ('=AVERAGEIF(A1:A3,">1")', 2.0),
+    ('=AVERAGEIF(A1:A4,"B",C1:C4)', 7.0),
+    ('=AVERAGEIF(A1:A4,"<>2",C1:C4)', 8.5),
+    ("=AVERAGEIF(A1:A4,E1,C1:C4)", 12.5),
+    ("=AVERAGEIF(A1:A4,99,C1:C4)", "#DIV/0!"),
+    ("=AVERAGEIF(A1:A4,2,C1)", 12.5),
+    ("=AVERAGEIF(A1:A4,2,C1:C2)", 12.5),
+    ("=AVERAGEIF(A1:A4,2,C1:F1)", 12.5),
+    ("=AVERAGEIF(A1:A2,2,C1:C4)", 20.0),
+    ("=AVERAGEIF(A1:A4,2,C:C)", 12.5),
+]
+
+
+@pytest.fixture(scope="module")
+def scalar_results(tmp_path_factory: pytest.TempPathFactory) -> dict[str, object]:
+    return compute_scalar_cases(
+        tmp_path_factory.mktemp("averageif"), _CELLS, [formula for formula, _ in _CASES]
+    )
+
+
 @pytest.mark.parametrize(
     ("formula", "expected"),
-    [
-        ("=AVERAGEIF(A1:A4,2,C1:C4)", 12.5),
-        ('=AVERAGEIF(A1:A4,">1",C1:C4)', 12.5),
-        ('=AVERAGEIF(A1:A3,">1")', 2.0),
-        ('=AVERAGEIF(A1:A4,"B",C1:C4)', 7.0),
-        ('=AVERAGEIF(A1:A4,"<>2",C1:C4)', 8.5),
-        ("=AVERAGEIF(A1:A4,E1,C1:C4)", 12.5),
-        ("=AVERAGEIF(A1:A4,99,C1:C4)", "#DIV/0!"),
-        ("=AVERAGEIF(A1:A4,2,C1)", 12.5),
-        ("=AVERAGEIF(A1:A4,2,C1:C2)", 12.5),
-        ("=AVERAGEIF(A1:A4,2,C1:F1)", 12.5),
-        ("=AVERAGEIF(A1:A2,2,C1:C4)", 20.0),
-        ("=AVERAGEIF(A1:A4,2,C:C)", 12.5),
-    ],
+    _CASES,
 )
-def test_averageif_export(tmp_path: Path, formula: str, expected: float | str) -> None:
-    result = _compute(tmp_path, _CELLS, formula)
+def test_averageif_export(
+    scalar_results: dict[str, object], formula: str, expected: float | str
+) -> None:
+    result = scalar_results[formula]
     if isinstance(expected, str):
         assert result == expected
     else:

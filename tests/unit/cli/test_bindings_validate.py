@@ -175,7 +175,8 @@ def test_main_validate_prints_errors_without_verbose(
     assert "error [" in captured.out
 
 
-def test_console_script_is_registered() -> None:
+@pytest.mark.diagnostics
+def test_cli_module_runs_in_fresh_interpreter() -> None:
     result = subprocess.run(
         [sys.executable, "-m", "excel_grapher.cli", "bindings", "validate", "--help"],
         check=False,
@@ -184,21 +185,25 @@ def test_console_script_is_registered() -> None:
     )
     assert result.returncode == 0
     assert "--smoke-test" in result.stdout
-    assert "--paradigm" not in result.stdout
-    assert "--verbose" in result.stdout
-    assert "--constraints" not in result.stdout
-    assert "--use-cached-dynamic-refs" in result.stdout
 
 
-def test_undomained_subcommand_is_registered() -> None:
-    result = subprocess.run(
-        [sys.executable, "-m", "excel_grapher.cli", "bindings", "--help"],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0
-    assert "undomained" in result.stdout
+def test_validate_help(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main(["bindings", "validate", "--help"])
+    assert exc.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "--smoke-test" in help_text
+    assert "--paradigm" not in help_text
+    assert "--verbose" in help_text
+    assert "--constraints" not in help_text
+    assert "--use-cached-dynamic-refs" in help_text
+
+
+def test_undomained_subcommand_is_registered(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main(["bindings", "--help"])
+    assert exc.value.code == 0
+    assert "undomained" in capsys.readouterr().out
 
 
 def test_main_schema_error_is_human_readable(

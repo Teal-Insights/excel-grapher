@@ -13,6 +13,7 @@ alignment stays fail-closed. Workbooks that already use `AVERAGEIF` /
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 from typing import Any
 
@@ -49,24 +50,11 @@ def _output_series_for_cell(catalog: SeriesCatalog, cell: str) -> BoundSeries:
     raise AssertionError(f"no output series owns {cell}")
 
 
-def _package_matches_output(
-    tmp_path: Path,
-    workbook: Path,
-    document: dict[str, Any],
-    name: str,
-    cell: str,
-    *,
-    pkg: object | None = None,
-) -> None:
+def _package_matches_output(pkg: Any, workbook: Path, document: dict[str, Any], cell: str) -> None:
     catalog, _deps, graph = inverted_graph_parts(workbook, document)
-    loaded = (
-        pkg
-        if pkg is not None
-        else load_package(generate_inverted(workbook, document), tmp_path, name=name)
-    )
     expected = FormulaEvaluator(graph).evaluate([cell])[cell]
     series = _output_series_for_cell(catalog, cell)
-    got = call_compute(loaded, series.series_id, named_input_kwargs(loaded, catalog, graph))
+    got = call_compute(pkg, series.series_id, named_input_kwargs(pkg, catalog, graph))
     assert _scalar(got) == pytest.approx(expected)
 
 
@@ -97,9 +85,7 @@ def test_sum_of_bound_series_emits_runtime_helper(tmp_path: Path) -> None:
     assert invoke_public_compute(
         pkg, pkg.compute_out, dict(src=pkg.data.SRC.with_nested((1.5, 2.5)))
     ) == pytest.approx(4.0)
-    _package_matches_output(
-        tmp_path, workbook, range_sum_bindings(), "a27_sum_emit", "Outputs!Z1", pkg=pkg
-    )
+    _package_matches_output(pkg, workbook, range_sum_bindings(), "Outputs!Z1")
 
 
 def test_sum_of_series_window_takes_only_the_range(tmp_path: Path) -> None:
@@ -128,7 +114,7 @@ def test_sum_of_series_window_takes_only_the_range(tmp_path: Path) -> None:
     assert invoke_public_compute(
         pkg, pkg.compute_out, dict(src=pkg.data.SRC.with_nested((1.0, 2.0, 100.0)))
     ) == pytest.approx(3.0)
-    _package_matches_output(tmp_path, workbook, document, "a27_sum_window_eval", "Outputs!Z1")
+    _package_matches_output(pkg, workbook, document, "Outputs!Z1")
 
 
 def test_sumproduct_of_bound_series_matches_evaluator(tmp_path: Path) -> None:
@@ -163,7 +149,7 @@ def test_sumproduct_of_bound_series_matches_evaluator(tmp_path: Path) -> None:
             right=pkg.data.RIGHT.with_nested((3.0, 4.0)),
         ),
     ) == pytest.approx(11.0)
-    _package_matches_output(tmp_path, workbook, document, "a27_sumproduct_eval", "Outputs!Z1")
+    _package_matches_output(pkg, workbook, document, "Outputs!Z1")
 
 
 def test_sum_whole_column_matches_evaluator(tmp_path: Path) -> None:
@@ -190,7 +176,7 @@ def test_sum_whole_column_matches_evaluator(tmp_path: Path) -> None:
     assert invoke_public_compute(
         pkg, pkg.compute_out, dict(src=pkg.data.SRC.with_nested((1.0, 2.0)))
     ) == pytest.approx(3.0)
-    _package_matches_output(tmp_path, workbook, document, "a27_whole_col_eval", "Outputs!Z1")
+    _package_matches_output(pkg, workbook, document, "Outputs!Z1")
 
 
 def test_sum_whole_row_matches_evaluator(tmp_path: Path) -> None:
@@ -209,7 +195,7 @@ def test_sum_whole_row_matches_evaluator(tmp_path: Path) -> None:
     assert invoke_public_compute(
         pkg, pkg.compute_out, dict(src=pkg.data.SRC.with_nested((1.0, 2.0)))
     ) == pytest.approx(3.0)
-    _package_matches_output(tmp_path, workbook, document, "a27_whole_row_eval", "Outputs!Z1")
+    _package_matches_output(pkg, workbook, document, "Outputs!Z1")
 
 
 def test_sum_cross_sheet_range_matches_evaluator(tmp_path: Path) -> None:
@@ -230,7 +216,7 @@ def test_sum_cross_sheet_range_matches_evaluator(tmp_path: Path) -> None:
     assert invoke_public_compute(pkg, pkg.compute_out, dict(left=1.0, right=2.0)) == pytest.approx(
         3.0
     )
-    _package_matches_output(tmp_path, workbook, document, "a27_cross_eval", "Outputs!Z1")
+    _package_matches_output(pkg, workbook, document, "Outputs!Z1")
 
 
 def test_sum_range_with_unbound_cell_fails_closed(tmp_path: Path) -> None:
@@ -304,9 +290,7 @@ def test_sum_if_of_bound_series_emits_runtime_helper(tmp_path: Path) -> None:
     assert invoke_public_compute(
         pkg, pkg.compute_out, dict(src=pkg.data.SRC.with_nested((1.0, 2.0)))
     ) == pytest.approx(3.0)
-    _package_matches_output(
-        tmp_path, workbook, range_sum_if_bindings(), "a27_sum_if_emit", "Outputs!Z1", pkg=pkg
-    )
+    _package_matches_output(pkg, workbook, range_sum_if_bindings(), "Outputs!Z1")
 
 
 def test_sum_if_then_else_ranges_match_evaluator(tmp_path: Path) -> None:
@@ -352,7 +336,7 @@ def test_sum_if_then_else_ranges_match_evaluator(tmp_path: Path) -> None:
             else_s=pkg.data.ELSE_S.with_nested((100.0, 200.0)),
         ),
     ) == pytest.approx(120.0)
-    _package_matches_output(tmp_path, workbook, document, "a27_sum_if_else_eval", "Outputs!Z1")
+    _package_matches_output(pkg, workbook, document, "Outputs!Z1")
 
 
 def test_sum_if_scalar_else_and_nested_if_match_evaluator(tmp_path: Path) -> None:
@@ -410,12 +394,8 @@ def test_sum_if_scalar_else_and_nested_if_match_evaluator(tmp_path: Path) -> Non
             else_s=pkg.data.ELSE_S.with_nested((100.0, 200.0)),
         ),
     ) == pytest.approx(200.0)
-    _package_matches_output(
-        tmp_path, workbook, document, "a27_sum_if_nested_eval", "Outputs!Z1", pkg=pkg
-    )
-    _package_matches_output(
-        tmp_path, workbook, document, "a27_sum_if_nested_eval", "Outputs!Z2", pkg=pkg
-    )
+    _package_matches_output(pkg, workbook, document, "Outputs!Z1")
+    _package_matches_output(pkg, workbook, document, "Outputs!Z2")
 
 
 def test_sum_if_2d_range_matches_evaluator(tmp_path: Path) -> None:
@@ -452,7 +432,7 @@ def test_sum_if_2d_range_matches_evaluator(tmp_path: Path) -> None:
             right=pkg.data.RIGHT.with_nested((-2.0, 4.0)),
         ),
     ) == pytest.approx(8.0)
-    _package_matches_output(tmp_path, workbook, document, "a27_sum_if_2d_eval", "Outputs!Z1")
+    _package_matches_output(pkg, workbook, document, "Outputs!Z1")
 
 
 def test_sum_if_broadcast_scalar_equals_matches_evaluator(tmp_path: Path) -> None:
@@ -494,7 +474,7 @@ def test_sum_if_broadcast_scalar_equals_matches_evaluator(tmp_path: Path) -> Non
             needle=2.0,
         ),
     ) == pytest.approx(20.0)
-    _package_matches_output(tmp_path, workbook, document, "a27_sum_if_eq_eval", "Outputs!Z1")
+    _package_matches_output(pkg, workbook, document, "Outputs!Z1")
 
 
 def test_sum_if_window_of_longer_series_matches_evaluator(tmp_path: Path) -> None:
@@ -527,7 +507,7 @@ def test_sum_if_window_of_longer_series_matches_evaluator(tmp_path: Path) -> Non
     assert invoke_public_compute(
         pkg, pkg.compute_out, dict(src=pkg.data.SRC.with_nested((-1.0, 2.0, 100.0)))
     ) == pytest.approx(2.0)
-    _package_matches_output(tmp_path, workbook, document, "a27_sum_if_window_eval", "Outputs!Z1")
+    _package_matches_output(pkg, workbook, document, "Outputs!Z1")
 
 
 def range_sumproduct_if_workbook(tmp_path: Path) -> Path:
@@ -560,14 +540,7 @@ def test_sumproduct_if_of_bound_series_emits_runtime_helper(tmp_path: Path) -> N
     assert invoke_public_compute(
         pkg, pkg.compute_out, dict(src=pkg.data.SRC.with_nested((1.0, 2.0)))
     ) == pytest.approx(3.0)
-    _package_matches_output(
-        tmp_path,
-        workbook,
-        range_sumproduct_if_bindings(),
-        "a27_sumproduct_if_emit",
-        "Outputs!Z1",
-        pkg=pkg,
-    )
+    _package_matches_output(pkg, workbook, range_sumproduct_if_bindings(), "Outputs!Z1")
 
 
 def range_average_if_workbook(tmp_path: Path) -> Path:
@@ -620,14 +593,7 @@ def test_average_if_of_bound_series_emits_runtime_helper(tmp_path: Path) -> None
     assert invoke_public_compute(
         pkg, pkg.compute_out, dict(src=pkg.data.SRC.with_nested((1.0, 2.0)))
     ) == pytest.approx(1.5)
-    _package_matches_output(
-        tmp_path,
-        workbook,
-        range_average_if_bindings(),
-        "a27_average_if_emit",
-        "Outputs!Z1",
-        pkg=pkg,
-    )
+    _package_matches_output(pkg, workbook, range_average_if_bindings(), "Outputs!Z1")
 
 
 def test_max_if_of_bound_series_emits_runtime_helper(tmp_path: Path) -> None:
@@ -643,9 +609,7 @@ def test_max_if_of_bound_series_emits_runtime_helper(tmp_path: Path) -> None:
     assert invoke_public_compute(
         pkg, pkg.compute_out, dict(src=pkg.data.SRC.with_nested((1.0, 4.0)))
     ) == pytest.approx(4.0)
-    _package_matches_output(
-        tmp_path, workbook, range_max_if_bindings(), "a27_max_if_emit", "Outputs!Z1", pkg=pkg
-    )
+    _package_matches_output(pkg, workbook, range_max_if_bindings(), "Outputs!Z1")
 
 
 def test_average_if_then_else_ranges_match_evaluator(tmp_path: Path) -> None:
@@ -691,7 +655,7 @@ def test_average_if_then_else_ranges_match_evaluator(tmp_path: Path) -> None:
             else_s=pkg.data.ELSE_S.with_nested((100.0, 200.0)),
         ),
     ) == pytest.approx(60.0)
-    _package_matches_output(tmp_path, workbook, document, "a27_average_if_else_eval", "Outputs!Z1")
+    _package_matches_output(pkg, workbook, document, "Outputs!Z1")
 
 
 def test_max_if_negative_then_skips_omitted_else(tmp_path: Path) -> None:
@@ -731,7 +695,7 @@ def test_max_if_negative_then_skips_omitted_else(tmp_path: Path) -> None:
             then_s=pkg.data.THEN_S.with_nested((-10.0, -20.0)),
         ),
     ) == pytest.approx(-20.0)
-    _package_matches_output(tmp_path, workbook, document, "a27_max_if_neg_eval", "Outputs!Z1")
+    _package_matches_output(pkg, workbook, document, "Outputs!Z1")
 
 
 def test_averageif_is_not_rewritten_as_array_if(tmp_path: Path) -> None:
@@ -943,7 +907,7 @@ def test_count_of_bound_series_emits_xl_count(tmp_path: Path) -> None:
         )
         == ".."
     )
-    _package_matches_output(tmp_path, workbook, document, "a27_count_eval", "out!A1", pkg=pkg)
+    _package_matches_output(pkg, workbook, document, "out!A1")
 
 
 def test_count_of_series_window_takes_only_the_range(tmp_path: Path) -> None:
@@ -978,7 +942,7 @@ def test_count_of_series_window_takes_only_the_range(tmp_path: Path) -> None:
         )
         == 1
     )
-    _package_matches_output(tmp_path, workbook, document, "a27_count_window_eval", "Outputs!Z1")
+    _package_matches_output(pkg, workbook, document, "Outputs!Z1")
 
 
 def test_count_blank_neighbor_matches_evaluator(tmp_path: Path) -> None:
@@ -1008,14 +972,13 @@ def test_count_empty_argument_is_not_counted(tmp_path: Path, formula: str) -> No
         series_entry("v0", "Engine!A1", direction="constant"),
         series_entry("result", "Engine!B5", direction="output"),
     )
-    modules = generate_inverted(workbook, document)
+    pkg = assert_package_matches_evaluator(workbook, document, tmp_path, "a27_count_empty")
     count_line = next(
         line.strip()
-        for line in modules["internals.py"].splitlines()
+        for line in inspect.getsource(pkg.internals).splitlines()
         if "xl_count(" in line and not line.strip().startswith("from ")
     )
     assert "None" in count_line
-    assert_package_matches_evaluator(workbook, document, tmp_path, "a27_count_empty")
 
 
 def test_count_skips_error_cell_in_bound_series(tmp_path: Path) -> None:
@@ -1032,11 +995,9 @@ def test_count_skips_error_cell_in_bound_series(tmp_path: Path) -> None:
         series_entry("out", "out!A1", layout="scalar", direction="output"),
     )
     catalog, _deps, graph = inverted_graph_parts(workbook, document)
-    modules = generate_inverted(workbook, document)
-    pkg = load_package(modules, tmp_path, name="a27_count_error")
+    pkg = assert_package_matches_evaluator(workbook, document, tmp_path, "a27_count_error")
     got = invoke_public_compute(pkg, pkg.compute_out, named_input_kwargs(pkg, catalog, graph))
     assert got == 1
-    assert_package_matches_evaluator(workbook, document, tmp_path, "a27_count_error_eval")
 
 
 def test_sum_if_at_operator_has_no_formula_ast(tmp_path: Path) -> None:

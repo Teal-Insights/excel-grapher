@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 
 import yaml
@@ -31,18 +30,8 @@ def _skill_files(root: Path) -> dict[str, str]:
     return files
 
 
-def _sync_skill_tree(source: Path, dest: Path) -> None:
-    if dest.exists():
-        shutil.rmtree(dest)
-    shutil.copytree(source, dest)
-
-
-def test_generate_agent_facing_skill_copies() -> None:
-    """Sync the consumer package from the canonical tree.
-
-    This repository does not install the skill for its own agents.
-    """
-    _sync_skill_tree(_CANONICAL, _EXTRA_PACKAGE_COPY)
+def test_packaged_skill_matches_canonical_tree() -> None:
+    """Check the committed copy without modifying the checkout."""
     assert _skill_files(_EXTRA_PACKAGE_COPY) == _skill_files(_CANONICAL)
     assert not _AGENTS_COPY.exists()
     assert not _CURSOR_COPY.exists()

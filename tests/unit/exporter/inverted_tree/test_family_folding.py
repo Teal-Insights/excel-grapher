@@ -13,6 +13,7 @@ embeds the host's own key is a template over it.
 
 from __future__ import annotations
 
+import inspect
 import re
 from pathlib import Path
 from typing import Any
@@ -25,7 +26,6 @@ from excel_grapher.exporter.inverted_tree.ast_emit import _neighbor_host_cells
 from tests.unit.exporter.inverted_tree.helpers import (
     assert_package_matches_evaluator,
     bindings_document,
-    generate_inverted,
     invoke_public_compute,
     series_entry,
     write_workbook,
@@ -53,13 +53,12 @@ def _cumulative_bindings(years: int) -> dict[str, Any]:
 
 
 def test_relative_range_start_pinned_to_the_first_column_is_literal(tmp_path: Path) -> None:
-    modules = generate_inverted(_cumulative_workbook(tmp_path, 6), _cumulative_bindings(6))
-    internals = modules["internals.py"]
-    assert "span(data.TIME_PERIOD_AXIS, 2020, time_period)" in internals
-    assert "time_period ==" not in internals
-    assert_package_matches_evaluator(
+    pkg = assert_package_matches_evaluator(
         _cumulative_workbook(tmp_path, 6), _cumulative_bindings(6), tmp_path, "cumulative_rel"
     )
+    internals = inspect.getsource(pkg.internals)
+    assert "span(data.TIME_PERIOD_AXIS, 2020, time_period)" in internals
+    assert "time_period ==" not in internals
 
 
 def _vintage_workbook(tmp_path: Path) -> Path:
@@ -117,16 +116,15 @@ def _vintage_bindings() -> dict[str, Any]:
 
 
 def test_triangular_range_end_follows_the_host_period(tmp_path: Path) -> None:
-    modules = generate_inverted(_vintage_workbook(tmp_path), _vintage_bindings())
-    internals = modules["internals.py"]
+    pkg = assert_package_matches_evaluator(
+        _vintage_workbook(tmp_path), _vintage_bindings(), tmp_path, "vintage_triangle"
+    )
+    internals = inspect.getsource(pkg.internals)
     assert (
         "xl_sum(view(vintage, rows=span(data.ISSUANCE_YEAR_AXIS, 2024, time_period), "
         "cols=(time_period,)))"
     ) in internals
     assert "time_period ==" not in internals
-    pkg = assert_package_matches_evaluator(
-        _vintage_workbook(tmp_path), _vintage_bindings(), tmp_path, "vintage_triangle"
-    )
     outstanding = invoke_public_compute(
         pkg, pkg.compute_outstanding, dict(vintage=pkg.data.VINTAGE_DEFAULT)
     )
@@ -216,14 +214,14 @@ def _expanding_sum_bindings() -> dict[str, Any]:
 def _assert_expanding_sum_is_one_span(tmp_path: Path, *, pin_start: bool, name: str) -> None:
     workbook = _expanding_sum_workbook(tmp_path, pin_start=pin_start)
     document = _expanding_sum_bindings()
-    internals = generate_inverted(workbook, document)["internals.py"]
+    pkg = assert_package_matches_evaluator(workbook, document, tmp_path, name)
+    internals = inspect.getsource(pkg.internals)
     assert (
         "xl_sum(view(vintage, rows=span(data.ISSUANCE_YEAR_AXIS, 2024, time_period), "
         "cols=(time_period,)))"
     ) in internals
     assert internals.count("span(") == 1
     assert "if time_period ==" not in internals
-    pkg = assert_package_matches_evaluator(workbook, document, tmp_path, name)
     interest = invoke_public_compute(
         pkg, pkg.compute_interest, dict(vintage=pkg.data.VINTAGE_DEFAULT)
     )
@@ -273,14 +271,14 @@ def _rolling_vintage_workbook(tmp_path: Path) -> Path:
 def test_rolling_vintage_window_keeps_a_moving_origin(tmp_path: Path) -> None:
     workbook = _rolling_vintage_workbook(tmp_path)
     document = _expanding_sum_bindings()
-    internals = generate_inverted(workbook, document)["internals.py"]
+    pkg = assert_package_matches_evaluator(workbook, document, tmp_path, "rolling_vintage")
+    internals = inspect.getsource(pkg.internals)
     assert (
         "xl_sum(view(vintage, rows=span(data.ISSUANCE_YEAR_AXIS, time_period - 1, time_period), "
         "cols=(time_period,)))"
     ) in internals
     assert "span(data.ISSUANCE_YEAR_AXIS, 2024, time_period)" not in internals
     assert "if time_period ==" not in internals
-    pkg = assert_package_matches_evaluator(workbook, document, tmp_path, "rolling_vintage")
     interest = invoke_public_compute(
         pkg, pkg.compute_interest, dict(vintage=pkg.data.VINTAGE_DEFAULT)
     )
@@ -321,13 +319,12 @@ def _terms_bindings() -> dict[str, Any]:
 
 
 def test_label_keys_built_from_the_host_key_are_templates(tmp_path: Path) -> None:
-    modules = generate_inverted(_terms_workbook(tmp_path), _terms_bindings())
-    internals = modules["internals.py"]
-    assert "terms[f'Grace {country}']" in internals
-    assert not re.search(r"if country ==", internals)
     pkg = assert_package_matches_evaluator(
         _terms_workbook(tmp_path), _terms_bindings(), tmp_path, "terms_template"
     )
+    internals = inspect.getsource(pkg.internals)
+    assert "terms[f'Grace {country}']" in internals
+    assert not re.search(r"if country ==", internals)
     assert (
         invoke_public_compute(pkg, pkg.compute_doubled, dict(terms=pkg.data.TERMS_DEFAULT))["Kenya"]
         == 6.0
@@ -377,17 +374,16 @@ def _aged_bindings() -> dict[str, Any]:
 
 
 def test_branch_conditions_name_axis_relations_not_coordinate_lists(tmp_path: Path) -> None:
-    modules = generate_inverted(_aged_workbook(tmp_path), _aged_bindings())
-    internals = modules["internals.py"]
+    pkg = assert_package_matches_evaluator(
+        _aged_workbook(tmp_path), _aged_bindings(), tmp_path, "aged_conditions"
+    )
+    internals = inspect.getsource(pkg.internals)
     assert "if issuance_year == time_period:" in internals
     assert (
         "elif time_period - issuance_year >= 1:" in internals
         or "elif time_period - issuance_year <= -1:" in internals
     )
     assert "_coordinate in ((" not in internals
-    pkg = assert_package_matches_evaluator(
-        _aged_workbook(tmp_path), _aged_bindings(), tmp_path, "aged_conditions"
-    )
     aged = invoke_public_compute(pkg, pkg.compute_aged, dict(vintage=pkg.data.VINTAGE_DEFAULT))
     assert aged[2025, 2027] == 2 * 33.0
     assert aged[2026, 2024] == 0.0
@@ -404,10 +400,10 @@ def test_horizon_boundaries_are_period_comparisons(tmp_path: Path) -> None:
         series_entry("flow", "Sheet!B2:F2", layout="series", direction="input", header_row=1),
         series_entry("scaled", "Sheet!B3:F3", layout="series", direction="output", header_row=1),
     )
-    internals = generate_inverted(workbook, document)["internals.py"]
+    pkg = assert_package_matches_evaluator(workbook, document, tmp_path, "horizon_conditions")
+    internals = inspect.getsource(pkg.internals)
     assert "if time_period >= 2027:" in internals
     assert "_coordinate in ((" not in internals
-    assert_package_matches_evaluator(workbook, document, tmp_path, "horizon_conditions")
 
 
 def _ledger_workbook(tmp_path: Path) -> Path:
@@ -461,16 +457,15 @@ def _ledger_bindings() -> dict[str, Any]:
 
 
 def test_unions_of_axis_families_stay_conditions(tmp_path: Path) -> None:
-    modules = generate_inverted(_ledger_workbook(tmp_path), _ledger_bindings())
-    internals = modules["internals.py"]
+    pkg = assert_package_matches_evaluator(
+        _ledger_workbook(tmp_path), _ledger_bindings(), tmp_path, "ledger_unions"
+    )
+    internals = inspect.getsource(pkg.internals)
     assert (
         "if (country == 'France' and time_period == 2024) or "
         "(country == 'Kenya' and time_period <= 2025):"
     ) in internals
     assert ") in ((" not in internals
-    pkg = assert_package_matches_evaluator(
-        _ledger_workbook(tmp_path), _ledger_bindings(), tmp_path, "ledger_unions"
-    )
     ledger = invoke_public_compute(pkg, pkg.compute_ledger, dict(vintage=pkg.data.VINTAGE_DEFAULT))
     assert ledger["Kenya", "base", 2026] == 2 * 42.0
 
@@ -530,12 +525,12 @@ def _assert_string_passthrough_folds(
 ) -> None:
     workbook = _string_passthrough_workbook(tmp_path, name=f"{name}.xlsx")
     document = _string_passthrough_bindings(label_key=label_key, year_key=year_key)
-    internals = generate_inverted(workbook, document)["internals.py"]
+    pkg = assert_package_matches_evaluator(workbook, document, tmp_path, name)
+    internals = inspect.getsource(pkg.internals)
     assert "labels[tenor]" in internals
     assert not re.search(r"if tenor ==", internals)
     for label in _STRING_LABELS:
         assert f"labels[{label!r}]" not in internals
-    pkg = assert_package_matches_evaluator(workbook, document, tmp_path, name)
     years = invoke_public_compute(pkg, pkg.compute_years, dict(labels=pkg.data.LABELS_DEFAULT))
     assert years["1 Year"] == 1
     assert years["2 Year"] == 2
@@ -559,14 +554,14 @@ def test_string_key_left_width_split_keeps_two_families(tmp_path: Path) -> None:
         tmp_path, widths=_LEFT_WIDTHS_SPLIT, name="labels_split.xlsx"
     )
     document = _string_passthrough_bindings(label_key="VARIANT", year_key="TENOR")
-    internals = generate_inverted(workbook, document)["internals.py"]
+    pkg = assert_package_matches_evaluator(workbook, document, tmp_path, "string_left_split")
+    internals = inspect.getsource(pkg.internals)
     assert internals.count("labels[tenor]") == 2
     assert "xl_left(labels[tenor], 1)" in internals
     assert "xl_left(labels[tenor], 2)" in internals
     assert re.search(r"if tenor == '10 Year':", internals)
     for label in _STRING_LABELS:
         assert f"labels[{label!r}]" not in internals
-    pkg = assert_package_matches_evaluator(workbook, document, tmp_path, "string_left_split")
     years = invoke_public_compute(pkg, pkg.compute_years, dict(labels=pkg.data.LABELS_DEFAULT))
     assert years["1 Year"] == 1
     assert years["2 Year"] == 2
@@ -585,12 +580,12 @@ def test_string_key_unequal_to_host_stays_literal(tmp_path: Path) -> None:
     }
     workbook = write_workbook(tmp_path / "labels_cross.xlsx", {"Data": cells})
     document = _string_passthrough_bindings(label_key="VARIANT", year_key="TENOR")
-    internals = generate_inverted(workbook, document)["internals.py"]
+    pkg = assert_package_matches_evaluator(workbook, document, tmp_path, "string_unequal")
+    internals = inspect.getsource(pkg.internals)
     assert "labels[tenor]" not in internals
     assert "labels['2 Year']" in internals
     assert "labels['10 Year']" in internals
     assert "labels['1 Year']" in internals
-    pkg = assert_package_matches_evaluator(workbook, document, tmp_path, "string_unequal")
     years = invoke_public_compute(pkg, pkg.compute_years, dict(labels=pkg.data.LABELS_DEFAULT))
     assert years["1 Year"] == 2
     assert years["2 Year"] == 1
@@ -655,7 +650,8 @@ def _assert_iso3_remap_is_one_family(
     """Lockstep ISO3/name pairing is one dict lookup, not a host-key if-ladder."""
     workbook = _iso3_remap_workbook(tmp_path, formulas=("=B2", "=B3", "=B4"))
     document = _iso3_remap_bindings(catalog_key=catalog_key, host_key=host_key)
-    internals = generate_inverted(workbook, document)["internals.py"]
+    pkg = assert_package_matches_evaluator(workbook, document, tmp_path, name)
+    internals = inspect.getsource(pkg.internals)
     host_var = host_key.lower()
     assert not re.search(rf"if {host_var} ==", internals)
     assert "catalog_ifs['Bangladesh']" not in internals
@@ -665,7 +661,6 @@ def _assert_iso3_remap_is_one_family(
     for code, country in zip(_ISO3_CODES, _COUNTRY_NAMES, strict=True):
         assert repr(code) in internals
         assert repr(country) in internals
-    pkg = assert_package_matches_evaluator(workbook, document, tmp_path, name)
     result = invoke_public_compute(
         pkg, pkg.compute_trigger_ifs, dict(catalog_ifs=pkg.data.CATALOG_IFS_DEFAULT)
     )
@@ -691,13 +686,13 @@ def test_neighbor_string_key_is_not_a_host_key_remap(tmp_path: Path) -> None:
     """A mixed reference to a neighboring row stays a literal, not a remap."""
     workbook = _iso3_remap_workbook(tmp_path, formulas=("=B3", "=B4", "=B2"))
     document = _iso3_remap_bindings(catalog_key="REF_AREA", host_key="REF_AREA")
-    internals = generate_inverted(workbook, document)["internals.py"]
+    pkg = assert_package_matches_evaluator(workbook, document, tmp_path, "iso3_neighbor")
+    internals = inspect.getsource(pkg.internals)
     assert re.search(r"if ref_area ==", internals)
     assert "catalog_ifs['Benin']" in internals
     assert "catalog_ifs['Bhutan']" in internals
     assert "catalog_ifs['Bangladesh']" in internals
     assert re.search(r"catalog_ifs\[\w+\[ref_area\]\]", internals) is None
-    pkg = assert_package_matches_evaluator(workbook, document, tmp_path, "iso3_neighbor")
     result = invoke_public_compute(
         pkg, pkg.compute_trigger_ifs, dict(catalog_ifs=pkg.data.CATALOG_IFS_DEFAULT)
     )

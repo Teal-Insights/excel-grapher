@@ -9,6 +9,7 @@ import pytest
 from excel_grapher.exporter.inverted_tree.errors import InvertedTreeExportError
 from tests.unit.exporter.inverted_tree.helpers import (
     bindings_document,
+    compute_scalar_cases,
     generate_inverted,
     invoke_public_compute,
     load_package,
@@ -56,19 +57,29 @@ def _compute(
     return invoke_public_compute(package, package.compute_result, {})
 
 
+_CASES = [
+    ('=SUMIFS(C1:C4,A1:A4,"a",B1:B4,">1")', 27.0),
+    ("=SUMIFS(C1:C4,B1:B4,2)", 25.0),
+    ("=SUMIFS(C1:C4,B1:B4,E1)", 25.0),
+    ('=SUMIFS(C1:C4,A1:A4,"A",B1:B4,"<>2")', 17.0),
+    ('=SUMIFS(C1:C4,A1:A4,"?",B1:B4,"<3",B1:B4,">=2")', 25.0),
+    ('=SUMIFS(C1:C4,A1:A4,"z*")', 0.0),
+]
+
+
+@pytest.fixture(scope="module")
+def scalar_results(tmp_path_factory: pytest.TempPathFactory) -> dict[str, object]:
+    return compute_scalar_cases(
+        tmp_path_factory.mktemp("sumifs"), _CELLS, [formula for formula, _ in _CASES]
+    )
+
+
 @pytest.mark.parametrize(
-    "formula, expected",
-    [
-        ('=SUMIFS(C1:C4,A1:A4,"a",B1:B4,">1")', 27.0),
-        ("=SUMIFS(C1:C4,B1:B4,2)", 25.0),
-        ("=SUMIFS(C1:C4,B1:B4,E1)", 25.0),
-        ('=SUMIFS(C1:C4,A1:A4,"A",B1:B4,"<>2")', 17.0),
-        ('=SUMIFS(C1:C4,A1:A4,"?",B1:B4,"<3",B1:B4,">=2")', 25.0),
-        ('=SUMIFS(C1:C4,A1:A4,"z*")', 0.0),
-    ],
+    ("formula", "expected"),
+    _CASES,
 )
-def test_sumifs_export(tmp_path: Path, formula: str, expected: float) -> None:
-    assert _compute(tmp_path, _CELLS, formula) == pytest.approx(expected)
+def test_sumifs_export(scalar_results: dict[str, object], formula: str, expected: float) -> None:
+    assert scalar_results[formula] == pytest.approx(expected)
 
 
 @pytest.mark.parametrize(

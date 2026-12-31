@@ -47,15 +47,6 @@ def test_formatting_is_idempotent() -> None:
     assert format_qmd_source(once, "demo.qmd") == once
 
 
-def test_repository_qmd_sources_are_formatted() -> None:
-    qmd_files = sorted(Path("examples").rglob("*.qmd"))
-    assert qmd_files, "expected at least one .qmd source under examples/"
-
-    unformatted = [
-        path
-        for path in qmd_files
-        if format_qmd_source(path.read_text(encoding="utf-8"), path.name)
-        != path.read_text(encoding="utf-8")
-    ]
-
-    assert unformatted == []
+def test_repository_has_qmd_sources() -> None:
+    # CI runs scripts/format_qmd.py --check over the entire tree once.
+    assert any(Path("examples").rglob("*.qmd")), "expected at least one .qmd source under examples/"

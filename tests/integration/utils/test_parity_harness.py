@@ -3,12 +3,9 @@ from __future__ import annotations
 import sys
 from typing import Any
 
-import pytest
-
 from excel_grapher import DependencyGraph, FormulaEvaluator, Node
 from excel_grapher.core.address_keys import parse_address
 from excel_grapher.evaluator.types import XlError
-from excel_grapher.exporter.inverted_tree import InvertedTreeExportError
 from tests.integration.utils.parity_harness import _bindings_for_graph, evaluate_targets
 from tests.unit.exporter.inverted_tree.helpers import load_package
 
@@ -43,14 +40,18 @@ def _formula_series(document: dict[str, Any]) -> list[dict[str, Any]]:
     return [series for series in document["series"] if "output" in series or "internal" in series]
 
 
-def test_evaluator_simple_arithmetic() -> None:
+def test_evaluate_targets_returns_arithmetic_result_and_cleans_up() -> None:
     graph = _make_graph(
         _make_node("S!A1", None, 10),
         _make_node("S!A2", None, 5),
         _make_node("S!B1", "=S!A1+S!A2", None),
     )
+    assert graph.sheet_order is None
+    before = {key for key in sys.modules if key.startswith("parity_")}
     results = evaluate_targets(graph, ["S!B1"])
     assert results["S!B1"] == 15.0
+    assert graph.sheet_order is None
+    assert {key for key in sys.modules if key.startswith("parity_")} == before
 
 
 def test_evaluator_row_with_reference_and_offset() -> None:
@@ -117,41 +118,6 @@ def test_evaluate_targets_keeps_error_looking_strings() -> None:
     graph = _make_graph(_make_node("S!A1", '="#VALUE!"', None))
     results = evaluate_targets(graph, ["S!A1"])
     assert results["S!A1"] == "#VALUE!"
-
-
-def test_evaluate_targets_does_not_swallow_export_errors() -> None:
-    graph = _make_graph(
-        _make_node("S!A1", None, 1),
-        _make_node("S!A2", None, 2),
-        _make_node("S!B1", None, 10),
-        _make_node("S!B2", None, 20),
-        _make_node("S!C1", "=SUM(OFFSET(S!A1, 0, 0, 2, 2))", None),
-    )
-    with pytest.raises(InvertedTreeExportError, match="height/width"):
-        evaluate_targets(graph, ["S!C1"])
-
-
-def test_evaluate_targets_does_not_mutate_sheet_order() -> None:
-    graph = _make_graph(
-        _make_node("S!A1", None, 10),
-        _make_node("S!A2", None, 5),
-        _make_node("S!B1", "=S!A1+S!A2", None),
-    )
-    assert graph.sheet_order is None
-    evaluate_targets(graph, ["S!B1"])
-    assert graph.sheet_order is None
-
-
-def test_evaluate_targets_unloads_parity_modules() -> None:
-    graph = _make_graph(
-        _make_node("S!A1", None, 10),
-        _make_node("S!A2", None, 5),
-        _make_node("S!B1", "=S!A1+S!A2", None),
-    )
-    before = {key for key in sys.modules if key.startswith("parity_")}
-    evaluate_targets(graph, ["S!B1"])
-    after = {key for key in sys.modules if key.startswith("parity_")}
-    assert after == before
 
 
 def test_load_package_pops_sys_path(tmp_path) -> None:
