@@ -318,6 +318,7 @@ def compute_scalar_cases(
     Keep outputs on one row for ROW() tests, beyond the input columns A:G.
     Only plain results escape this helper, never imported package state.
     """
+    assert len(formulas) == len(set(formulas))
     outputs = {f"{get_column_letter(i)}{row}": formula for i, formula in enumerate(formulas, 8)}
     assert not cells.keys() & outputs.keys()
     workbook = write_workbook(tmp_path / "cases.xlsx", {"Engine": {**cells, **outputs}})

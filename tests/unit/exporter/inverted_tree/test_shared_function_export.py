@@ -105,3 +105,8 @@ def test_row_geometry_tracks_series_members(
     internal = package.internals.result()
     assert tuple(internal[year] for year in (2020, 2021, 2022)) == expected
     assert tuple(result[year] for year in (2020, 2021, 2022)) == expected
+
+
+def test_compute_scalar_cases_rejects_duplicate_formulas(tmp_path: Path) -> None:
+    with pytest.raises(AssertionError):
+        compute_scalar_cases(tmp_path, {"A1": 1}, ["=A1+1", "=A1+1"])

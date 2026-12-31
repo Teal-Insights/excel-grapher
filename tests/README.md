@@ -22,12 +22,12 @@ benchmarks and the local workbook pool keep their existing opt-in markers.
 
 ### Selection and CI
 
-`--changed-since REV` compares the current tree to REV, including staged, unstaged
-and untracked files. Renames contribute both paths. The [selection rules](utils/selection.py)
-combine known documentation, CLI, visualization and inverted-tree changes. Export
-changes also run the evaluator, binding and other tests that generate packages.
-Shared code, unrecognized paths, an empty diff or unavailable history leave the
-normal selection intact. Explicit path and marker filters still apply.
+`--changed-since REV` compares the current tree to its merge base with REV, including
+staged, unstaged and untracked files. Renames contribute both paths. The
+[selection rules](utils/selection.py) combine known documentation, CLI, visualization and
+inverted-tree changes. Export changes also run the evaluator, binding and other tests that
+generate packages. Shared code, unrecognized paths, an empty diff or unavailable history
+leave the normal selection intact. Explicit path and marker filters still apply.
 
 Both CI environments use the PR base commit for selection. Main and release builds
 run the full CI selection, and the weekly run disables the runtime cache. The

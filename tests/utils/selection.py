@@ -24,7 +24,8 @@ def changed_paths(root: Path, base: str) -> set[str]:
         return subprocess.check_output(["git", *args], cwd=root, encoding="utf-8")
 
     commit = git("rev-parse", "--verify", "--end-of-options", base + "^{commit}").strip()
-    tracked = git("diff", "--name-only", "--no-renames", "-z", commit, "--")
+    merge_base = git("merge-base", commit, "HEAD").strip()
+    tracked = git("diff", "--name-only", "--no-renames", "-z", merge_base, "--")
     untracked = git("ls-files", "--others", "--exclude-standard", "-z")
     return set((tracked + untracked).split("\0")) - {""}
 
@@ -54,6 +55,8 @@ def affected_tests(changed: Iterable[str]) -> tuple[str, ...]:
                     "tests/integration/grapher/",
                     "tests/integration/exporter/",
                     "tests/unit/exporter/test_",
+                    "tests/unit/semantic_model/",
+                    "tests/unit/test_package_boundaries.py",
                 )
             )
         elif path.startswith(("excel_grapher/cli/", "tests/unit/cli/test_")):
