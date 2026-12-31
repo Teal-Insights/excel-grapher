@@ -12,15 +12,17 @@ even when the cell graph is a DAG; those cycles are kept.
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from excel_grapher.core.address_keys import as_canonical, parse_address
+from excel_grapher.core.address_keys import RangeKey, as_canonical, parse_address
+from excel_grapher.core.types import ExcelRange
 from excel_grapher.semantic_model import CatalogOccupancy as SeriesGraphOccupancy
 
 from .graph import DependencyGraph, GraphReadView, require_materialized_edges
+from .range_index import parse_cell_key_coords, range_key_to_rect, rects_and_cells_disjoint
 
 MIXED_SHEET = "mixed"
 
@@ -145,8 +147,90 @@ def to_series_graph(
 
     pair_count: dict[tuple[str, str], int] = defaultdict(int)
     pair_guarded: dict[tuple[str, str], int] = defaultdict(int)
+    has_ranges = graph.range_edge_count() > 0
+    range_rects: dict[RangeKey, ExcelRange] = {}
+    range_series_counts: dict[RangeKey, Counter[str]] = {}
+    coords_cache: dict[str, tuple[str, int, int] | None] = {}
+
+    def _rect_for(rk: RangeKey) -> ExcelRange:
+        rect = range_rects.get(rk)
+        if rect is None:
+            rect = range_key_to_rect(rk)
+            range_rects[rk] = rect
+        return rect
+
+    def _series_counts_for(rk: RangeKey) -> Counter[str]:
+        counts = range_series_counts.get(rk)
+        if counts is None:
+            counts = Counter(
+                target_series
+                for member in graph.range_members(rk)
+                if (target_series := series_by_key.get(member)) is not None
+            )
+            range_series_counts[rk] = counts
+        return counts
+
+    def _coords_for(key: str) -> tuple[str, int, int] | None:
+        if key not in coords_cache:
+            coords_cache[key] = parse_cell_key_coords(key)
+        return coords_cache[key]
 
     for source_key, source_series in series_by_key.items():
+        range_deps = graph.get_range_dependencies(source_key) if has_ranges else ()
+        if not range_deps:
+            for dep in graph.get_direct_dependencies(source_key):
+                resolved = graph.resolve_endpoint(dep)
+                if resolved is None:
+                    continue
+                target_series = series_by_key.get(resolved)
+                if target_series is None:
+                    continue
+                if source_series == target_series and not include_self_loops:
+                    continue
+                pair = (source_series, target_series)
+                pair_count[pair] += 1
+                if graph.get_direct_edge_attrs(source_key, dep).guard is not None:
+                    pair_guarded[pair] += 1
+            continue
+
+        relevant_directs: list[tuple[str, str, str]] = []
+        direct_coords: list[tuple[str, int, int]] = []
+        for dep in graph.get_direct_dependencies(source_key):
+            resolved = graph.resolve_endpoint(dep)
+            if resolved is None:
+                continue
+            target_series = series_by_key.get(resolved)
+            if target_series is None:
+                continue
+            if source_series == target_series and not include_self_loops:
+                continue
+            relevant_directs.append((dep, resolved, target_series))
+            coords = _coords_for(resolved)
+            if coords is not None:
+                direct_coords.append(coords)
+
+        rects = [_rect_for(rk) for rk in range_deps]
+        if rects_and_cells_disjoint(rects, direct_coords):
+            for dep, _resolved, target_series in relevant_directs:
+                pair = (source_series, target_series)
+                pair_count[pair] += 1
+                if graph.get_direct_edge_attrs(source_key, dep).guard is not None:
+                    pair_guarded[pair] += 1
+            for rk in range_deps:
+                counts = _series_counts_for(rk)
+                if not counts:
+                    continue
+                guarded = graph.get_range_edge_attrs(source_key, rk).guard is not None
+                for target_series, cnt in counts.items():
+                    if source_series == target_series and not include_self_loops:
+                        continue
+                    pair = (source_series, target_series)
+                    pair_count[pair] += cnt
+                    if guarded:
+                        pair_guarded[pair] += cnt
+            continue
+
+        # Overlap fallback for this cell only: exact unique-target union + merged guards.
         for dep in graph.get_dependencies(source_key):
             resolved = graph.resolve_endpoint(dep)
             if resolved is None:
