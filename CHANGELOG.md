@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v25.11.2 (2026-12-31)
+
+### Bug Fixes
+
+- **grapher**: Budget max_edges against stored compact edges
+  ([#1188](https://github.com/Teal-Insights/excel-grapher/pull/1188),
+  [`9a3e907`](https://github.com/Teal-Insights/excel-grapher/commit/9a3e9072f3ae55e6fce5515a29c01fa7ea8e4ce4))
+
+- **grapher**: Fix array-IF precheck, frontier diagnostics, and exact rect union
+  ([#1188](https://github.com/Teal-Insights/excel-grapher/pull/1188),
+  [`9a3e907`](https://github.com/Teal-Insights/excel-grapher/commit/9a3e9072f3ae55e6fce5515a29c01fa7ea8e4ce4))
+
+
 ## v25.11.1 (2026-12-31)
 
 ### Bug Fixes
