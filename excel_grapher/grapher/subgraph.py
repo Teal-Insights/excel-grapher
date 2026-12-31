@@ -3,11 +3,14 @@ from __future__ import annotations
 import copy
 from collections import deque
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from typing import Literal
 
-from excel_grapher.core.address_keys import normalize_key
+from excel_grapher.core.address_keys import RangeKey, normalize_key
 
 from .graph import DependencyGraph, require_materialized_edges
 from .node import NodeKey, copy_node
+from .range_index import parse_cell_key_coords, range_key_to_rect
 
 
 def select_shortest_path_subgraph(
@@ -124,10 +127,25 @@ def _validate_limits(*, max_path_length: int | None, max_paths: int | None) -> N
         raise ValueError("max_paths must be > 0 when provided")
 
 
-def _resolved_neighbors(graph: DependencyGraph, key: NodeKey, *, directed: bool) -> list[NodeKey]:
-    raw_neighbors: Iterable[NodeKey] = graph.get_dependencies(key)
+_RangeParentTag = tuple[Literal["fwd", "rev"], RangeKey]
+
+
+@dataclass(frozen=True, slots=True)
+class _ShortestParentDAG:
+    """Compact shortest-path parent DAG separating direct cell and range hops."""
+
+    cell_parents: dict[NodeKey, list[NodeKey]]
+    range_parents: dict[NodeKey, list[_RangeParentTag]]
+    fwd_range_parents: dict[RangeKey, list[NodeKey]]
+    rev_range_parents: dict[RangeKey, list[NodeKey]]
+
+
+def _resolved_direct_neighbors(
+    graph: DependencyGraph, key: NodeKey, *, directed: bool
+) -> list[NodeKey]:
+    raw_neighbors: Iterable[NodeKey] = graph.get_direct_dependencies(key)
     if not directed:
-        raw_neighbors = (*raw_neighbors, *graph.get_dependents(key))
+        raw_neighbors = (*raw_neighbors, *graph.get_direct_dependents(key))
 
     neighbors: list[NodeKey] = []
     seen: set[NodeKey] = set()
@@ -145,36 +163,118 @@ def _bfs_shortest_parents(
     source: NodeKey,
     *,
     directed: bool,
-) -> tuple[dict[NodeKey, int], dict[NodeKey, list[NodeKey]]]:
+    target: NodeKey | None = None,
+) -> tuple[dict[NodeKey, int], _ShortestParentDAG]:
+    """Compute exact 1-hop shortest-path distances and all equal-distance parents.
+
+    Uses separate forward (`current -> R -> members`) and reverse
+    (`current in R -> range_dependents(R)`) range state so undirected traversal
+    from one side never suppresses traversal from the other, and scans each
+    range's members or dependents at most once per direction.
+    """
     dist: dict[NodeKey, int] = {source: 0}
-    parents: dict[NodeKey, list[NodeKey]] = {source: []}
+    cell_parents: dict[NodeKey, list[NodeKey]] = {source: []}
+    range_parents: dict[NodeKey, list[_RangeParentTag]] = {}
+    fwd_range_dist: dict[RangeKey, int] = {}
+    fwd_range_parents: dict[RangeKey, list[NodeKey]] = {}
+    rev_range_dist: dict[RangeKey, int] = {}
+    rev_range_parents: dict[RangeKey, list[NodeKey]] = {}
+    has_ranges = graph.range_edge_count() > 0
+
     q: deque[NodeKey] = deque([source])
     while q:
         current = q.popleft()
-        next_dist = dist[current] + 1
-        for neighbor in _resolved_neighbors(graph, current, directed=directed):
+        cur_dist = dist[current]
+        if target is not None:
+            target_dist = dist.get(target)
+            if target_dist is not None and cur_dist >= target_dist:
+                break
+        next_dist = cur_dist + 1
+
+        for neighbor in _resolved_direct_neighbors(graph, current, directed=directed):
             prior = dist.get(neighbor)
             if prior is None:
                 dist[neighbor] = next_dist
-                parents[neighbor] = [current]
+                cell_parents[neighbor] = [current]
                 q.append(neighbor)
                 continue
             if prior == next_dist:
-                parents[neighbor].append(current)
-    return dist, parents
+                cell_parents[neighbor].append(current)
+
+        if not has_ranges:
+            continue
+
+        # Forward range hops: current -> R -> range_members(R) (1 logical hop).
+        for rk in graph.get_range_dependencies(current):
+            prior_rdist = fwd_range_dist.get(rk)
+            if prior_rdist is None:
+                fwd_range_dist[rk] = cur_dist
+                fwd_range_parents[rk] = [current]
+                tag: _RangeParentTag = ("fwd", rk)
+                for member in graph.range_members(rk):
+                    prior = dist.get(member)
+                    if prior is None:
+                        dist[member] = next_dist
+                        cell_parents[member] = []
+                        range_parents.setdefault(member, []).append(tag)
+                        q.append(member)
+                    elif prior == next_dist:
+                        range_parents.setdefault(member, []).append(tag)
+            elif prior_rdist == cur_dist:
+                fwd_range_parents[rk].append(current)
+
+        if directed:
+            continue
+
+        # Reverse range hops (undirected): current in R -> get_range_dependents(R).
+        for rk in graph.ranges_containing(current):
+            prior_rdist = rev_range_dist.get(rk)
+            if prior_rdist is None:
+                rev_range_dist[rk] = cur_dist
+                rev_range_parents[rk] = [current]
+                rtag: _RangeParentTag = ("rev", rk)
+                for raw_dep in graph.get_range_dependents(rk):
+                    dep = graph.resolve_endpoint(raw_dep)
+                    if dep is None:
+                        continue
+                    prior = dist.get(dep)
+                    if prior is None:
+                        dist[dep] = next_dist
+                        cell_parents[dep] = []
+                        range_parents.setdefault(dep, []).append(rtag)
+                        q.append(dep)
+                    elif prior == next_dist:
+                        range_parents.setdefault(dep, []).append(rtag)
+            elif prior_rdist == cur_dist:
+                rev_range_parents[rk].append(current)
+
+    return dist, _ShortestParentDAG(
+        cell_parents=cell_parents,
+        range_parents=range_parents,
+        fwd_range_parents=fwd_range_parents,
+        rev_range_parents=rev_range_parents,
+    )
 
 
-def _nodes_on_shortest_paths(
-    parents: dict[NodeKey, list[NodeKey]], target: NodeKey
-) -> set[NodeKey]:
+def _nodes_on_shortest_paths(dag: _ShortestParentDAG, target: NodeKey) -> set[NodeKey]:
     keep: set[NodeKey] = set()
+    expanded_tags: set[_RangeParentTag] = set()
     stack = [target]
     while stack:
         node = stack.pop()
         if node in keep:
             continue
         keep.add(node)
-        stack.extend(parents[node])
+        stack.extend(dag.cell_parents.get(node, ()))
+        for tag in dag.range_parents.get(node, ()):
+            if tag in expanded_tags:
+                continue
+            expanded_tags.add(tag)
+            direction, rk = tag
+            if direction == "fwd":
+                stack.extend(dag.fwd_range_parents[rk])
+            else:
+                stack.extend(dag.rev_range_parents[rk])
     return keep
 
 
@@ -189,12 +289,12 @@ def _collect_shortest_path_nodes(
     if source == target:
         return {source}
 
-    dist, parents = _bfs_shortest_parents(graph, source, directed=directed)
+    dist, dag = _bfs_shortest_parents(graph, source, directed=directed, target=target)
     hop_length = dist.get(target)
     if hop_length is None:
         if directed:
-            undirected_dist, _undirected_parents = _bfs_shortest_parents(
-                graph, source, directed=False
+            undirected_dist, _undirected_dag = _bfs_shortest_parents(
+                graph, source, directed=False, target=target
             )
             if target in undirected_dist:
                 raise ValueError(
@@ -207,7 +307,38 @@ def _collect_shortest_path_nodes(
         raise ValueError(
             f"max_path_length limit exceeded while collecting shortest paths: {max_path_length}"
         )
-    return _nodes_on_shortest_paths(parents, target)
+    return _nodes_on_shortest_paths(dag, target)
+
+
+def _sheet_bboxes_and_cells(
+    keys: Iterable[NodeKey],
+) -> tuple[dict[str, tuple[int, int, int, int]], dict[str, list[tuple[NodeKey, int, int]]]]:
+    """Index cell coordinates and bounding boxes per worksheet."""
+    bboxes: dict[str, list[int]] = {}
+    cells_by_sheet: dict[str, list[tuple[NodeKey, int, int]]] = {}
+    for key in keys:
+        coords = parse_cell_key_coords(key)
+        if coords is None:
+            continue
+        sheet, row, col = coords
+        box = bboxes.get(sheet)
+        if box is None:
+            bboxes[sheet] = [row, col, row, col]
+            cells_by_sheet[sheet] = [(key, row, col)]
+        else:
+            if row < box[0]:
+                box[0] = row
+            elif row > box[2]:
+                box[2] = row
+            if col < box[1]:
+                box[1] = col
+            elif col > box[3]:
+                box[3] = col
+            cells_by_sheet[sheet].append((key, row, col))
+    return (
+        {sheet: (b[0], b[1], b[2], b[3]) for sheet, b in bboxes.items()},
+        cells_by_sheet,
+    )
 
 
 def _collect_path_nodes(
@@ -219,8 +350,77 @@ def _collect_path_nodes(
     max_paths: int | None,
     include_endpoints: bool,
 ) -> set[NodeKey]:
+    """Enumerate simple directed `source -> target` paths and collect their nodes.
+
+    Skips range edges disjoint from `can_reach_target` (or iterates only
+    `range_members(R) ∩ can_reach_target`). Note that unrestricted simple-path
+    enumeration can still be exponential in the number of paths (bounded by
+    `max_paths` and `max_path_length`) and is excluded from
+    `O(V + D + H + M)` guarantees.
+    """
     target_set = set(targets)
     can_reach_target = _reverse_reachable_nodes(graph, target_set)
+    has_ranges = graph.range_edge_count() > 0
+    target_bboxes: dict[str, tuple[int, int, int, int]] = {}
+    target_cells_by_sheet: dict[str, list[tuple[NodeKey, int, int]]] = {}
+    if has_ranges:
+        target_bboxes, target_cells_by_sheet = _sheet_bboxes_and_cells(can_reach_target)
+
+    relevant_range_cache: dict[RangeKey, tuple[NodeKey, ...]] = {}
+    relevant_deps_cache: dict[NodeKey, tuple[NodeKey, ...]] = {}
+
+    def _relevant_range_members(rk: RangeKey) -> tuple[NodeKey, ...]:
+        cached = relevant_range_cache.get(rk)
+        if cached is not None:
+            return cached
+        rect = range_key_to_rect(rk)
+        bbox = target_bboxes.get(rect.sheet)
+        if (
+            bbox is None
+            or rect.end_row < bbox[0]
+            or rect.start_row > bbox[2]
+            or rect.end_col < bbox[1]
+            or rect.start_col > bbox[3]
+        ):
+            relevant_range_cache[rk] = ()
+            return ()
+        sheet_targets = target_cells_by_sheet[rect.sheet]
+        rect_area = (rect.end_row - rect.start_row + 1) * (rect.end_col - rect.start_col + 1)
+        if len(sheet_targets) <= rect_area:
+            members = tuple(
+                key
+                for key, row, col in sheet_targets
+                if rect.start_row <= row <= rect.end_row
+                and rect.start_col <= col <= rect.end_col
+                and key in graph
+            )
+        else:
+            members = tuple(m for m in graph.range_members(rk) if m in can_reach_target)
+        relevant_range_cache[rk] = members
+        return members
+
+    def _relevant_deps(node: NodeKey) -> tuple[NodeKey, ...]:
+        cached = relevant_deps_cache.get(node)
+        if cached is not None:
+            return cached
+        seen_deps: set[NodeKey] = set()
+        deps: list[NodeKey] = []
+        for raw_dep in graph.get_direct_dependencies(node):
+            dep = graph.resolve_endpoint(raw_dep)
+            if dep is None or dep not in can_reach_target or dep in seen_deps:
+                continue
+            seen_deps.add(dep)
+            deps.append(dep)
+        if has_ranges:
+            for rk in graph.get_range_dependencies(node):
+                for member in _relevant_range_members(rk):
+                    if member not in seen_deps:
+                        seen_deps.add(member)
+                        deps.append(member)
+        result = tuple(deps)
+        relevant_deps_cache[node] = result
+        return result
+
     path_nodes: set[NodeKey] = set()
     path_count = 0
 
@@ -241,19 +441,16 @@ def _collect_path_nodes(
         if current in target_set:
             add_path_nodes(path)
 
-        for raw_dep in graph.get_dependencies(current):
-            dep = graph.resolve_endpoint(raw_dep)
-            if dep is None or dep in visited:
+        for dep in _relevant_deps(current):
+            if dep in visited:
                 continue
 
             next_depth = len(path)
             if max_path_length is not None and next_depth > max_path_length:
-                if dep in can_reach_target:
-                    raise ValueError(
-                        f"max_path_length limit exceeded while collecting "
-                        f"source->target paths: {max_path_length}"
-                    )
-                continue
+                raise ValueError(
+                    f"max_path_length limit exceeded while collecting "
+                    f"source->target paths: {max_path_length}"
+                )
 
             visited.add(dep)
             path.append(dep)
@@ -262,28 +459,58 @@ def _collect_path_nodes(
             visited.remove(dep)
 
     for source in sources:
-        dfs(source, [source], {source})
+        if source in can_reach_target:
+            dfs(source, [source], {source})
     return path_nodes
 
 
 def _reverse_reachable_nodes(graph: DependencyGraph, seeds: Iterable[NodeKey]) -> set[NodeKey]:
     seen: set[NodeKey] = set()
+    visited_ranges: set[RangeKey] = set()
+    has_ranges = graph.range_edge_count() > 0
     q = deque(seeds)
     while q:
         node = q.popleft()
         if node in seen:
             continue
         seen.add(node)
-        for dependent in graph.get_dependents(node):
+        for dependent in graph.get_direct_dependents(node):
             resolved = graph.resolve_endpoint(dependent) or dependent
             if resolved not in seen:
                 q.append(resolved)
+        if has_ranges and node in graph:
+            for rk in graph.ranges_containing(node):
+                if rk in visited_ranges:
+                    continue
+                visited_ranges.add(rk)
+                for dependent in graph.get_range_dependents(rk):
+                    resolved = graph.resolve_endpoint(dependent) or dependent
+                    if resolved not in seen:
+                        q.append(resolved)
     return seen
 
 
 def _induced_dependency_subgraph(
     graph: DependencyGraph, keep_keys: set[NodeKey]
 ) -> DependencyGraph:
+    """Build the induced subgraph over `keep_keys`, preserving compact ranges.
+
+    Stored direct edges are copied via `get_direct_edge_attrs` so overlapping
+    range metadata never contaminates stored direct-edge attributes. A stored
+    range edge `(u, R)` with `u in keep_keys` is preserved compactly (via
+    `get_range_edge_attrs`) when `R` has at least two materialized members in
+    `graph` and every materialized member of `R` is in `keep_keys`; on partial
+    slices or single-member ranges, only the kept members `(u, m)` are
+    materialized as direct edges.
+
+    Snapshot semantics:
+        The returned subgraph is a snapshot of the induced topology over
+        `keep_keys`. Because every kept node was already materialized in
+        `graph`, preserved range edges have the exact same materialized member
+        set in `sub` as in `graph`. Callers should treat the returned slice as
+        a snapshot—adding new nodes geometrically inside a preserved `RangeKey`
+        afterward would add them to that range's logical members.
+    """
     sub = DependencyGraph()
     if graph.sheet_order is not None:
         sub.sheet_order = list(graph.sheet_order)
@@ -312,21 +539,76 @@ def _induced_dependency_subgraph(
             if normalize_cell_type_env_key(item.address) in kept_addresses
         )
 
-    for key in graph.keys(order="workbook", source=keep_keys):
+    kept_ordered = graph.keys(order="workbook", source=keep_keys)
+    for key in kept_ordered:
         node = graph._get_internal_node(key)
         if node is None:
             continue
         sub.add_node(copy_node(node))
 
-    for from_key in graph.keys(order="workbook", source=keep_keys):
-        for to_key in graph.get_dependencies(from_key):
+    has_ranges = graph.range_edge_count() > 0
+    keep_bboxes: dict[str, tuple[int, int, int, int]] = {}
+    if has_ranges:
+        keep_bboxes, _ = _sheet_bboxes_and_cells(kept_ordered)
+    range_slice_cache: dict[RangeKey, tuple[bool, tuple[NodeKey, ...]]] = {}
+
+    def _classify_range(rk: RangeKey) -> tuple[bool, tuple[NodeKey, ...]]:
+        cached = range_slice_cache.get(rk)
+        if cached is not None:
+            return cached
+        rect = range_key_to_rect(rk)
+        bbox = keep_bboxes.get(rect.sheet)
+        if (
+            bbox is None
+            or rect.end_row < bbox[0]
+            or rect.start_row > bbox[2]
+            or rect.end_col < bbox[1]
+            or rect.start_col > bbox[3]
+        ):
+            entry = (False, ())
+            range_slice_cache[rk] = entry
+            return entry
+        members = graph.range_members(rk)
+        kept_members = tuple(m for m in members if m in keep_keys)
+        preserve_compact = len(members) >= 2 and len(kept_members) == len(members)
+        entry = (preserve_compact, kept_members)
+        range_slice_cache[rk] = entry
+        return entry
+
+    for from_key in kept_ordered:
+        for to_key in graph.get_direct_dependencies(from_key):
             resolved = graph.resolve_endpoint(to_key)
             if to_key not in keep_keys and (resolved is None or resolved not in keep_keys):
                 continue
-            attrs = graph.get_edge_attrs(from_key, to_key)
+            attrs = graph.get_direct_edge_attrs(from_key, to_key)
             edge_kwargs = {}
             if attrs.provenance is not None:
                 edge_kwargs["provenance"] = attrs.provenance
             sub.add_edge(from_key, to_key, guard=attrs.guard, **edge_kwargs)
+
+        if not has_ranges:
+            continue
+
+        for rk in graph.get_range_dependencies(from_key):
+            preserve_compact, kept_members = _classify_range(rk)
+            if not kept_members:
+                continue
+            attrs = graph.get_range_edge_attrs(from_key, rk)
+            if preserve_compact:
+                sub.add_range_edge(
+                    from_key,
+                    rk,
+                    guard=attrs.guard,
+                    provenance=attrs.provenance,
+                )
+            else:
+                for member in kept_members:
+                    sub.add_edge(
+                        from_key,
+                        member,
+                        guard=attrs.guard,
+                        provenance=attrs.provenance,
+                    )
+
     sub.rebuild_adjacency()
     return sub
