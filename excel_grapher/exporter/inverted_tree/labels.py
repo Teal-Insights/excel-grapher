@@ -389,7 +389,6 @@ def _cell_is_closed_in_graph(
     stack: list[CanonicalAddress] = [root]
     visited: set[CanonicalAddress] = set()
     visited_ranges: set[RangeKey] = set()
-    has_ranges = graph.range_edge_count() > 0
     while stack:
         cell = stack.pop()
         if cell in closed_cache:
@@ -415,13 +414,12 @@ def _cell_is_closed_in_graph(
         if node.has_formula:
             for dep in graph.get_direct_dependencies(cell):
                 stack.append(as_canonical(dep))
-            if has_ranges:
-                for rk in graph.get_range_dependencies(cell):
-                    if (closed_ranges is not None and rk in closed_ranges) or rk in visited_ranges:
-                        continue
-                    visited_ranges.add(rk)
-                    for member in graph.range_members(rk):
-                        stack.append(as_canonical(member))
+            for rk in graph.get_range_dependencies(cell):
+                if (closed_ranges is not None and rk in closed_ranges) or rk in visited_ranges:
+                    continue
+                visited_ranges.add(rk)
+                for member in graph.range_members(rk):
+                    stack.append(as_canonical(member))
     for cell in visited:
         closed_cache[cell] = True
     if closed_ranges is not None:

@@ -500,3 +500,124 @@ def test_subgraph_shared_range_scale_benchmark(monkeypatch: pytest.MonkeyPatch) 
     assert sub.get_range_dependencies("S!R1") == frozenset({RangeKey("S!C1:C200")})
     assert sub.get_range_dependencies("S!C1") == frozenset()
     assert sub.get_direct_dependencies("S!C1") == frozenset({"S!A1"})
+
+
+@pytest.mark.parametrize("rebuild", [False, True])
+def test_overlapping_compact_and_partial_guarded_ranges_preserve_exact_guard_order(
+    rebuild: bool,
+) -> None:
+    """Mixed compact + partial overlapping guarded ranges keep exact structural guard parity."""
+    g = DependencyGraph(sheet_order=["S"])
+    g.add_node(_leaf("S!X1", 1))
+    g.add_node(_leaf("S!Y1", 1))
+    g.add_node(_leaf("S!Z1", 1))
+    g.add_node(_leaf("S!W1", 1))
+    g.add_node(_formula("S!U1", "=SUM(A1:A2)+SUM(A1:A3)"))
+    for r in range(1, 5):
+        g.add_node(_leaf(f"S!A{r}", r))
+    # Add target T1 fed by A1 and A2 so public slicing APIs retain {U1, A1, A2, T1}
+    # (making A1:A2 a full slice and A1:A3 a partial slice).
+    g.add_node(_leaf("S!T1", 0))
+    g.add_node(_formula("S!A1", "=T1"))
+    g.add_node(_formula("S!A2", "=T1"))
+    g.add_edge("S!A1", "S!T1")
+    g.add_edge("S!A2", "S!T1")
+
+    gx = Compare(left=GuardCellRef(key="S!X1"), op="=", right=Literal(1))
+    gy = Compare(left=GuardCellRef(key="S!Y1"), op="=", right=Literal(1))
+    gz = Compare(left=GuardCellRef(key="S!Z1"), op="=", right=Literal(1))
+    gw = Compare(left=GuardCellRef(key="S!W1"), op="=", right=Literal(1))
+
+    g.add_range_edge("S!U1", "S!A1:A2", guard=gx)
+    g.add_range_edge("S!U1", "S!A1:A3", guard=gy)
+    if rebuild:
+        g.rebuild_adjacency()
+    baseline = _materialize_expanded_baseline(g)
+
+    # 1. Both public slicing APIs must match baseline structural guard OR(X1, Y1).
+    sp_actual = select_shortest_path_subgraph(g, source_key="S!U1", target_key="S!T1")
+    sp_expected = select_shortest_path_subgraph(baseline, source_key="S!U1", target_key="S!T1")
+    assert set(sp_actual) == {"S!U1", "S!A1", "S!A2", "S!T1"}
+    _assert_logical_graph_parity(sp_actual, sp_expected)
+    assert sp_actual.get_edge_attrs("S!U1", "S!A1").guard == g.get_edge_attrs("S!U1", "S!A1").guard
+
+    pi_actual = select_path_induced_subgraph(g, source_keys=["S!U1"], target_keys=["S!T1"])
+    pi_expected = select_path_induced_subgraph(baseline, source_keys=["S!U1"], target_keys=["S!T1"])
+    _assert_logical_graph_parity(pi_actual, pi_expected)
+    assert pi_actual.get_edge_attrs("S!U1", "S!A1").guard == g.get_edge_attrs("S!U1", "S!A1").guard
+
+    # 2. Full slice keeping A1..A3 preserves BOTH compact ranges and exact OR(X1, Y1).
+    full_keep = {"S!U1", "S!A1", "S!A2", "S!A3"}
+    sub_full = _induced_dependency_subgraph(g, full_keep)
+    _assert_logical_graph_parity(sub_full, _induced_dependency_subgraph(baseline, full_keep))
+    assert sub_full.get_range_dependencies("S!U1") == frozenset(
+        {RangeKey("S!A1:A2"), RangeKey("S!A1:A3")}
+    )
+
+    # 3. Direct guard + mixed compact/partial + transitive overlap:
+    # R1 = A1:A2 (gx, full), R2 = A2:A3 (gy, full), R3 = A3:A4 (gz, partial keeping A3),
+    # plus direct edge (U2, A2) with gw.
+    g2 = DependencyGraph(sheet_order=["S"])
+    g2.add_node(_formula("S!U2", "=A2+SUM(A1:A2)+SUM(A2:A3)+SUM(A3:A4)"))
+    for r in range(1, 5):
+        g2.add_node(_leaf(f"S!A{r}", r))
+    g2.add_edge("S!U2", "S!A2", guard=gw)
+    g2.add_range_edge("S!U2", "S!A1:A2", guard=gx)
+    g2.add_range_edge("S!U2", "S!A2:A3", guard=gy)
+    g2.add_range_edge("S!U2", "S!A3:A4", guard=gz)
+    if rebuild:
+        g2.rebuild_adjacency()
+    b2 = _materialize_expanded_baseline(g2)
+    keep_trans = {"S!U2", "S!A1", "S!A2", "S!A3"}
+    sub_trans = _induced_dependency_subgraph(g2, keep_trans)
+    _assert_logical_graph_parity(sub_trans, _induced_dependency_subgraph(b2, keep_trans))
+
+
+def test_collect_path_nodes_does_not_cache_quadratic_per_consumer_neighbors() -> None:
+    """Path enumeration over shared ranges keeps retained memory linear, not O(consumers * |R|)."""
+    import tracemalloc
+
+    def _run_case(n: int) -> tuple[set[str], int]:
+        # Cyclic graph: C1..Cn form a cycle and every Ci reads shared range A1:An;
+        # each Aj feeds back into C1 (so A1..An are all in can_reach_target!),
+        # while only C1 -> T1 is a valid simple path to T1 (max_paths=1).
+        g = DependencyGraph(sheet_order=["S"])
+        g.add_node(_leaf("S!T1", 1))
+        for i in range(1, n + 1):
+            g.add_node(_formula(f"S!A{i}", "=C1"))
+            g.add_edge(f"S!A{i}", "S!C1")
+        for i in range(1, n + 1):
+            nxt = (i % n) + 1
+            g.add_node(_formula(f"S!C{i}", f"=C{nxt}+SUM(A1:A{n})"))
+            g.add_edge(f"S!C{i}", f"S!C{nxt}")
+            g.add_range_edge(f"S!C{i}", f"S!A1:A{n}")
+        g.add_edge("S!C1", "S!T1")
+        g.rebuild_adjacency()
+        # Warm spatial index before measuring path enumeration memory.
+        _ = g.range_members(f"S!A1:A{n}")
+        _ = g.ranges_containing("S!A1")
+
+        tracemalloc.start()
+        try:
+            sub = select_path_induced_subgraph(
+                g,
+                source_keys=["S!C1"],
+                target_keys=["S!T1"],
+                max_paths=1,
+            )
+            _cur, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        return set(sub), peak
+
+    nodes_small, peak_small = _run_case(100)
+    nodes_large, peak_large = _run_case(400)
+
+    assert nodes_small == {"S!C1", "S!T1"}
+    assert nodes_large == {"S!C1", "S!T1"}
+    # A quadratic per-consumer cache grows ~16x from n=100 to n=400 (>1.5MB peak at n=400);
+    # lazy shared-range iteration stays linear (~4x, well under 6x).
+    assert peak_large < peak_small * 6, (
+        f"path enumeration memory scaled super-linearly: "
+        f"peak(100)={peak_small}, peak(400)={peak_large}"
+    )

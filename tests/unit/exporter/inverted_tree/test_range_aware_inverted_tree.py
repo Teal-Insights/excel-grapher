@@ -406,3 +406,50 @@ def test_cell_is_closed_in_graph_four_arg_signature_still_dedups_within_root(
 
     assert _cell_is_closed_in_graph(as_canonical("S!C1"), g, catalog, closed_cache) is True
     assert member_calls == 1
+
+
+def test_cell_is_closed_in_graph_avoids_range_edge_count_scan_on_staging_graph(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated closure checks on a staging graph must not scan _range_edges via range_edge_count."""
+    g = DependencyGraph(sheet_order=["Lookup", "Labels"])
+    for r in range(1, 51):
+        g.add_node(_leaf("Lookup", "A", r, f"lbl_{r}"))
+    for r in range(1, 201):
+        g.add_node(_formula("Labels", "A", r, f"=INDEX(Lookup!A1:A50,{((r - 1) % 50) + 1})"))
+        g.add_range_edge(f"Labels!A{r}", "Lookup!A1:A50")
+    # Intentionally leave `g` in staging mode (no rebuild_adjacency).
+    assert g._staging is True
+
+    catalog = _catalog_of(_series("other", ("Lookup!Z1",), direction="input"))
+    closed_cache: dict[CanonicalAddress, bool] = {}
+    closed_ranges: set[RangeKey] = set()
+
+    count_calls = 0
+    member_calls = 0
+    orig_range_edge_count = DependencyGraph.range_edge_count
+    orig_range_members = DependencyGraph.range_members
+
+    def spy_range_edge_count(self):
+        nonlocal count_calls
+        count_calls += 1
+        return orig_range_edge_count(self)
+
+    def spy_range_members(self, rk):
+        nonlocal member_calls
+        member_calls += 1
+        return orig_range_members(self, rk)
+
+    monkeypatch.setattr(DependencyGraph, "range_edge_count", spy_range_edge_count)
+    monkeypatch.setattr(DependencyGraph, "range_members", spy_range_members)
+
+    for r in range(1, 201):
+        assert (
+            _cell_is_closed_in_graph(
+                as_canonical(f"Labels!A{r}"), g, catalog, closed_cache, closed_ranges
+            )
+            is True
+        )
+
+    assert count_calls == 0
+    assert member_calls == 1

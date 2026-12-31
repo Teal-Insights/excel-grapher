@@ -2,15 +2,37 @@ from __future__ import annotations
 
 import copy
 from collections import deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
 from excel_grapher.core.address_keys import RangeKey, normalize_key
+from excel_grapher.core.types import ExcelRange
 
-from .graph import DependencyGraph, require_materialized_edges
+from .graph import DependencyGraph, EdgeAttrs, require_materialized_edges
 from .node import NodeKey, copy_node
 from .range_index import parse_cell_key_coords, range_key_to_rect
+
+
+def _rects_overlap(a: ExcelRange, b: ExcelRange) -> bool:
+    """Return whether two worksheet rectangles intersect."""
+    return (
+        a.sheet == b.sheet
+        and a.start_row <= b.end_row
+        and b.start_row <= a.end_row
+        and a.start_col <= b.end_col
+        and b.start_col <= a.end_col
+    )
+
+
+def _rect_contains(rect: ExcelRange, coords: tuple[str, int, int]) -> bool:
+    """Return whether `(sheet, row, col)` lies inside `rect`."""
+    sheet, row, col = coords
+    return (
+        rect.sheet == sheet
+        and rect.start_row <= row <= rect.end_row
+        and rect.start_col <= col <= rect.end_col
+    )
 
 
 def select_shortest_path_subgraph(
@@ -179,7 +201,6 @@ def _bfs_shortest_parents(
     fwd_range_parents: dict[RangeKey, list[NodeKey]] = {}
     rev_range_dist: dict[RangeKey, int] = {}
     rev_range_parents: dict[RangeKey, list[NodeKey]] = {}
-    has_ranges = graph.range_edge_count() > 0
 
     q: deque[NodeKey] = deque([source])
     while q:
@@ -200,9 +221,6 @@ def _bfs_shortest_parents(
                 continue
             if prior == next_dist:
                 cell_parents[neighbor].append(current)
-
-        if not has_ranges:
-            continue
 
         # Forward range hops: current -> R -> range_members(R) (1 logical hop).
         for rk in graph.get_range_dependencies(current):
@@ -352,28 +370,35 @@ def _collect_path_nodes(
 ) -> set[NodeKey]:
     """Enumerate simple directed `source -> target` paths and collect their nodes.
 
-    Skips range edges disjoint from `can_reach_target` (or iterates only
-    `range_members(R) ∩ can_reach_target`). Note that unrestricted simple-path
+    Caches filtered members once per distinct range (`range_members(R) ∩
+    can_reach_target`) and iterates shared sequences lazily without caching
+    expanded per-consumer neighbor lists. Note that unrestricted simple-path
     enumeration can still be exponential in the number of paths (bounded by
     `max_paths` and `max_path_length`) and is excluded from
     `O(V + D + H + M)` guarantees.
     """
     target_set = set(targets)
     can_reach_target = _reverse_reachable_nodes(graph, target_set)
-    has_ranges = graph.range_edge_count() > 0
-    target_bboxes: dict[str, tuple[int, int, int, int]] = {}
+    target_bboxes: dict[str, tuple[int, int, int, int]] | None = None
     target_cells_by_sheet: dict[str, list[tuple[NodeKey, int, int]]] = {}
-    if has_ranges:
-        target_bboxes, target_cells_by_sheet = _sheet_bboxes_and_cells(can_reach_target)
-
+    range_rect_cache: dict[RangeKey, ExcelRange] = {}
     relevant_range_cache: dict[RangeKey, tuple[NodeKey, ...]] = {}
-    relevant_deps_cache: dict[NodeKey, tuple[NodeKey, ...]] = {}
+
+    def _rect_for(rk: RangeKey) -> ExcelRange:
+        rect = range_rect_cache.get(rk)
+        if rect is None:
+            rect = range_key_to_rect(rk)
+            range_rect_cache[rk] = rect
+        return rect
 
     def _relevant_range_members(rk: RangeKey) -> tuple[NodeKey, ...]:
+        nonlocal target_bboxes, target_cells_by_sheet
         cached = relevant_range_cache.get(rk)
         if cached is not None:
             return cached
-        rect = range_key_to_rect(rk)
+        if target_bboxes is None:
+            target_bboxes, target_cells_by_sheet = _sheet_bboxes_and_cells(can_reach_target)
+        rect = _rect_for(rk)
         bbox = target_bboxes.get(rect.sheet)
         if (
             bbox is None
@@ -399,27 +424,42 @@ def _collect_path_nodes(
         relevant_range_cache[rk] = members
         return members
 
-    def _relevant_deps(node: NodeKey) -> tuple[NodeKey, ...]:
-        cached = relevant_deps_cache.get(node)
-        if cached is not None:
-            return cached
-        seen_deps: set[NodeKey] = set()
-        deps: list[NodeKey] = []
+    def _iter_relevant_deps(node: NodeKey) -> Iterator[NodeKey]:
+        direct_seen: set[NodeKey] = set()
         for raw_dep in graph.get_direct_dependencies(node):
             dep = graph.resolve_endpoint(raw_dep)
-            if dep is None or dep not in can_reach_target or dep in seen_deps:
+            if dep is None or dep not in can_reach_target or dep in direct_seen:
                 continue
-            seen_deps.add(dep)
-            deps.append(dep)
-        if has_ranges:
-            for rk in graph.get_range_dependencies(node):
-                for member in _relevant_range_members(rk):
-                    if member not in seen_deps:
-                        seen_deps.add(member)
-                        deps.append(member)
-        result = tuple(deps)
-        relevant_deps_cache[node] = result
-        return result
+            direct_seen.add(dep)
+            yield dep
+
+        range_deps = graph.get_range_dependencies(node)
+        if not range_deps:
+            return
+
+        # Deduplicate overlapping range members lazily against earlier rectangles
+        # so active DFS stack frames hold O(k_d + k_r) state rather than O(|R|).
+        emitted_rects: list[ExcelRange] = []
+        for rk in range_deps:
+            members = _relevant_range_members(rk)
+            if not members:
+                continue
+            rect = _rect_for(rk)
+            overlapping_prev = [prev for prev in emitted_rects if _rects_overlap(rect, prev)]
+            emitted_rects.append(rect)
+            if not direct_seen and not overlapping_prev:
+                yield from members
+                continue
+            for member in members:
+                if direct_seen and member in direct_seen:
+                    continue
+                if overlapping_prev:
+                    coords = parse_cell_key_coords(member)
+                    if coords is not None and any(
+                        _rect_contains(prev, coords) for prev in overlapping_prev
+                    ):
+                        continue
+                yield member
 
     path_nodes: set[NodeKey] = set()
     path_count = 0
@@ -441,7 +481,7 @@ def _collect_path_nodes(
         if current in target_set:
             add_path_nodes(path)
 
-        for dep in _relevant_deps(current):
+        for dep in _iter_relevant_deps(current):
             if dep in visited:
                 continue
 
@@ -467,7 +507,6 @@ def _collect_path_nodes(
 def _reverse_reachable_nodes(graph: DependencyGraph, seeds: Iterable[NodeKey]) -> set[NodeKey]:
     seen: set[NodeKey] = set()
     visited_ranges: set[RangeKey] = set()
-    has_ranges = graph.range_edge_count() > 0
     q = deque(seeds)
     while q:
         node = q.popleft()
@@ -478,7 +517,7 @@ def _reverse_reachable_nodes(graph: DependencyGraph, seeds: Iterable[NodeKey]) -
             resolved = graph.resolve_endpoint(dependent) or dependent
             if resolved not in seen:
                 q.append(resolved)
-        if has_ranges and node in graph:
+        if node in graph:
             for rk in graph.ranges_containing(node):
                 if rk in visited_ranges:
                     continue
@@ -499,7 +538,10 @@ def _induced_dependency_subgraph(
     range metadata never contaminates stored direct-edge attributes. A stored
     range edge `(u, R)` with `u in keep_keys` is preserved compactly (via
     `get_range_edge_attrs`) when `R` has at least two materialized members in
-    `graph` and every materialized member of `R` is in `keep_keys`; on partial
+    `graph` and every materialized member of `R` is in `keep_keys`—unless `R`
+    carries a guard and overlaps a later materialized guarded range in `graph`'s
+    canonical range-merge order, in which case `R` is materialized in order so
+    logical `Or(...)` guard structure stays bit-for-bit identical. On partial
     slices or single-member ranges, only the kept members `(u, m)` are
     materialized as direct edges.
 
@@ -546,16 +588,16 @@ def _induced_dependency_subgraph(
             continue
         sub.add_node(copy_node(node))
 
-    has_ranges = graph.range_edge_count() > 0
-    keep_bboxes: dict[str, tuple[int, int, int, int]] = {}
-    if has_ranges:
-        keep_bboxes, _ = _sheet_bboxes_and_cells(kept_ordered)
-    range_slice_cache: dict[RangeKey, tuple[bool, tuple[NodeKey, ...]]] = {}
+    keep_bboxes: dict[str, tuple[int, int, int, int]] | None = None
+    range_slice_cache: dict[RangeKey, tuple[ExcelRange, bool, tuple[NodeKey, ...]]] = {}
 
-    def _classify_range(rk: RangeKey) -> tuple[bool, tuple[NodeKey, ...]]:
+    def _classify_range(rk: RangeKey) -> tuple[ExcelRange, bool, tuple[NodeKey, ...]]:
+        nonlocal keep_bboxes
         cached = range_slice_cache.get(rk)
         if cached is not None:
             return cached
+        if keep_bboxes is None:
+            keep_bboxes, _ = _sheet_bboxes_and_cells(kept_ordered)
         rect = range_key_to_rect(rk)
         bbox = keep_bboxes.get(rect.sheet)
         if (
@@ -565,13 +607,13 @@ def _induced_dependency_subgraph(
             or rect.end_col < bbox[1]
             or rect.start_col > bbox[3]
         ):
-            entry = (False, ())
+            entry = (rect, False, ())
             range_slice_cache[rk] = entry
             return entry
         members = graph.range_members(rk)
         kept_members = tuple(m for m in members if m in keep_keys)
         preserve_compact = len(members) >= 2 and len(kept_members) == len(members)
-        entry = (preserve_compact, kept_members)
+        entry = (rect, preserve_compact, kept_members)
         range_slice_cache[rk] = entry
         return entry
 
@@ -586,15 +628,47 @@ def _induced_dependency_subgraph(
                 edge_kwargs["provenance"] = attrs.provenance
             sub.add_edge(from_key, to_key, guard=attrs.guard, **edge_kwargs)
 
-        if not has_ranges:
+        range_deps = graph.get_range_dependencies(from_key)
+        if not range_deps:
             continue
 
-        for rk in graph.get_range_dependencies(from_key):
-            preserve_compact, kept_members = _classify_range(rk)
+        # Follow the exact range iteration order used by `graph._matching_range_edge_meta`.
+        if len(range_deps) <= 1:
+            ordered_ranges: list[RangeKey] = list(range_deps)
+        elif graph._staging:
+            ordered_ranges = sorted(range_deps)
+        else:
+            ordered_ranges = list(graph._csr_range_dep_keys(from_key))
+
+        active_ranges: list[tuple[RangeKey, ExcelRange, EdgeAttrs, bool, tuple[NodeKey, ...]]] = []
+        for rk in ordered_ranges:
+            rect, preserve_compact, kept_members = _classify_range(rk)
             if not kept_members:
                 continue
             attrs = graph.get_range_edge_attrs(from_key, rk)
-            if preserve_compact:
+            active_ranges.append((rk, rect, attrs, preserve_compact, kept_members))
+
+        if not active_ranges:
+            continue
+
+        # Reverse pass: if a guarded compact range overlaps any later guarded range
+        # that will be materialized as direct edges (including transitively), demote
+        # it to direct edges so direct-first OR-merging preserves exact guard order.
+        demote = [False] * len(active_ranges)
+        if len(active_ranges) > 1:
+            demoted_guarded_rects: list[ExcelRange] = []
+            for idx in range(len(active_ranges) - 1, -1, -1):
+                _rk, rect, attrs, preserve_compact, _kept = active_ranges[idx]
+                if attrs.guard is None:
+                    continue
+                if not preserve_compact:
+                    demoted_guarded_rects.append(rect)
+                elif any(_rects_overlap(rect, later) for later in demoted_guarded_rects):
+                    demote[idx] = True
+                    demoted_guarded_rects.append(rect)
+
+        for idx, (rk, _rect, attrs, preserve_compact, kept_members) in enumerate(active_ranges):
+            if preserve_compact and not demote[idx]:
                 sub.add_range_edge(
                     from_key,
                     rk,

@@ -3464,7 +3464,6 @@ def assert_subgraph_bound(
     """Fail closed when a subgraph formula is unbound or bound as a plain input."""
     seen: set[str] = set()
     visited_ranges: set[RangeKey] = set()
-    has_ranges = graph.range_edge_count() > 0
     stack = [canonical_address(addr) for addr in roots]
     while stack:
         address = stack.pop()
@@ -3492,15 +3491,14 @@ def assert_subgraph_bound(
             dep_addr = as_canonical(dep)
             if dep_addr not in seen:
                 stack.append(dep_addr)
-        if has_ranges:
-            for rk in graph.get_range_dependencies(address):
-                if rk in visited_ranges:
-                    continue
-                visited_ranges.add(rk)
-                for member in graph.range_members(rk):
-                    member_addr = as_canonical(member)
-                    if member_addr not in seen:
-                        stack.append(member_addr)
+        for rk in graph.get_range_dependencies(address):
+            if rk in visited_ranges:
+                continue
+            visited_ranges.add(rk)
+            for member in graph.range_members(rk):
+                member_addr = as_canonical(member)
+                if member_addr not in seen:
+                    stack.append(member_addr)
 
 
 def all_formula_root_cells(catalog: SeriesCatalog) -> Iterator[str]:

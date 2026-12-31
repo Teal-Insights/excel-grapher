@@ -109,7 +109,6 @@ def to_sheet_graph(
 
     pair_count: dict[tuple[str, str], int] = defaultdict(int)
     pair_guarded: dict[tuple[str, str], int] = defaultdict(int)
-    has_ranges = graph.range_edge_count() > 0
     range_rects: dict[RangeKey, ExcelRange] = {}
     range_member_counts: dict[RangeKey, int] = {}
     coords_cache: dict[str, tuple[str, int, int] | None] = {}
@@ -139,7 +138,7 @@ def to_sheet_graph(
         return coords_cache[key]
 
     for source_key, source_sheet in sheets_by_key.items():
-        range_deps = graph.get_range_dependencies(source_key) if has_ranges else ()
+        range_deps = graph.get_range_dependencies(source_key)
         if not range_deps:
             for dep in graph.get_direct_dependencies(source_key):
                 resolved = graph.resolve_endpoint(dep)
