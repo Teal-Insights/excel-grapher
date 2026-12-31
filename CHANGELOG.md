@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v26.1.0 (2026-12-31)
+
+### Bug Fixes
+
+- **core**: Count date and time cells as Excel serials in AVERAGEA ranges
+  ([#1189](https://github.com/Teal-Insights/excel-grapher/pull/1189),
+  [`c1b0e49`](https://github.com/Teal-Insights/excel-grapher/commit/c1b0e4932aaf31ea60a835a68dce9d507b0dfcf8))
+
+### Features
+
+- **core**: Implement AVERAGEA with KB 78113 zero snapping
+  ([#1189](https://github.com/Teal-Insights/excel-grapher/pull/1189),
+  [`c1b0e49`](https://github.com/Teal-Insights/excel-grapher/commit/c1b0e4932aaf31ea60a835a68dce9d507b0dfcf8))
+
+
 ## v26.0.0 (2026-12-31)
 
 ### Bug Fixes
