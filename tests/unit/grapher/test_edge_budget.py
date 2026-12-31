@@ -1273,3 +1273,111 @@ def test_streaming_guard_budgets_stored_edges_with_static_range_and_dynamic_ref(
     assert err.report.estimated_expanded_edges == 101
     assert "7 stored edges" in str(err)
     assert "101 expanded logical" in str(err)
+
+
+def test_array_if_fallback_formula_does_not_false_positive_in_precheck(tmp_path: Path) -> None:
+    """Array-context IF fallback expands & deduplicates edges; pre-check must not overcount."""
+    from fastpyxl.worksheet.formula import ArrayFormula
+
+    path = tmp_path / "array_if_fallback.xlsx"
+    wb = fastpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Sheet1"
+    for r in range(1, 11):
+        ws[f"A{r}"] = r
+        ws[f"B{r}"] = r * 2
+    # Array-context IF where branch cells overlap condition range: fallback deduplicates to 2 direct edges.
+    ws["C1"] = ArrayFormula(ref="C1", text="=SUM(IF(A1:A2>0,A1,A2))")
+    ws["C2"] = "=SUM(IF(A1:A2>0,A1,A2))"
+    ws["C3"] = ArrayFormula(ref="C3", text="=IF(A1:A2>0,A1,A2)")
+    # Array-context IF with two 10-cell ranges: fallback expands to 20 direct edges, 0 range edges.
+    ws["C4"] = ArrayFormula(ref="C4", text="=SUM(IF(A1:A10>0,B1:B10,0))")
+    wb.save(path)
+
+    for target, expected_direct in (
+        ("Sheet1!C1", 2),
+        ("Sheet1!C2", 2),
+        ("Sheet1!C3", 2),
+        ("Sheet1!C4", 20),
+    ):
+        est = estimate_dependency_graph_edges(path, [target])
+        g = create_dependency_graph(path, [target], max_edges=expected_direct, load_values=False)
+        assert est.estimated_edges == g.edge_count() == expected_direct
+        assert est.estimated_direct_edges == g.direct_edge_count() == expected_direct
+        assert est.estimated_range_edges == g.range_edge_count() == 0
+        assert est.estimated_expanded_edges == g.expanded_edge_count() == expected_direct
+
+        with pytest.raises(EdgeBudgetExceededError) as exc_info:
+            create_dependency_graph(
+                path, [target], max_edges=expected_direct - 1, load_values=False
+            )
+        assert exc_info.value.estimated_edges == expected_direct
+        assert exc_info.value.estimated_expanded_edges == expected_direct
+
+
+def test_streaming_guard_frontier_expanded_edge_diagnostics(tmp_path: Path) -> None:
+    """Streaming diagnostics restrict frontier range nodes to materialized members at `max_depth`."""
+    path = tmp_path / "streaming_frontier.xlsx"
+    wb = xlsxwriter.Workbook(path)
+    ws = wb.add_worksheet("Sheet1")
+    for r in range(100):
+        ws.write_number(r, 0, r + 1)
+    ws.write_formula(0, 1, "=SUM(A1:A100)")
+    ws.write_formula(0, 2, "=INDEX(A1:A100,1)")
+    wb.close()
+
+    targets = ["Sheet1!A1", "Sheet1!B1", "Sheet1!C1"]
+    g = create_dependency_graph(path, targets, max_depth=0, max_edges=None, load_values=False)
+    assert g.edge_count() == 2
+    assert g.range_edge_count() == 2
+    assert g.expanded_edge_count() == 2
+
+    with pytest.raises(EdgeBudgetExceededError) as exc_info:
+        create_dependency_graph(path, targets, max_depth=0, max_edges=1, load_values=False)
+    err = exc_info.value
+    assert err.phase == "build"
+    assert err.estimated_edges == 2
+    assert err.report.estimated_direct_edges == 0
+    assert err.report.estimated_range_edges == 2
+    assert err.estimated_expanded_edges == 2
+    assert err.report.estimated_expanded_edges == 2
+    assert err.report.top_ranges
+    assert err.report.top_ranges[0].range_ref == "Sheet1!A1:A100"
+    assert err.report.top_ranges[0].cell_count == 1
+    assert err.report.top_ranges[0].occurrences == 2
+    assert err.report.top_ranges[0].total_edges == 2
+    assert err.report.top_ranges[0].total_expanded_edges == 2
+
+
+def test_many_disjoint_ranges_with_blanks_exact_expanded_count(tmp_path: Path) -> None:
+    """Rectangle union stays exact beyond 64 distinct ranges and never goes negative with blanks."""
+    path = tmp_path / "many_ranges.xlsx"
+    wb = xlsxwriter.Workbook(path)
+    ws = wb.add_worksheet("Sheet1")
+    for r in range(65):
+        ws.write_number(r, 0, r + 1)
+        ws.write_number(r, 1, r + 101)
+    # 65 disjoint 2-cell ranges: 65 stored range edges, 130 cells total, minus 4 blanked (B1:B4) = 126.
+    args = ",".join(f"A{r}:B{r}" for r in range(1, 66))
+    ws.write_formula(0, 2, f"=SUM({args})")
+    # Also test 65 blank ranges covering a single 65-cell range A1:A65.
+    ws.write_formula(1, 2, "=SUM(A1:A65)")
+    wb.close()
+
+    est = estimate_dependency_graph_edges(path, ["Sheet1!C1"], blank_ranges=["Sheet1!B1:B4"])
+    g = create_dependency_graph(
+        path, ["Sheet1!C1"], blank_ranges=["Sheet1!B1:B4"], max_edges=65, load_values=False
+    )
+    assert est.estimated_edges == g.edge_count() == 65
+    assert est.estimated_range_edges == g.range_edge_count() == 65
+    assert est.estimated_expanded_edges == g.expanded_edge_count() == 126
+
+    # 65 separate blank ranges completely covering A1:A65 -> 0 stored, 0 expanded.
+    blanks_65 = [f"Sheet1!A{r}:A{r}" for r in range(1, 66)]
+    est_all_blank = estimate_dependency_graph_edges(path, ["Sheet1!C2"], blank_ranges=blanks_65)
+    g_all_blank = create_dependency_graph(
+        path, ["Sheet1!C2"], blank_ranges=blanks_65, max_edges=0, load_values=False
+    )
+    assert est_all_blank.estimated_edges == g_all_blank.edge_count() == 0
+    assert est_all_blank.estimated_expanded_edges == g_all_blank.expanded_edge_count() == 0

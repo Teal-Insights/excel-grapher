@@ -53,6 +53,7 @@ from excel_grapher.core.range_shorthand import (
 )
 from excel_grapher.core.types import ExcelRange
 
+from .ast_precedents import ARRAY_CONSUMING_FN_NAMES, compile_shape_precedents
 from .blank_ranges import BlankRangeRect, cell_in_blank_ranges, normalize_blank_range_specs
 from .graph import DependencyGraph
 from .lookup_index import LookupIndexResolver
@@ -78,10 +79,16 @@ DEFAULT_MAX_EDGES = 5_000_000
 _MAX_TRACKED_BUCKETS = 4096
 _PRUNE_TO_BUCKETS = 1024
 _MAX_ANALYSIS_CACHE = 4096
-_MAX_EXACT_UNION_RECTS = 64
 _MAX_REACHED_POINTS = 100_000
 
 _DYNAMIC_REF_FN_NAMES = frozenset({"OFFSET", "INDIRECT", "INDEX"})
+_IF_CALL_RE = re.compile(r"(?<![A-Z0-9_.])IF\s*\(", re.IGNORECASE)
+_ARRAY_CONSUMING_CALL_RE = re.compile(
+    r"(?<![A-Z0-9_.])(?:"
+    + "|".join(re.escape(name) for name in sorted(ARRAY_CONSUMING_FN_NAMES))
+    + r")\s*\(",
+    re.IGNORECASE,
+)
 _SAMPLE_FORMULA_MAX_LEN = 140
 _PATTERN_CELL_RE = re.compile(
     r"(?<![A-Za-z0-9_'])"
@@ -462,9 +469,8 @@ def _rects_pairwise_disjoint(rects: list[_Rect]) -> bool:
 def _rects_union_area(rects: list[_Rect]) -> int:
     """Return the exact number of integer grid cells covered by the union of `rects`.
 
-    Falls back to `max(area)` when more than `_MAX_EXACT_UNION_RECTS` distinct
-    rectangles appear in a single formula, preserving the lower-bound invariant
-    in O(N) time.
+    Uses O(1)/O(N) fast paths for small or pairwise-disjoint inputs and an exact
+    O(N log N) sweep-line with a coordinate-compressed segment tree otherwise.
     """
     if not rects:
         return 0
@@ -478,36 +484,81 @@ def _rects_union_area(rects: list[_Rect]) -> int:
     if len(unique_rects) == 1:
         r1, c1, r2, c2 = unique_rects[0]
         return (r2 - r1 + 1) * (c2 - c1 + 1)
-    if len(unique_rects) > _MAX_EXACT_UNION_RECTS:
-        return max((r2 - r1 + 1) * (c2 - c1 + 1) for r1, c1, r2, c2 in unique_rects)
 
-    # Coordinate compression along rows + merged column intervals per horizontal strip.
-    ys = sorted({coord for r1, _, r2, _ in unique_rects for coord in (r1, r2 + 1)})
+    if len(unique_rects) <= 32:
+        # Coordinate compression along rows + merged column intervals per horizontal strip.
+        ys = sorted({coord for r1, _, r2, _ in unique_rects for coord in (r1, r2 + 1)})
+        area = 0
+        for i in range(len(ys) - 1):
+            y_lo = ys[i]
+            y_hi = ys[i + 1]
+            height = y_hi - y_lo
+            if height <= 0:
+                continue
+            x_intervals: list[tuple[int, int]] = []
+            for r1, c1, r2, c2 in unique_rects:
+                if r1 <= y_lo and y_hi - 1 <= r2:
+                    x_intervals.append((c1, c2))
+            if not x_intervals:
+                continue
+            x_intervals.sort()
+            cur_lo, cur_hi = x_intervals[0]
+            width = 0
+            for lo, hi in x_intervals[1:]:
+                if lo <= cur_hi + 1:
+                    if hi > cur_hi:
+                        cur_hi = hi
+                else:
+                    width += cur_hi - cur_lo + 1
+                    cur_lo, cur_hi = lo, hi
+            width += cur_hi - cur_lo + 1
+            area += height * width
+        return area
+
+    # Exact O(N log N) sweep-line with coordinate-compressed segment tree over x.
+    xs = sorted({c for _, c1, _, c2 in unique_rects for c in (c1, c2 + 1)})
+    x_idx = {x: i for i, x in enumerate(xs)}
+    m = len(xs) - 1
+    cover = [0] * (4 * m)
+    covered_len = [0] * (4 * m)
+
+    def _update(node: int, nl: int, nr: int, ql: int, qr: int, delta: int) -> None:
+        if ql <= nl and nr <= qr:
+            cover[node] += delta
+        else:
+            mid = (nl + nr) >> 1
+            if ql < mid:
+                _update(node << 1, nl, mid, ql, qr, delta)
+            if qr > mid:
+                _update((node << 1) | 1, mid, nr, ql, qr, delta)
+        if cover[node] > 0:
+            covered_len[node] = xs[nr] - xs[nl]
+        elif nr - nl == 1:
+            covered_len[node] = 0
+        else:
+            covered_len[node] = covered_len[node << 1] + covered_len[(node << 1) | 1]
+
+    events: list[tuple[int, int, int, int]] = []
+    for r1, c1, r2, c2 in unique_rects:
+        l_idx = x_idx[c1]
+        r_idx = x_idx[c2 + 1]
+        events.append((r1, 1, l_idx, r_idx))
+        events.append((r2 + 1, -1, l_idx, r_idx))
+    events.sort(key=lambda ev: ev[0])
+
     area = 0
-    for i in range(len(ys) - 1):
-        y_lo = ys[i]
-        y_hi = ys[i + 1]
-        height = y_hi - y_lo
-        if height <= 0:
-            continue
-        x_intervals: list[tuple[int, int]] = []
-        for r1, c1, r2, c2 in unique_rects:
-            if r1 <= y_lo and y_hi - 1 <= r2:
-                x_intervals.append((c1, c2))
-        if not x_intervals:
-            continue
-        x_intervals.sort()
-        cur_lo, cur_hi = x_intervals[0]
-        width = 0
-        for lo, hi in x_intervals[1:]:
-            if lo <= cur_hi + 1:
-                if hi > cur_hi:
-                    cur_hi = hi
-            else:
-                width += cur_hi - cur_lo + 1
-                cur_lo, cur_hi = lo, hi
-        width += cur_hi - cur_lo + 1
-        area += height * width
+    prev_y = events[0][0]
+    i = 0
+    n_events = len(events)
+    while i < n_events:
+        cur_y = events[i][0]
+        if cur_y > prev_y and covered_len[1] > 0:
+            area += (cur_y - prev_y) * covered_len[1]
+        while i < n_events and events[i][0] == cur_y:
+            _, delta, ql, qr = events[i]
+            _update(1, 0, m, ql, qr, delta)
+            i += 1
+        prev_y = cur_y
     return area
 
 
@@ -737,6 +788,7 @@ class _StaticFormulaAnalysis:
     largest_range_cells: int = 0
     largest_range_shape: tuple[int, int] | None = None
     range_contribs: tuple[tuple[str, int], ...] = ()
+    uses_fallback: bool = False
 
     @property
     def edge_count(self) -> int:
@@ -748,6 +800,7 @@ def _analyze_formula_static(
     current_sheet: str,
     *,
     current_a1: str,
+    is_array_formula: bool = False,
     normalizer: FormulaNormalizer,
     named_ranges: dict[str, tuple[str, str]],
     named_range_ranges: dict[str, tuple[str, str, str]],
@@ -961,6 +1014,32 @@ def _analyze_formula_static(
                 )
                 _note_range(sh, r1, c1, r2, c2, eff_cells)
 
+    uses_fallback = False
+    if range_edge_count > 0 and (
+        direct_edge_count + range_edge_count > expanded_edge_count
+        or (
+            _IF_CALL_RE.search(upper) is not None
+            and (is_array_formula or _ARRAY_CONSUMING_CALL_RE.search(upper) is not None)
+        )
+    ):
+        formula_ast = parse_preserving_axes_optional(
+            formula_str,
+            anchor=CellKey(format_key(current_sheet, current_a1)),
+            named_ranges=named_ranges,
+            named_range_ranges=named_range_ranges,
+            name_state=normalizer.name_state,
+        )
+        if (
+            formula_ast is None
+            or compile_shape_precedents(
+                formula_ast, is_array_formula=is_array_formula
+            ).has_array_if_guards
+        ):
+            uses_fallback = True
+            direct_edge_count = expanded_edge_count
+            range_edge_count = 0
+            range_contribs = []
+
     return _StaticFormulaAnalysis(
         direct_edge_count=direct_edge_count,
         range_edge_count=range_edge_count,
@@ -971,6 +1050,7 @@ def _analyze_formula_static(
         largest_range_cells=largest_range_cells,
         largest_range_shape=largest_range_shape,
         range_contribs=tuple(range_contribs),
+        uses_fallback=uses_fallback,
     )
 
 
@@ -1381,7 +1461,7 @@ def estimate_static_edges_from_workbook(
         truncated = False
         acc = _DiagnosticAccumulator() if with_diagnostics else None
         analysis_cache: dict[
-            tuple[str, str] | tuple[str, str, int, int],
+            tuple[str, str, bool] | tuple[str, str, int, int, bool],
             _StaticFormulaAnalysis,
         ] = {}
 
@@ -1389,12 +1469,16 @@ def estimate_static_edges_from_workbook(
             sheet, row_num, col_num, depth = queue.popleft()
             if depth > max_depth:
                 continue
-            formula_str = _get_index(sheet).by_coord[(row_num, col_num)]
+            sheet_idx = _get_index(sheet)
+            formula_str = sheet_idx.by_coord[(row_num, col_num)]
+            is_array_formula = (row_num, col_num) in sheet_idx.array_coords
             is_pos_sensitive = "LOOKUP(" in formula_str.upper() and bool(
                 _POS_SENSITIVE_LOOKUP_RE.search(formula_str)
             )
-            cache_key: tuple[str, str] | tuple[str, str, int, int] = (
-                (formula_str, sheet, row_num, col_num) if is_pos_sensitive else (formula_str, sheet)
+            cache_key: tuple[str, str, bool] | tuple[str, str, int, int, bool] = (
+                (formula_str, sheet, row_num, col_num, is_array_formula)
+                if is_pos_sensitive
+                else (formula_str, sheet, is_array_formula)
             )
             analysis = analysis_cache.get(cache_key)
             if analysis is None:
@@ -1403,6 +1487,7 @@ def estimate_static_edges_from_workbook(
                     formula_str,
                     sheet,
                     current_a1=current_a1,
+                    is_array_formula=is_array_formula,
                     normalizer=normalizer,
                     named_ranges=named_ranges,
                     named_range_ranges=named_range_ranges,
@@ -1441,22 +1526,26 @@ def estimate_static_edges_from_workbook(
                     d_cnt, r_cnt, e_cnt = _sheet_frontier_edge_counts(
                         src_rects, src_pts, r_rects, r_pts, sh_blanks
                     )
-                    n_direct += d_cnt
-                    n_range += r_cnt
-                    n_expanded += e_cnt
-                    if acc is not None and r_cnt > 0:
-                        for rect in src_rects:
-                            eff = _sheet_frontier_cell_count(
-                                [rect], set(), r_rects, r_pts, sh_blanks
-                            )
-                            if eff > 0:
-                                r1, c1, r2, c2 = rect
-                                label = format_range_key(
-                                    dep_sh,
-                                    f"{fastpyxl.utils.cell.get_column_letter(c1)}{r1}",
-                                    f"{fastpyxl.utils.cell.get_column_letter(c2)}{r2}",
+                    if analysis.uses_fallback:
+                        n_direct += e_cnt
+                        n_expanded += e_cnt
+                    else:
+                        n_direct += d_cnt
+                        n_range += r_cnt
+                        n_expanded += e_cnt
+                        if acc is not None and r_cnt > 0:
+                            for rect in src_rects:
+                                eff = _sheet_frontier_cell_count(
+                                    [rect], set(), r_rects, r_pts, sh_blanks
                                 )
-                                frontier_contribs.append((label, eff))
+                                if eff > 0:
+                                    r1, c1, r2, c2 = rect
+                                    label = format_range_key(
+                                        dep_sh,
+                                        f"{fastpyxl.utils.cell.get_column_letter(c1)}{r1}",
+                                        f"{fastpyxl.utils.cell.get_column_letter(c2)}{r2}",
+                                    )
+                                    frontier_contribs.append((label, eff))
                 formula_range_contribs = frontier_contribs
 
             n_edges = n_direct + n_range
@@ -1690,6 +1779,38 @@ def _node_expanded_edge_count(
     return total
 
 
+def _rect_members_in_set(
+    rect: ExcelRange,
+    allowed: set[str] | frozenset[str],
+) -> set[str]:
+    """Return canonical cell keys inside `rect` that belong to `allowed`."""
+    found: set[str] = set()
+    rect_sheet = rect.sheet
+    area = (rect.end_row - rect.start_row + 1) * (rect.end_col - rect.start_col + 1)
+    if len(allowed) < area:
+        for cand in allowed:
+            c_sheet, c_a1 = parse_address(cand)
+            if c_sheet != rect_sheet:
+                continue
+            c_col_s, c_row = fastpyxl.utils.cell.coordinate_from_string(c_a1)
+            c_row_i = int(c_row)
+            if not (rect.start_row <= c_row_i <= rect.end_row):
+                continue
+            c_col_i = fastpyxl.utils.cell.column_index_from_string(c_col_s)
+            if rect.start_col <= c_col_i <= rect.end_col:
+                found.add(cand)
+    else:
+        for rr in range(rect.start_row, rect.end_row + 1):
+            for cc in range(rect.start_col, rect.end_col + 1):
+                mk = format_key(
+                    rect_sheet,
+                    f"{fastpyxl.utils.cell.get_column_letter(cc)}{rr}",
+                )
+                if mk in allowed:
+                    found.add(mk)
+    return found
+
+
 def build_streaming_budget_report(
     *,
     graph: DependencyGraph,
@@ -1712,6 +1833,9 @@ def build_streaming_budget_report(
     max_range_cells: int,
     overflow_formula_ast: AstNode | None = None,
     overflow_ranges: Iterable[tuple[RangeKey, ExcelRange]] = (),
+    overflow_at_frontier: bool = False,
+    frontier_range_nodes: set[str] | frozenset[str] = frozenset(),
+    materialized_or_queued: set[str] | frozenset[str] | None = None,
     blank_rects: tuple[BlankRangeRect, ...] = (),
     top_n: int = 5,
 ) -> EdgeBudgetReport:
@@ -1800,14 +1924,21 @@ def build_streaming_budget_report(
             groups.clear()
             groups.update(keep)
 
-    def _record_stored_range(rk: RangeKey, rect: ExcelRange, sample_cell: str) -> None:
-        r_tuple = (rect.start_row, rect.start_col, rect.end_row, rect.end_col)
-        sh_blanks = blanks_by_sheet.get(rect.sheet)
-        eff_cells = (
-            _sheet_unique_cell_count([r_tuple], set(), sh_blanks)
-            if sh_blanks
-            else (rect.end_row - rect.start_row + 1) * (rect.end_col - rect.start_col + 1)
-        )
+    def _record_stored_range(
+        rk: RangeKey,
+        rect: ExcelRange,
+        sample_cell: str,
+        *,
+        eff_cells: int | None = None,
+    ) -> None:
+        if eff_cells is None:
+            r_tuple = (rect.start_row, rect.start_col, rect.end_row, rect.end_col)
+            sh_blanks = blanks_by_sheet.get(rect.sheet)
+            eff_cells = (
+                _sheet_unique_cell_count([r_tuple], set(), sh_blanks)
+                if sh_blanks
+                else (rect.end_row - rect.start_row + 1) * (rect.end_col - rect.start_col + 1)
+            )
         range_acc.record_ranges([(str(rk), eff_cells)], sample_cell=sample_cell, occurrences=1)
 
     for key, node in graph._nodes.items():
@@ -1821,10 +1952,19 @@ def build_streaming_budget_report(
         if n_node_edges <= 0:
             continue
         scanned_formulas += 1
-        n_node_expanded = _node_expanded_edge_count(direct_deps, range_deps, blanks_by_sheet)
-        if range_deps:
+        if range_deps and key in frontier_range_nodes and materialized_or_queued is not None:
+            expanded_cells: set[str] = set(direct_deps) if direct_deps else set()
             for rk in range_deps:
-                _record_stored_range(rk, range_key_to_rect(rk), key)
+                rect = range_key_to_rect(rk)
+                members = _rect_members_in_set(rect, materialized_or_queued)
+                expanded_cells.update(members)
+                _record_stored_range(rk, rect, key, eff_cells=len(members))
+            n_node_expanded = len(expanded_cells)
+        else:
+            n_node_expanded = _node_expanded_edge_count(direct_deps, range_deps, blanks_by_sheet)
+            if range_deps:
+                for rk in range_deps:
+                    _record_stored_range(rk, range_key_to_rect(rk), key)
         node_sheet = node.sheet if node.sheet is not None else parse_address(key)[0]
         _add_node(
             sheet=node_sheet,
@@ -1838,7 +1978,11 @@ def build_streaming_budget_report(
     scanned_formulas += 1
     overflow_edge_count = overflow_direct_edges + overflow_range_edges
     for rk, rect in overflow_ranges:
-        _record_stored_range(rk, rect, overflow_key)
+        if overflow_at_frontier and materialized_or_queued is not None:
+            eff_ov = len(_rect_members_in_set(rect, materialized_or_queued))
+            _record_stored_range(rk, rect, overflow_key, eff_cells=eff_ov)
+        else:
+            _record_stored_range(rk, rect, overflow_key)
     _add_node(
         sheet=overflow_sheet,
         cell_key=overflow_key,

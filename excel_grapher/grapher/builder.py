@@ -2134,6 +2134,7 @@ def create_dependency_graph(
     _bfs_next_log = 5000
     _direct_edges_added = 0
     _range_edges_added = 0
+    frontier_range_nodes: set[str] = set()
     formula_ast_intern: dict[AstNode, AstNode] = {}
     ast_has_deps_cache: dict[AstNode, bool] = {}
     _shape_tpl_cache: dict[tuple[int, str, bool], ShapePrecedentTemplate] = {}
@@ -2384,6 +2385,9 @@ def create_dependency_graph(
                         max_range_cells=max_range_cells,
                         overflow_formula_ast=cell_formula_ast,
                         overflow_ranges=overflow_ranges,
+                        overflow_at_frontier=at_frontier,
+                        frontier_range_nodes=frontier_range_nodes,
+                        materialized_or_queued=materialized_or_queued,
                         blank_rects=blank_rects,
                     )
                     _emit_trace(
@@ -2731,6 +2735,8 @@ def create_dependency_graph(
                             graph._add_edge_normalized(key, dep_key, guard=guard)
                         _enqueue_cell(dep_sheet, dep_a1, dep_key, next_depth)
 
+                    if at_frontier and surviving_ranges:
+                        frontier_range_nodes.add(key)
                     for rk, rect, guard in surviving_ranges:
                         graph._add_range_edge_normalized(
                             key, rk, guard=guard, provenance=range_prov_singleton
