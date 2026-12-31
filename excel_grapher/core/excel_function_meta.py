@@ -52,6 +52,7 @@ GRID_RANGE_ARG_INDICES: dict[str, frozenset[int]] = {
     "XLOOKUP": frozenset({1, 2}),
     "SUM": _ALL_ARGS,
     "AVERAGE": _ALL_ARGS,
+    "AVERAGEA": _ALL_ARGS,
     "MIN": _ALL_ARGS,
     "MAX": _ALL_ARGS,
     "COUNT": _ALL_ARGS,

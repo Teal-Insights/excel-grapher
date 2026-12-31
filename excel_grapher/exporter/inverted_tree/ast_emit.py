@@ -115,6 +115,7 @@ _AGGREGATE_FUNCTIONS = frozenset(
         "SUM",
         "SUMPRODUCT",
         "AVERAGE",
+        "AVERAGEA",
         "MAX",
         "MIN",
         "NPV",
@@ -139,6 +140,7 @@ _ARRAY_IF_UNSOUND_FNS = frozenset(
         "SUM",
         "SUMPRODUCT",
         "AVERAGE",
+        "AVERAGEA",
         "AGGREGATE",
     }
 )
@@ -1043,7 +1045,7 @@ def _assert_array_if_sound(node: FunctionCallNode, ctx: EmitContext) -> None:
             if name in _ARRAY_IF_UNSOUND_FNS:
                 if name in {"AND", "OR"}:
                     detail = "AND/OR collapse"
-                elif name in {"SUM", "SUMPRODUCT", "AVERAGE", "AGGREGATE"}:
+                elif name in {"SUM", "SUMPRODUCT", "AVERAGE", "AVERAGEA", "AGGREGATE"}:
                     detail = "nested aggregate"
                 else:
                     detail = name

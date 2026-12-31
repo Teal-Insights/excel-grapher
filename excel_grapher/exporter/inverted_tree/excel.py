@@ -18,6 +18,7 @@ from excel_grapher.core.lookup_funcs import index_cells, match_cells, vlookup_ce
 from excel_grapher.core.math_funcs import (
     abs_number,
     average_cells,
+    averagea_cells,
     exp_number,
     max_cells,
     min_cells,
@@ -409,6 +410,13 @@ def xl_average(*args: object) -> object:
     for arg in args:
         _raise_stored_errors_in(arg)
     return _adapt_core(average_cells(*(_as_core_cells(arg) for arg in args)))
+
+
+def xl_averagea(*args: object) -> object:
+    """Excel `AVERAGEA` via `core.math_funcs.averagea_cells`."""
+    for arg in args:
+        _raise_stored_errors_in(arg)
+    return _adapt_core(averagea_cells(*(_as_core_cells(arg) for arg in args)))
 
 
 def xl_min(*args: object) -> object:

@@ -33,6 +33,7 @@ from excel_grapher.runtime.lookup import (
 from excel_grapher.runtime.math import (
     xl_abs,
     xl_average,
+    xl_averagea,
     xl_averageif,
     xl_count,
     xl_counta,
@@ -100,6 +101,7 @@ FUNCTIONS: dict[str, Callable[..., CellValue]] = {
     # math / stats
     "SUM": xl_sum,
     "AVERAGE": xl_average,
+    "AVERAGEA": xl_averagea,
     "ABS": xl_abs,
     "EXP": xl_exp,
     "MIN": xl_min,

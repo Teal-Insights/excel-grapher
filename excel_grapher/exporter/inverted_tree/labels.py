@@ -90,6 +90,7 @@ _DIRECT_FUNC_HELPERS: dict[str, str] = {
     "ABS": "xl_abs",
     "AND": "xl_and",
     "AVERAGE": "xl_average",
+    "AVERAGEA": "xl_averagea",
     "CONCAT": "xl_concatenate",
     "CONCATENATE": "xl_concatenate",
     "COUNT": "xl_count",

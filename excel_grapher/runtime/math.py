@@ -5,6 +5,7 @@ from excel_grapher.core.grid import Grid
 from excel_grapher.core.math_funcs import (
     abs_number,
     average_cells,
+    averagea_cells,
     averageif_cells,
     count_cells,
     counta_cells,
@@ -37,6 +38,7 @@ __all__ = [
     "xl_abs",
     "xl_exp",
     "xl_average",
+    "xl_averagea",
     "xl_averageif",
     "xl_count",
     "xl_counta",
@@ -63,6 +65,10 @@ def xl_sum(*args: CellValue) -> float | XlError:
 
 def xl_average(*args: CellValue) -> float | XlError:
     return average_cells(*args)
+
+
+def xl_averagea(*args: CellValue) -> float | XlError:
+    return averagea_cells(*args)
 
 
 def xl_min(*args: CellValue) -> float | XlError:

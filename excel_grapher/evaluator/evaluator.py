@@ -116,6 +116,7 @@ _SKIP_ERROR_PRECHECK = {
     # Full-scan reductions that fail-fast (or Excel-skip) internally.
     "SUM",
     "AVERAGE",
+    "AVERAGEA",
     "MIN",
     "MAX",
     "STDEV",
