@@ -289,7 +289,7 @@ class TestEdgeLessBuildMode:
         with pytest.raises(EdgeBudgetExceededError):
             create_dependency_graph(
                 wb_path,
-                ["'New_Debt (Original Currency)'!B200"],
+                ["'New_Debt (Original Currency)'!B1:B200"],
                 max_edges=1,
             )
 

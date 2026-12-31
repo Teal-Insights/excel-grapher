@@ -850,19 +850,22 @@ def create_dependency_graph(
     `DependencyGraph.replace_node_formula` to re-extract a cell whose in-memory
     formula has changed.
 
-    `max_edges` sets an edge budget (default `DEFAULT_MAX_EDGES`, 5,000,000;
-    pass `None` to disable). Before materializing edges, a lightweight static
-    reachability pre-check counts per-formula range union areas without
+    `max_edges` sets a stored-edge budget (default `DEFAULT_MAX_EDGES`,
+    5,000,000; pass `None` to disable). Because static range references are
+    stored as compact range edges (`DependencyGraph.edge_count() ==
+    direct_edge_count() + range_edge_count()`), each static range counts as 1
+    stored edge rather than its expanded cell area. Before materializing edges,
+    a lightweight static reachability pre-check counts stored edges without
     expanding ranges and aborts early with `EdgeBudgetExceededError` if that
     static lower bound exceeds `max_edges`. Dynamic references
     (`OFFSET`/`INDIRECT`/`INDEX`, including literal-argument forms) are masked
     in the pre-check so constrained dynamic refs never trigger false positives;
-    a streaming guard inside the BFS loop enforces the exact rebuilt-edge
-    budget (including dynamic-ref edges and respecting `max_depth` and
+    a streaming guard inside the BFS loop enforces the exact rebuilt stored-edge
+    budget (including dynamic-ref direct edges and respecting `max_depth` and
     `blank_ranges`) before adding overflowing edges to the graph.
-    `EdgeBudgetExceededError` subclasses `ValueError` and reports the
-    observed/estimated edge count, top contributing sheets, formula/range
-    patterns, largest expanded ranges, and actionable remediation guidance.
+    `EdgeBudgetExceededError` subclasses `ValueError` and reports both stored
+    and expanded logical edge counts, top contributing sheets, formula/range
+    patterns, top static range references, and actionable remediation guidance.
     """
     if not isinstance(workbook, (str, Path)):
         raise TypeError(
@@ -2129,8 +2132,9 @@ def create_dependency_graph(
     _bfs_t0 = time.perf_counter()
     _bfs_count = 0
     _bfs_next_log = 5000
-    _edges_added = 0
-    node_edge_counts: dict[str, int] = {}
+    _direct_edges_added = 0
+    _range_edges_added = 0
+    frontier_range_nodes: set[str] = set()
     formula_ast_intern: dict[AstNode, AstNode] = {}
     ast_has_deps_cache: dict[AstNode, bool] = {}
     _shape_tpl_cache: dict[tuple[int, str, bool], ShapePrecedentTemplate] = {}
@@ -2327,6 +2331,7 @@ def create_dependency_graph(
                             detail={
                                 "phase": "precheck",
                                 "estimated_edges": precheck.estimated_edges,
+                                "estimated_expanded_edges": precheck.estimated_expanded_edges,
                                 "max_edges": max_edges,
                                 "scanned_formulas": precheck.scanned_formulas,
                                 "queued": precheck.queued_formulas,
@@ -2336,25 +2341,39 @@ def create_dependency_graph(
                     raise EdgeBudgetExceededError(precheck)
 
             def _check_streaming_budget(
-                cell_key: str,
                 cell_sheet: str,
                 cell_a1: str,
                 cell_formula_str: str,
                 cell_formula_ast: AstNode | None,
-                n_logical: int,
+                *,
+                n_direct: int,
+                n_range: int,
+                overflow_direct_keys: list[str],
+                overflow_ranges: list[tuple[RangeKey, ExcelRange]],
+                at_frontier: bool,
             ) -> None:
-                nonlocal _edges_added
+                nonlocal _direct_edges_added, _range_edges_added
                 if max_edges is None:
                     return
-                next_edges = _edges_added + n_logical
+                next_direct = _direct_edges_added + n_direct
+                next_range = _range_edges_added + n_range
+                next_edges = next_direct + next_range
                 if next_edges > max_edges:
+                    overflow_expanded = _count_surviving_logical_edges(
+                        overflow_direct_keys,
+                        overflow_ranges,
+                        at_frontier=at_frontier,
+                    )
                     report = build_streaming_budget_report(
                         graph=graph,
                         overflow_sheet=cell_sheet,
                         overflow_a1=cell_a1,
                         overflow_formula=cell_formula_str,
-                        overflow_edge_count=n_logical,
-                        total_edges=next_edges,
+                        overflow_direct_edges=n_direct,
+                        overflow_range_edges=n_range,
+                        overflow_expanded_edges=overflow_expanded,
+                        total_direct_edges=next_direct,
+                        total_range_edges=next_range,
                         max_edges=max_edges,
                         queued_cells=len(q),
                         normalizer=normalizer,
@@ -2365,7 +2384,11 @@ def create_dependency_graph(
                         expand_ranges=expand_ranges,
                         max_range_cells=max_range_cells,
                         overflow_formula_ast=cell_formula_ast,
-                        node_edge_counts=node_edge_counts,
+                        overflow_ranges=overflow_ranges,
+                        overflow_at_frontier=at_frontier,
+                        frontier_range_nodes=frontier_range_nodes,
+                        materialized_or_queued=materialized_or_queued,
+                        blank_rects=blank_rects,
                     )
                     _emit_trace(
                         DynamicRefTraceEvent(
@@ -2375,6 +2398,7 @@ def create_dependency_graph(
                             detail={
                                 "phase": "build",
                                 "estimated_edges": next_edges,
+                                "estimated_expanded_edges": report.estimated_expanded_edges,
                                 "max_edges": max_edges,
                                 "scanned_formulas": report.scanned_formulas,
                                 "queued": len(q),
@@ -2382,9 +2406,8 @@ def create_dependency_graph(
                         )
                     )
                     raise EdgeBudgetExceededError(report)
-                _edges_added = next_edges
-                if n_logical > 0:
-                    node_edge_counts[cell_key] = n_logical
+                _direct_edges_added = next_direct
+                _range_edges_added = next_range
 
             while q:
                 sheet, a1, depth = q.popleft()
@@ -2614,15 +2637,41 @@ def create_dependency_graph(
                                     dyn_emits.append((dep_sheet, dep_a1, dep_key, edge_g, p))
 
                     if max_edges is not None:
-                        all_direct_keys = [dk for _sh, _a1, dk, _g, _c in surviving_static_direct]
                         if dyn_emits:
+                            all_direct_keys = [
+                                dk for _sh, _a1, dk, _g, _c in surviving_static_direct
+                            ]
                             all_direct_keys.extend(dk for _sh, _a1, dk, _g, _p in dyn_emits)
-                        n_logical = _count_surviving_logical_edges(
-                            all_direct_keys,
-                            [(rk, rect) for rk, rect, _g in surviving_ranges],
+                            n_direct = len(set(all_direct_keys))
+                        else:
+                            n_direct = len(surviving_static_direct)
+                            all_direct_keys = (
+                                [dk for _sh, _a1, dk, _g, _c in surviving_static_direct]
+                                if _direct_edges_added
+                                + _range_edges_added
+                                + n_direct
+                                + len(surviving_ranges)
+                                > max_edges
+                                else []
+                            )
+                        n_range = len(surviving_ranges)
+                        overflow_ranges = (
+                            [(rk, rect) for rk, rect, _g in surviving_ranges]
+                            if _direct_edges_added + _range_edges_added + n_direct + n_range
+                            > max_edges
+                            else []
+                        )
+                        _check_streaming_budget(
+                            sheet,
+                            a1,
+                            formula_str,
+                            formula_ast,
+                            n_direct=n_direct,
+                            n_range=n_range,
+                            overflow_direct_keys=all_direct_keys,
+                            overflow_ranges=overflow_ranges,
                             at_frontier=at_frontier,
                         )
-                        _check_streaming_budget(key, sheet, a1, formula_str, formula_ast, n_logical)
 
                     direct_spans: dict[str, tuple[tuple[int, int], ...]] | None = None
                     if (
@@ -2686,6 +2735,8 @@ def create_dependency_graph(
                             graph._add_edge_normalized(key, dep_key, guard=guard)
                         _enqueue_cell(dep_sheet, dep_a1, dep_key, next_depth)
 
+                    if at_frontier and surviving_ranges:
+                        frontier_range_nodes.add(key)
                     for rk, rect, guard in surviving_ranges:
                         graph._add_range_edge_normalized(
                             key, rk, guard=guard, provenance=range_prov_singleton
@@ -2733,9 +2784,23 @@ def create_dependency_graph(
                             ):
                                 surviving_deps.append((dep_sheet, dep_a1, guard, dep_key))
 
-                    _check_streaming_budget(
-                        key, sheet, a1, formula_str, formula_ast, len(surviving_deps)
-                    )
+                    if max_edges is not None:
+                        n_direct = len(surviving_deps)
+                        _check_streaming_budget(
+                            sheet,
+                            a1,
+                            formula_str,
+                            formula_ast,
+                            n_direct=n_direct,
+                            n_range=0,
+                            overflow_direct_keys=(
+                                [dk for _sh, _a1, _g, dk in surviving_deps]
+                                if _direct_edges_added + _range_edges_added + n_direct > max_edges
+                                else []
+                            ),
+                            overflow_ranges=[],
+                            at_frontier=at_frontier,
+                        )
 
                     prov_map: dict[str, EdgeProvenance] | None = None
                     if capture_dependency_provenance and surviving_deps:
