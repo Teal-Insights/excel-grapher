@@ -322,7 +322,7 @@ def _add_max_edges_arg(parser: argparse.ArgumentParser) -> None:
         "--max-edges",
         type=_parse_max_edges_arg,
         default=DEFAULT_MAX_EDGES,
-        help="Maximum materialized dependency edges before aborting "
+        help="Maximum stored dependency edges (direct + compact range edges) before aborting "
         f"(default: {DEFAULT_MAX_EDGES:,}; pass 'none' to disable)",
     )
 
