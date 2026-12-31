@@ -113,6 +113,50 @@ def parse_range_key_rect(range_key: str | RangeKey) -> tuple[CellKey | RangeKey,
     raise ValueError(f"Expected single cell or rectangular range, got {range_key!r}")
 
 
+def rects_and_cells_disjoint(
+    rects: Sequence[ExcelRange],
+    cell_coords: Sequence[tuple[str, int, int]],
+    *,
+    max_comparisons: int = 4096,
+) -> bool:
+    """Return whether `rects` are pairwise disjoint and contain none of `cell_coords`.
+
+    Returns `False` conservatively when the pairwise/point comparison budget
+    `max_comparisons` would be exceeded so callers can fall back to exact
+    target-set union without quadratic blow-up on unusually large range lists.
+    """
+    kr = len(rects)
+    if kr == 0:
+        return True
+    kd = len(cell_coords)
+    if kr * (kr - 1) // 2 + kr * kd > max_comparisons:
+        return False
+    for i in range(kr):
+        a = rects[i]
+        a_sheet = a.sheet
+        a_r1, a_r2 = a.start_row, a.end_row
+        a_c1, a_c2 = a.start_col, a.end_col
+        for j in range(i + 1, kr):
+            b = rects[j]
+            if (
+                a_sheet == b.sheet
+                and a_r1 <= b.end_row
+                and b.start_row <= a_r2
+                and a_c1 <= b.end_col
+                and b.start_col <= a_c2
+            ):
+                return False
+    for sheet, row, col in cell_coords:
+        for rect in rects:
+            if (
+                rect.sheet == sheet
+                and rect.start_row <= row <= rect.end_row
+                and rect.start_col <= col <= rect.end_col
+            ):
+                return False
+    return True
+
+
 def _build_1d_interval_bucket(
     entries: list[tuple[int, int, int]],
 ) -> _Interval1DBucket:

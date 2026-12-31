@@ -12,7 +12,11 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 
+from excel_grapher.core.address_keys import RangeKey
+from excel_grapher.core.types import ExcelRange
+
 from .graph import GraphReadView, require_materialized_edges
+from .range_index import parse_cell_key_coords, range_key_to_rect, rects_and_cells_disjoint
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,10 +92,12 @@ def to_sheet_graph(
     formula_count: dict[str, int] = defaultdict(int)
     leaf_count: dict[str, int] = defaultdict(int)
     sheets_by_key: dict[str, str] = {}
+    all_nodes_in_sheets = True
 
     for key in graph:
         node = graph.get_node(key)
         if node is None or not node.sheet:
+            all_nodes_in_sheets = False
             continue
         sheet = node.sheet
         sheets_by_key[key] = sheet
@@ -103,8 +109,102 @@ def to_sheet_graph(
 
     pair_count: dict[tuple[str, str], int] = defaultdict(int)
     pair_guarded: dict[tuple[str, str], int] = defaultdict(int)
+    range_rects: dict[RangeKey, ExcelRange] = {}
+    range_member_counts: dict[RangeKey, int] = {}
+    coords_cache: dict[str, tuple[str, int, int] | None] = {}
+
+    def _rect_for(rk: RangeKey) -> ExcelRange:
+        rect = range_rects.get(rk)
+        if rect is None:
+            rect = range_key_to_rect(rk)
+            range_rects[rk] = rect
+        return rect
+
+    def _member_count_for(rk: RangeKey) -> int:
+        count = range_member_counts.get(rk)
+        if count is None:
+            members = graph.range_members(rk)
+            count = (
+                len(members)
+                if all_nodes_in_sheets
+                else sum(1 for member in members if member in sheets_by_key)
+            )
+            range_member_counts[rk] = count
+        return count
+
+    def _coords_for(key: str) -> tuple[str, int, int] | None:
+        if key not in coords_cache:
+            coords_cache[key] = parse_cell_key_coords(key)
+        return coords_cache[key]
 
     for source_key, source_sheet in sheets_by_key.items():
+        range_deps = graph.get_range_dependencies(source_key)
+        if not range_deps:
+            for dep in graph.get_direct_dependencies(source_key):
+                resolved = graph.resolve_endpoint(dep)
+                if resolved is None:
+                    continue
+                target_sheet = sheets_by_key.get(resolved)
+                if target_sheet is None:
+                    continue
+                if source_sheet == target_sheet and not include_self_loops:
+                    continue
+                pair = (source_sheet, target_sheet)
+                pair_count[pair] += 1
+                if graph.get_direct_edge_attrs(source_key, dep).guard is not None:
+                    pair_guarded[pair] += 1
+            continue
+
+        relevant_ranges: list[tuple[RangeKey, ExcelRange]] = []
+        for rk in range_deps:
+            rect = _rect_for(rk)
+            if source_sheet == rect.sheet and not include_self_loops:
+                continue
+            relevant_ranges.append((rk, rect))
+
+        relevant_directs: list[tuple[str, str, str]] = []
+        for dep in graph.get_direct_dependencies(source_key):
+            resolved = graph.resolve_endpoint(dep)
+            if resolved is None:
+                continue
+            target_sheet = sheets_by_key.get(resolved)
+            if target_sheet is None:
+                continue
+            if source_sheet == target_sheet and not include_self_loops:
+                continue
+            relevant_directs.append((dep, resolved, target_sheet))
+
+        if not relevant_ranges:
+            for dep, _resolved, target_sheet in relevant_directs:
+                pair = (source_sheet, target_sheet)
+                pair_count[pair] += 1
+                if graph.get_direct_edge_attrs(source_key, dep).guard is not None:
+                    pair_guarded[pair] += 1
+            continue
+
+        direct_coords: list[tuple[str, int, int]] = []
+        for _dep, resolved, _target_sheet in relevant_directs:
+            coords = _coords_for(resolved)
+            if coords is not None:
+                direct_coords.append(coords)
+
+        if rects_and_cells_disjoint([rect for _, rect in relevant_ranges], direct_coords):
+            for dep, _resolved, target_sheet in relevant_directs:
+                pair = (source_sheet, target_sheet)
+                pair_count[pair] += 1
+                if graph.get_direct_edge_attrs(source_key, dep).guard is not None:
+                    pair_guarded[pair] += 1
+            for rk, rect in relevant_ranges:
+                count = _member_count_for(rk)
+                if not count:
+                    continue
+                pair = (source_sheet, rect.sheet)
+                pair_count[pair] += count
+                if graph.get_range_edge_attrs(source_key, rk).guard is not None:
+                    pair_guarded[pair] += count
+            continue
+
+        # Overlap fallback for this cell only: exact unique-target union + merged guards.
         for dep in graph.get_dependencies(source_key):
             resolved = graph.resolve_endpoint(dep)
             if resolved is None:

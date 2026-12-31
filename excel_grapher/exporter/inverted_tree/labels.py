@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from excel_grapher.core.address_keys import (
     CanonicalAddress,
+    RangeKey,
     as_canonical,
     parse_cell_coords,
 )
@@ -377,10 +378,17 @@ def _cell_is_closed_in_graph(
     graph: DependencyGraph,
     catalog: SeriesCatalog,
     closed_cache: dict[CanonicalAddress, bool],
+    closed_ranges: set[RangeKey] | None = None,
 ) -> bool:
-    """True when `root` and all its label-relevant transitive deps already exist in `graph`."""
+    """True when `root` and all its label-relevant transitive deps already exist in `graph`.
+
+    When `closed_ranges` is provided, ranges visited during a **successful**
+    closure check are recorded so subsequent roots skip re-scanning them; a
+    failed check never populates `closed_ranges`.
+    """
     stack: list[CanonicalAddress] = [root]
     visited: set[CanonicalAddress] = set()
+    visited_ranges: set[RangeKey] = set()
     while stack:
         cell = stack.pop()
         if cell in closed_cache:
@@ -404,10 +412,18 @@ def _cell_is_closed_in_graph(
         if node is None:
             return False
         if node.has_formula:
-            for dep in graph.get_dependencies(cell):
+            for dep in graph.get_direct_dependencies(cell):
                 stack.append(as_canonical(dep))
+            for rk in graph.get_range_dependencies(cell):
+                if (closed_ranges is not None and rk in closed_ranges) or rk in visited_ranges:
+                    continue
+                visited_ranges.add(rk)
+                for member in graph.range_members(rk):
+                    stack.append(as_canonical(member))
     for cell in visited:
         closed_cache[cell] = True
+    if closed_ranges is not None:
+        closed_ranges.update(visited_ranges)
     return True
 
 
@@ -465,6 +481,7 @@ def plan_labels(
     unbound_literals: dict[CanonicalAddress, object] = {}
     static_evaluators: dict[int, Any] = {}
     closed_cache: dict[CanonicalAddress, bool] = {}
+    closed_ranges: set[RangeKey] = set()
 
     def static_value_of(cell: CanonicalAddress) -> object:
         g, node = lookup_graph_and_node(cell)
@@ -591,7 +608,7 @@ def plan_labels(
         missing_roots = sorted(
             addr
             for addr in formula_addrs
-            if not _cell_is_closed_in_graph(addr, graph, catalog, closed_cache)
+            if not _cell_is_closed_in_graph(addr, graph, catalog, closed_cache, closed_ranges)
             and all(lg.get_node(addr) is None for lg in label_graphs)
         )
         if missing_roots:

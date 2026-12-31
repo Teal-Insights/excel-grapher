@@ -1407,7 +1407,10 @@ class DependencyGraph:
                 return edges.get(key, empty)
 
             def range_neighbors_for(key: NodeKey) -> Iterable[RangeKey]:
-                return range_edges.get(key, empty_ranges)
+                rdeps = range_edges.get(key)
+                if not rdeps:
+                    return empty_ranges
+                return sorted(rdeps) if len(rdeps) > 1 else rdeps
         else:
 
             def neighbors_for(key: NodeKey) -> Iterable[NodeKey]:

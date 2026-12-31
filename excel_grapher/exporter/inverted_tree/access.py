@@ -62,11 +62,11 @@ def indirect_target_addresses(
     """
     skipped = set(exclude)
     found: list[CanonicalAddress] = []
-    for dep in graph.get_dependencies(host_cell):
+    for dep in graph.get_direct_dependencies(host_cell):
         addr = _canonical(str(dep))
         if addr in skipped:
             continue
-        provenance = graph.get_edge_attrs(host_cell, dep).provenance
+        provenance = graph.get_direct_edge_attrs(host_cell, dep).provenance
         if provenance is None:
             continue
         if DependencyCause.dynamic_indirect in provenance.causes:
@@ -89,11 +89,11 @@ def offset_target_addresses(
     """
     skipped = set(exclude)
     found: list[CanonicalAddress] = []
-    for dep in graph.get_dependencies(host_cell):
+    for dep in graph.get_direct_dependencies(host_cell):
         addr = _canonical(str(dep))
         if addr in skipped:
             continue
-        provenance = graph.get_edge_attrs(host_cell, dep).provenance
+        provenance = graph.get_direct_edge_attrs(host_cell, dep).provenance
         if provenance is None:
             continue
         if DependencyCause.dynamic_offset in provenance.causes:
