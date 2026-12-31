@@ -16,12 +16,12 @@ from excel_grapher.core.formula_ast import parse_preserving_axes
 from excel_grapher.exporter.projection import IdentityTransitCompression
 from excel_grapher.grapher import (
     DependencyGraph,
-    build_graph_cache_meta,
+    GraphCacheKey,
     create_dependency_graph,
     dump_graph,
     load_graph,
+    load_graph_cache,
     save_graph_cache,
-    try_load_graph_cache,
     warm_formula_shapes,
     write_workbook,
 )
@@ -83,9 +83,9 @@ def test_extracted_keys_round_trip_json_cache_and_pickle(tmp_path: Path) -> None
 
     # JSON cache round-trip (including vacated key C1 absent from current nodes).
     cache_path = tmp_path / "graph.json"
-    meta = build_graph_cache_meta(source, targets)
-    save_graph_cache(cache_path, graph, meta)
-    from_json = try_load_graph_cache(cache_path, expected_meta=meta)
+    key = GraphCacheKey.from_workbook(source, targets)
+    save_graph_cache(cache_path, graph, key)
+    from_json = load_graph_cache(cache_path, expected=key).graph
     assert from_json is not None
     assert from_json.extracted_keys == frozenset({"Sheet1!A1", "Sheet1!B1", "Sheet1!C1"})
 
@@ -356,9 +356,9 @@ def test_in_place_clears_vacated_cells_across_move_compress_projection_and_cache
         g.move_node("Sheet1!C1", "Sheet1!C6")
         if suffix == "json":
             cpath = tmp_path / "g.json"
-            meta = build_graph_cache_meta(book, ["Sheet1!C1"])
-            save_graph_cache(cpath, g, meta)
-            restored = try_load_graph_cache(cpath, expected_meta=meta)
+            key = GraphCacheKey.from_workbook(book, ["Sheet1!C1"])
+            save_graph_cache(cpath, g, key)
+            restored = load_graph_cache(cpath, expected=key).graph
             assert restored is not None
         else:
             ppath = tmp_path / "g.pkl"
@@ -684,9 +684,9 @@ def test_data_validations_none_vs_tuple_persists_across_copy_projection_and_cach
     assert projection.data_validations == ()
 
     cache_path = tmp_path / "graph.json"
-    meta = build_graph_cache_meta(source, targets)
-    save_graph_cache(cache_path, graph, meta)
-    from_json = try_load_graph_cache(cache_path, expected_meta=meta)
+    key = GraphCacheKey.from_workbook(source, targets)
+    save_graph_cache(cache_path, graph, key)
+    from_json = load_graph_cache(cache_path, expected=key).graph
     assert from_json is not None
     assert from_json.data_validations == ()
 

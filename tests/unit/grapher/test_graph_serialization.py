@@ -249,3 +249,190 @@ def test_dump_graph_load_graph_round_trip(tmp_path: Path) -> None:
         assert restored.get_dependents(key) == original.get_dependents(key)
     assert restored.get_edge_guard("Sheet1!D1", "Sheet1!A1") is not None
     assert restored.named_ranges == {"OneCell": ("Sheet1", "A1")}
+
+
+# -------------------------------------------------------------------
+# Layer 1 serialization: to_dict / from_dict, format=, fidelity (#353)
+# -------------------------------------------------------------------
+
+
+def test_to_dict_from_dict_self_describing_and_named_ranges() -> None:
+    """`DependencyGraph.to_dict` embeds format/schema_version and preserves named ranges."""
+    from excel_grapher.grapher.serialization import GRAPH_SCHEMA_VERSION
+
+    g = _make_test_graph()
+    g.sheet_order = ["Sheet1"]
+    g.sheet_bounds = {"Sheet1": (10, 4)}
+    g.named_ranges = {"Rate": ("Sheet1", "A1")}
+    g.named_range_ranges = {"Inputs": ("Sheet1", "A1", "C1")}
+
+    payload = g.to_dict()
+    assert payload["format"] == "json"
+    assert payload["schema_version"] == GRAPH_SCHEMA_VERSION
+    assert payload["named_ranges"] == {"Rate": ["Sheet1", "A1"]}
+    assert payload["named_range_ranges"] == {"Inputs": ["Sheet1", "A1", "C1"]}
+
+    restored = DependencyGraph.from_dict(payload)
+    assert len(restored) == len(g)
+    assert restored.get_dependencies("Sheet1!D1") == g.get_dependencies("Sheet1!D1")
+    assert restored.get_edge_guard("Sheet1!D1", "Sheet1!A1") == g.get_edge_guard(
+        "Sheet1!D1", "Sheet1!A1"
+    )
+    assert restored.named_ranges == {"Rate": ("Sheet1", "A1")}
+    assert restored.named_range_ranges == {"Inputs": ("Sheet1", "A1", "C1")}
+    assert restored.sheet_order == ["Sheet1"]
+    assert restored.sheet_bounds == {"Sheet1": (10, 4)}
+
+
+def test_from_dict_rejects_unsupported_format_or_schema_version() -> None:
+    """`DependencyGraph.from_dict` validates payload format and schema_version."""
+    from excel_grapher.grapher.serialization import GRAPH_SCHEMA_VERSION
+
+    payload = _make_test_graph().to_dict()
+
+    bad_format = dict(payload, format="yaml")
+    with pytest.raises(ValueError, match="format"):
+        DependencyGraph.from_dict(bad_format)
+
+    future_version = dict(payload, schema_version=GRAPH_SCHEMA_VERSION + 1)
+    with pytest.raises(ValueError, match="schema_version"):
+        DependencyGraph.from_dict(future_version)
+
+    bool_version = dict(payload, schema_version=True)
+    with pytest.raises(TypeError, match="schema_version"):
+        DependencyGraph.from_dict(bool_version)
+
+
+def test_hooks_omitted_in_pickle_and_json(tmp_path: Path) -> None:
+    """Runtime `_hooks` (including unpicklable closures) are omitted in all formats."""
+    from excel_grapher import dump_graph, load_graph
+
+    seen: list[str] = []
+    g = _make_test_graph()
+    g.register_hook(lambda key, _node: seen.append(key))
+
+    # Pickle reduce path
+    restored_reduce: DependencyGraph = pickle.loads(pickle.dumps(g))
+    assert restored_reduce._hooks == []
+
+    # File pickle path
+    pkl_path = tmp_path / "graph.pkl"
+    dump_graph(g, pkl_path, format="pickle")
+    restored_pkl = load_graph(pkl_path)
+    assert restored_pkl._hooks == []
+
+    # JSON path
+    json_path = tmp_path / "graph.json"
+    dump_graph(g, json_path, format="json")
+    restored_json = load_graph(json_path)
+    assert restored_json._hooks == []
+
+
+def test_dump_load_graph_json_and_pickle_formats_and_sniffing(tmp_path: Path) -> None:
+    """Unified `dump_graph`/`load_graph` supports JSON, pickle, gzip, and sniffing."""
+    from excel_grapher import dump_graph, load_graph
+
+    original = _make_test_graph()
+    original.named_ranges = {"OneCell": ("Sheet1", "A1")}
+    original.named_range_ranges = {"Span": ("Sheet1", "A1", "B1")}
+
+    # Extension inference: .json and .json.gz
+    json_path = tmp_path / "graph.json"
+    dump_graph(original, json_path)
+    assert json_path.read_text(encoding="utf-8").lstrip().startswith("{")
+    loaded_json = load_graph(json_path)
+    assert loaded_json.named_ranges == original.named_ranges
+    assert loaded_json.named_range_ranges == original.named_range_ranges
+    assert loaded_json.get_dependencies("Sheet1!D1") == original.get_dependencies("Sheet1!D1")
+
+    json_gz = tmp_path / "graph.json.gz"
+    dump_graph(original, json_gz)
+    loaded_json_gz = load_graph(json_gz)
+    assert loaded_json_gz.named_ranges == original.named_ranges
+
+    # Content sniffing regardless of suffix (uncompressed JSON + gzipped JSON + pickle)
+    ambiguous_json = tmp_path / "graph.dat"
+    dump_graph(original, ambiguous_json, format="json")
+    assert load_graph(ambiguous_json).named_ranges == original.named_ranges
+
+    ambiguous_json_gz = tmp_path / "graph_gz.dat"
+    dump_graph(original, ambiguous_json_gz, format="json", compress=True)
+    assert load_graph(ambiguous_json_gz).named_ranges == original.named_ranges
+
+    ambiguous_pkl = tmp_path / "graph_pkl.dat"
+    dump_graph(original, ambiguous_pkl, format="pickle", compress=True)
+    assert load_graph(ambiguous_pkl).named_ranges == original.named_ranges
+
+    # Invalid format raises ValueError
+    with pytest.raises(ValueError, match="format"):
+        dump_graph(original, tmp_path / "bad.bin", format="msgpack")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="format"):
+        load_graph(json_path, format="msgpack")  # type: ignore[arg-type]
+
+
+def test_to_dict_from_dict_round_trips_date_time_timedelta_node_values(tmp_path: Path) -> None:
+    """JSON serialization supports date, datetime, time, and timedelta node values."""
+    from datetime import date, datetime, time, timedelta
+
+    import fastpyxl
+
+    from excel_grapher import create_dependency_graph, dump_graph, load_graph
+
+    g = DependencyGraph()
+    g.add_node(Node("Sheet1", "A", 1, value=date(2026, 12, 31)))
+    g.add_node(Node("Sheet1", "A", 2, value=datetime(2026, 12, 31, 9, 30, 15)))
+    g.add_node(Node("Sheet1", "A", 3, value=time(14, 45, 30, 123000)))
+    g.add_node(Node("Sheet1", "A", 4, value=timedelta(days=2, hours=3, minutes=4, seconds=5)))
+
+    restored = DependencyGraph.from_dict(g.to_dict())
+    n1 = restored.get_node("Sheet1!A1")
+    n2 = restored.get_node("Sheet1!A2")
+    n3 = restored.get_node("Sheet1!A3")
+    n4 = restored.get_node("Sheet1!A4")
+    assert n1 is not None and n2 is not None and n3 is not None and n4 is not None
+    assert n1.value == date(2026, 12, 31)
+    assert type(n1.value) is date
+    assert n2.value == datetime(2026, 12, 31, 9, 30, 15)
+    assert n3.value == time(14, 45, 30, 123000)
+    assert n4.value == timedelta(days=2, hours=3, minutes=4, seconds=5)
+
+    # Also verify real workbook cells formatted as Excel time and elapsed duration
+    wb_path = tmp_path / "temporal.xlsx"
+    wb = fastpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "S"
+    ws["A1"] = time(8, 15, 0)
+    ws["A2"] = timedelta(hours=36, minutes=30)
+    ws["A3"] = "=A1+A2"
+    wb.save(wb_path)
+    wb.close()
+
+    extracted = create_dependency_graph(wb_path, ["S!A3"], load_values=True)
+    json_path = tmp_path / "temporal.json"
+    dump_graph(extracted, json_path)
+    reloaded = load_graph(json_path)
+    for addr in ("S!A1", "S!A2"):
+        orig_node = extracted.get_node(addr)
+        new_node = reloaded.get_node(addr)
+        assert orig_node is not None and new_node is not None
+        assert new_node.value == orig_node.value
+
+
+def test_load_graph_rejects_corrupted_gzip_crc(tmp_path: Path) -> None:
+    """`load_graph` reads through EOF so gzip CRC32 corruption is never silently accepted."""
+    import gzip
+
+    from excel_grapher import dump_graph, load_graph
+
+    original = _make_test_graph()
+    gz_path = tmp_path / "graph.pkl.gz"
+    dump_graph(original, gz_path)
+
+    # Flip one bit in the gzip CRC32 trailer (last 8 bytes: 4-byte CRC32 + 4-byte ISIZE).
+    raw = bytearray(gz_path.read_bytes())
+    raw[-6] ^= 0x01
+    gz_path.write_bytes(bytes(raw))
+
+    with pytest.raises((gzip.BadGzipFile, OSError, EOFError)):
+        load_graph(gz_path)

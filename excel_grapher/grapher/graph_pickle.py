@@ -60,8 +60,18 @@ def loads_graph_blob(blob: bytes) -> Any:
     """Restore a graph from `dumps_graph_blob` / `__reduce_ex__` payload."""
     if blob.startswith(_GZIP_MAGIC):
         with gzip.GzipFile(fileobj=io.BytesIO(blob), mode="rb") as handle:
-            return _load_header_and_frames(cast(BinaryIO, handle))
-    return _load_header_and_frames(io.BytesIO(blob))
+            binary = cast(BinaryIO, handle)
+            graph = _load_header_and_frames(binary)
+            if binary.read():
+                raise TypeError(
+                    "Unsupported or corrupted DependencyGraph pickle; rebuild the graph cache."
+                )
+            return graph
+    buf = io.BytesIO(blob)
+    graph = _load_header_and_frames(buf)
+    if buf.read():
+        raise TypeError("Unsupported or corrupted DependencyGraph pickle; rebuild the graph cache.")
+    return graph
 
 
 def dump_graph(
@@ -102,16 +112,26 @@ def load_graph(path: str | Path) -> Any:
     shape helpers from a later rewarm; construct a new evaluator.
     """
     source = Path(path)
-    opener = gzip.open if source.suffix == ".gz" else open
+    with source.open("rb") as probe:
+        is_gz = probe.read(len(_GZIP_MAGIC)) == _GZIP_MAGIC
+    opener = gzip.open if is_gz else open
     with opener(source, "rb") as handle:
         binary = cast(BinaryIO, handle)
         header = binary.read(len(_GRAPH_BLOB_HEADER))
         if header.startswith(_GRAPH_BLOB_MAGIC):
             version = int.from_bytes(header[4:8], "little")
             _require_supported_version(version)
-            return _read_graph_frames(binary, version=version)
+            graph = _read_graph_frames(binary, version=version)
+            if binary.read():
+                raise TypeError(
+                    "Unsupported or corrupted DependencyGraph pickle; rebuild the graph cache."
+                )
+            return graph
         binary.seek(0)
-        return pickle.load(binary)
+        graph = pickle.load(binary)
+        if is_gz:
+            binary.read()
+        return graph
 
 
 def _require_supported_version(version: int) -> None:
@@ -295,13 +315,12 @@ def _write_graph_frames(graph: Any, buf: BinaryIO) -> None:
     node_keys = csr_keys
     nodes = [graph._nodes[k] for k in node_keys]
 
-    # Frame 1: nodes + graph-level metadata (no adjacency).
+    # Frame 1: nodes + graph-level metadata (no adjacency; runtime `_hooks` omitted).
     pickle.dump(
         {
             "keys": keys_sorted,
             "node_keys": node_keys,
             "nodes": nodes,
-            "_hooks": graph._hooks,
             "leaf_classification": graph.leaf_classification,
             "sheet_order": list(graph.sheet_order) if graph.sheet_order is not None else None,
             "sheet_bounds": dict(graph.sheet_bounds) if graph.sheet_bounds is not None else None,
@@ -357,7 +376,7 @@ def _read_graph_frames(buf: BinaryIO, *, version: int) -> Any:
     graph = DependencyGraph.__new__(DependencyGraph)
     interned_nodes = {keys[key_index[k]]: n for k, n in zip(node_keys, nodes, strict=True)}
     graph._nodes = interned_nodes
-    graph._hooks = part1["_hooks"]
+    graph._hooks = []
     lc = part1["leaf_classification"]
     if lc:
         graph.leaf_classification = {keys[key_index[k]]: v for k, v in lc.items()}

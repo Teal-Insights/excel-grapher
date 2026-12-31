@@ -3189,6 +3189,22 @@ class DependencyGraph:
         del protocol
         return (loads_graph_blob, (dumps_graph_blob(self),))
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this graph to a self-describing JSON-compatible dict.
+
+        Runtime `_hooks`, `preparsed_formulas`, and `formula_shapes` are omitted.
+        """
+        from .serialization import graph_to_dict
+
+        return graph_to_dict(self)
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> DependencyGraph:
+        """Rebuild a `DependencyGraph` from a `to_dict` payload."""
+        from .serialization import graph_from_dict
+
+        return graph_from_dict(payload)
+
     def _invalidate_formula_shapes(self) -> None:
         """Drop interned shapes after a formula rewrite.
 
