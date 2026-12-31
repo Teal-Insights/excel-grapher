@@ -60,8 +60,18 @@ def loads_graph_blob(blob: bytes) -> Any:
     """Restore a graph from `dumps_graph_blob` / `__reduce_ex__` payload."""
     if blob.startswith(_GZIP_MAGIC):
         with gzip.GzipFile(fileobj=io.BytesIO(blob), mode="rb") as handle:
-            return _load_header_and_frames(cast(BinaryIO, handle))
-    return _load_header_and_frames(io.BytesIO(blob))
+            binary = cast(BinaryIO, handle)
+            graph = _load_header_and_frames(binary)
+            if binary.read():
+                raise TypeError(
+                    "Unsupported or corrupted DependencyGraph pickle; rebuild the graph cache."
+                )
+            return graph
+    buf = io.BytesIO(blob)
+    graph = _load_header_and_frames(buf)
+    if buf.read():
+        raise TypeError("Unsupported or corrupted DependencyGraph pickle; rebuild the graph cache.")
+    return graph
 
 
 def dump_graph(
@@ -111,9 +121,17 @@ def load_graph(path: str | Path) -> Any:
         if header.startswith(_GRAPH_BLOB_MAGIC):
             version = int.from_bytes(header[4:8], "little")
             _require_supported_version(version)
-            return _read_graph_frames(binary, version=version)
+            graph = _read_graph_frames(binary, version=version)
+            if binary.read():
+                raise TypeError(
+                    "Unsupported or corrupted DependencyGraph pickle; rebuild the graph cache."
+                )
+            return graph
         binary.seek(0)
-        return pickle.load(binary)
+        graph = pickle.load(binary)
+        if is_gz:
+            binary.read()
+        return graph
 
 
 def _require_supported_version(version: int) -> None:

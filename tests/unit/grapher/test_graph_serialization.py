@@ -368,3 +368,71 @@ def test_dump_load_graph_json_and_pickle_formats_and_sniffing(tmp_path: Path) ->
         dump_graph(original, tmp_path / "bad.bin", format="msgpack")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="format"):
         load_graph(json_path, format="msgpack")  # type: ignore[arg-type]
+
+
+def test_to_dict_from_dict_round_trips_date_time_timedelta_node_values(tmp_path: Path) -> None:
+    """JSON serialization supports date, datetime, time, and timedelta node values."""
+    from datetime import date, datetime, time, timedelta
+
+    import fastpyxl
+
+    from excel_grapher import create_dependency_graph, dump_graph, load_graph
+
+    g = DependencyGraph()
+    g.add_node(Node("Sheet1", "A", 1, value=date(2026, 12, 31)))
+    g.add_node(Node("Sheet1", "A", 2, value=datetime(2026, 12, 31, 9, 30, 15)))
+    g.add_node(Node("Sheet1", "A", 3, value=time(14, 45, 30, 123000)))
+    g.add_node(Node("Sheet1", "A", 4, value=timedelta(days=2, hours=3, minutes=4, seconds=5)))
+
+    restored = DependencyGraph.from_dict(g.to_dict())
+    n1 = restored.get_node("Sheet1!A1")
+    n2 = restored.get_node("Sheet1!A2")
+    n3 = restored.get_node("Sheet1!A3")
+    n4 = restored.get_node("Sheet1!A4")
+    assert n1 is not None and n2 is not None and n3 is not None and n4 is not None
+    assert n1.value == date(2026, 12, 31)
+    assert type(n1.value) is date
+    assert n2.value == datetime(2026, 12, 31, 9, 30, 15)
+    assert n3.value == time(14, 45, 30, 123000)
+    assert n4.value == timedelta(days=2, hours=3, minutes=4, seconds=5)
+
+    # Also verify real workbook cells formatted as Excel time and elapsed duration
+    wb_path = tmp_path / "temporal.xlsx"
+    wb = fastpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "S"
+    ws["A1"] = time(8, 15, 0)
+    ws["A2"] = timedelta(hours=36, minutes=30)
+    ws["A3"] = "=A1+A2"
+    wb.save(wb_path)
+    wb.close()
+
+    extracted = create_dependency_graph(wb_path, ["S!A3"], load_values=True)
+    json_path = tmp_path / "temporal.json"
+    dump_graph(extracted, json_path)
+    reloaded = load_graph(json_path)
+    for addr in ("S!A1", "S!A2"):
+        orig_node = extracted.get_node(addr)
+        new_node = reloaded.get_node(addr)
+        assert orig_node is not None and new_node is not None
+        assert new_node.value == orig_node.value
+
+
+def test_load_graph_rejects_corrupted_gzip_crc(tmp_path: Path) -> None:
+    """`load_graph` reads through EOF so gzip CRC32 corruption is never silently accepted."""
+    import gzip
+
+    from excel_grapher import dump_graph, load_graph
+
+    original = _make_test_graph()
+    gz_path = tmp_path / "graph.pkl.gz"
+    dump_graph(original, gz_path)
+
+    # Flip one bit in the gzip CRC32 trailer (last 8 bytes: 4-byte CRC32 + 4-byte ISIZE).
+    raw = bytearray(gz_path.read_bytes())
+    raw[-6] ^= 0x01
+    gz_path.write_bytes(bytes(raw))
+
+    with pytest.raises((gzip.BadGzipFile, OSError, EOFError)):
+        load_graph(gz_path)

@@ -63,7 +63,7 @@ _VALID_FORMATS: frozenset[str] = frozenset({"pickle", "json"})
 
 
 class _JsonValue(TypedDict):
-    t: Literal["none", "bool", "int", "float", "str", "datetime"]
+    t: Literal["none", "bool", "int", "float", "str", "datetime", "date", "time", "timedelta"]
     v: object
 
 
@@ -80,6 +80,12 @@ def _value_to_json(v: Any) -> _JsonValue:
         return {"t": "str", "v": v}
     if isinstance(v, datetime):
         return {"t": "datetime", "v": v.isoformat()}
+    if isinstance(v, date):
+        return {"t": "date", "v": v.isoformat()}
+    if isinstance(v, time):
+        return {"t": "time", "v": v.isoformat()}
+    if isinstance(v, timedelta):
+        return {"t": "timedelta", "v": [v.days, v.seconds, v.microseconds]}
     raise ValueError(f"Unsupported node value type for JSON serialization: {type(v)!r}")
 
 
@@ -111,6 +117,22 @@ def _value_from_json(v: object) -> Any:
         if not isinstance(payload, str):
             raise TypeError("datetime payload must be str")
         return datetime.fromisoformat(payload)
+    if t == "date":
+        if not isinstance(payload, str):
+            raise TypeError("date payload must be str")
+        return date.fromisoformat(payload)
+    if t == "time":
+        if not isinstance(payload, str):
+            raise TypeError("time payload must be str")
+        return time.fromisoformat(payload)
+    if t == "timedelta":
+        if (
+            not isinstance(payload, list)
+            or len(payload) != 3
+            or not all(isinstance(part, int) and not isinstance(part, bool) for part in payload)
+        ):
+            raise TypeError("timedelta payload must be [days, seconds, us]")
+        return timedelta(days=payload[0], seconds=payload[1], microseconds=payload[2])
     raise ValueError(f"Unknown JSON value tag: {t!r}")
 
 

@@ -86,17 +86,17 @@ Use `dump_graph` / `load_graph` when you simply want to persist a `DependencyGra
 - **JSON** (`.json` / `.json.gz`): self-describing text format — best for portable inspection, debugging, and diffs.
 
 ```python
-from pathlib import Path
-
 from excel_grapher import dump_graph, load_graph
 
+artifacts_dir = ROOT / "demo" / "_artifacts"
+
 # Fast local binary path (multipart pickle, gzip-compressed)
-dump_graph(graph, Path("graph.pkl.gz"))
-graph = load_graph(Path("graph.pkl.gz"))
+dump_graph(graph, artifacts_dir / "graph.pkl.gz")
+graph = load_graph(artifacts_dir / "graph.pkl.gz")
 
 # Portable / inspectable JSON path (format inferred from .json extension)
-dump_graph(graph, Path("graph.json"))
-graph = load_graph(Path("graph.json"))
+dump_graph(graph, artifacts_dir / "graph.json")
+graph = load_graph(artifacts_dir / "graph.json")
 ```
 
 ### Caching an extracted graph (optional)
@@ -106,21 +106,18 @@ When graph extraction is expensive and you want automatic invalidation if the wo
 Strict caching (validates workbook path, size, mtime, and SHA-256):
 
 ```python
-from pathlib import Path
-
 from excel_grapher import (
     GraphCacheKey,
     create_dependency_graph,
     get_or_build_graph_cache,
 )
 
-workbook_path = Path("workbook.xlsx")
-targets = ["S!B1"]
-extraction_params = {"load_values": True, "max_depth": 50}
+cache_path = artifacts_dir / "graph-cache.json"  # or .pkl.gz for fast local caching
+extraction_params = {"load_values": True, "max_depth": 10}
 
 key = GraphCacheKey.from_workbook(workbook_path, targets, extraction_params=extraction_params)
 graph = get_or_build_graph_cache(
-    Path("graph-cache.pkl.gz"),
+    cache_path,
     key=key,
     build=lambda: create_dependency_graph(workbook_path, targets, **extraction_params),
 )
@@ -129,16 +126,11 @@ graph = get_or_build_graph_cache(
 Portable loading (for `FormulaEvaluator` on machines without the workbook file):
 
 ```python
-from pathlib import Path
-
 from excel_grapher import GraphCacheKey, load_graph_cache
 
-targets = ["S!B1"]
-expected = GraphCacheKey.portable(
-    targets, extraction_params={"load_values": True, "max_depth": 50}
-)
+expected = GraphCacheKey.portable(targets, extraction_params=extraction_params)
 
-result = load_graph_cache(Path("graph-cache.json"), expected=expected)
+result = load_graph_cache(cache_path, expected=expected)
 if not result.hit:
     raise RuntimeError(f"Graph cache {result.status.value}: {result.reason}")
 graph = result.graph

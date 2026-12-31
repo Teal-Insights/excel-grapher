@@ -308,3 +308,107 @@ def test_get_or_build_graph_cache_hits_and_rebuilds(tmp_path: Path, filename: st
     assert builds == 2
     with FormulaEvaluator(third) as ev:
         assert ev.evaluate(["Sheet1!A3"])["Sheet1!A3"] == 13
+
+
+def test_corrupted_gzip_pickle_cache_returns_corrupt_and_rebuilds(tmp_path: Path) -> None:
+    """Flipping a bit in a gzipped pickle cache must return CORRUPT (never a wrong HIT)."""
+    workbook = tmp_path / "book.xlsx"
+    _make_simple_workbook(workbook, a1=24687)
+    targets = ["Sheet1!A3"]
+    graph = create_dependency_graph(workbook, targets, load_values=True)
+    key = GraphCacheKey.from_workbook(workbook, targets, extraction_params={"load_values": True})
+
+    cache_path = tmp_path / "graph.pkl.gz"
+    save_graph_cache(cache_path, graph, key)
+
+    # Flip one bit in the gzip CRC32 trailer: pickle frames still decode unless EOF is read.
+    raw = bytearray(cache_path.read_bytes())
+    raw[-6] ^= 0x01
+    cache_path.write_bytes(bytes(raw))
+
+    result = load_graph_cache(cache_path, expected=key)
+    assert result.status is GraphCacheStatus.CORRUPT
+    assert result.graph is None
+    assert result.reason is not None
+
+    # `get_or_build_graph_cache` recovers automatically by rebuilding.
+    rebuilt = get_or_build_graph_cache(
+        cache_path,
+        key=key,
+        build=lambda: create_dependency_graph(workbook, targets, load_values=True),
+    )
+    with FormulaEvaluator(rebuilt) as ev:
+        assert ev.evaluate(["Sheet1!A3"])["Sheet1!A3"] == 24690
+
+
+@pytest.mark.parametrize("filename", ["graph.json", "graph.pkl"])
+def test_cache_normalizes_tuple_set_and_path_extraction_params(
+    tmp_path: Path, filename: str
+) -> None:
+    """Tuples, sets, and Paths in `extraction_params` normalize consistently across formats."""
+    workbook = tmp_path / "book.xlsx"
+    _make_simple_workbook(workbook)
+    targets = ["Sheet1!A3"]
+    graph = create_dependency_graph(workbook, targets, load_values=True)
+
+    tuple_key = GraphCacheKey.from_workbook(
+        workbook,
+        targets,
+        extraction_params={
+            "blank_ranges": ("Sheet1!C1:C2",),
+            "tags": {"b", "a"},
+            "nested": {"pair": (1, 2), "dir": tmp_path / "sub"},
+        },
+    )
+    cache_path = tmp_path / filename
+    save_graph_cache(cache_path, graph, tuple_key)
+
+    # Reloading with the exact same tuple-valued key must HIT immediately.
+    res_same = load_graph_cache(cache_path, expected=tuple_key)
+    assert res_same.status is GraphCacheStatus.HIT
+    assert res_same.stored_key == tuple_key
+
+    # Equivalent list/str representation must also HIT.
+    list_key = GraphCacheKey.from_workbook(
+        workbook,
+        targets,
+        extraction_params={
+            "blank_ranges": ["Sheet1!C1:C2"],
+            "tags": ["a", "b"],
+            "nested": {"pair": [1, 2], "dir": str(tmp_path / "sub")},
+        },
+    )
+    assert load_graph_cache(cache_path, expected=list_key).status is GraphCacheStatus.HIT
+
+
+def test_pickle_cache_missing_module_returns_corrupt_and_rebuilds(tmp_path: Path) -> None:
+    """A pickle cache referencing a missing module returns CORRUPT instead of raising."""
+    from excel_grapher.grapher.cache import _CACHE_PICKLE_MAGIC, _CACHE_PICKLE_VERSION
+    from excel_grapher.grapher.graph_pickle import _GRAPH_BLOB_VERSION
+
+    workbook = tmp_path / "book.xlsx"
+    _make_simple_workbook(workbook)
+    targets = ["Sheet1!A3"]
+    key = GraphCacheKey.from_workbook(workbook, targets, extraction_params={"load_values": True})
+
+    cache_path = tmp_path / "broken_mod.pkl"
+    header = (
+        _CACHE_PICKLE_MAGIC
+        + _CACHE_PICKLE_VERSION.to_bytes(4, "little")
+        + _GRAPH_BLOB_VERSION.to_bytes(4, "little")
+    )
+    # Protocol 0 GLOBAL opcode referencing a module that does not exist -> ModuleNotFoundError.
+    missing_mod_frame = b"c__definitely_missing_excel_grapher_module__\nMissingType\n."
+    cache_path.write_bytes(header + missing_mod_frame)
+
+    result = load_graph_cache(cache_path, expected=key)
+    assert result.status is GraphCacheStatus.CORRUPT
+    assert result.reason is not None
+
+    # `get_or_build_graph_cache` must recover cleanly rather than crashing.
+    rebuilt = get_or_build_graph_cache(
+        cache_path,
+        key=key,
+        build=lambda: create_dependency_graph(workbook, targets, load_values=True),
+    )
+    assert rebuilt.get_dependencies("Sheet1!A3") == {"Sheet1!A1", "Sheet1!A2"}

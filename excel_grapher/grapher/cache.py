@@ -17,10 +17,11 @@ import hashlib
 import importlib.metadata
 import json
 import pickle
+import struct
 import zlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from enum import StrEnum
+from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any, BinaryIO, cast
 
@@ -130,6 +131,35 @@ class WorkbookFingerprint:
         return cls(path=path, sha256=sha256, size=size, mtime_ns=mtime_ns)
 
 
+def _normalize_param_value(value: Any) -> Any:
+    """Normalize an extraction parameter value into a deterministic JSON-compatible form."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Enum):
+        return _normalize_param_value(value.value)
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, Mapping):
+        return {
+            str(k): _normalize_param_value(v)
+            for k, v in sorted(value.items(), key=lambda item: str(item[0]))
+        }
+    if isinstance(value, (list, tuple)):
+        return [_normalize_param_value(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        normalized = [_normalize_param_value(item) for item in value]
+        normalized.sort(key=lambda item: json.dumps(item, sort_keys=True, ensure_ascii=False))
+        return normalized
+    raise TypeError(f"Unsupported extraction_params value type: {type(value)!r}")
+
+
+def _normalize_extraction_params(params: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        str(k): _normalize_param_value(v)
+        for k, v in sorted(params.items(), key=lambda item: str(item[0]))
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class GraphCacheKey:
     """Expected provenance and invalidation key for a cached `DependencyGraph`.
@@ -146,6 +176,13 @@ class GraphCacheKey:
     workbook: WorkbookFingerprint | None = None
     schema_version: int = GRAPH_CACHE_SCHEMA_VERSION
     excel_grapher_version: str = field(default_factory=_package_version)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "extraction_params",
+            _normalize_extraction_params(self.extraction_params),
+        )
 
     @property
     def is_portable(self) -> bool:
@@ -343,6 +380,12 @@ def _load_pickle_cache(path: Path, expected: GraphCacheKey) -> GraphCacheLoadRes
             )
 
         graph = cast(DependencyGraph, _read_graph_frames(binary, version=graph_version))
+        # Read through EOF so gzip verifies its CRC32/ISIZE trailer before accepting HIT.
+        if binary.read():
+            return GraphCacheLoadResult(
+                status=GraphCacheStatus.CORRUPT,
+                reason="unexpected trailing bytes in pickle cache",
+            )
         return GraphCacheLoadResult(
             status=GraphCacheStatus.HIT,
             graph=graph,
@@ -457,6 +500,8 @@ def load_graph_cache(
         UnicodeDecodeError,
         json.JSONDecodeError,
         pickle.UnpicklingError,
+        ImportError,
+        struct.error,
         AttributeError,
         KeyError,
         TypeError,
