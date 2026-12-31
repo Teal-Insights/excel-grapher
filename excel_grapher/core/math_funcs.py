@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import numbers
 from collections.abc import Iterator
+from datetime import date, time
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 from typing import cast
 
@@ -24,6 +25,7 @@ from .types import CellValue, XlError
 __all__ = [
     "abs_number",
     "average_cells",
+    "averagea_cells",
     "averageif_cells",
     "count_cells",
     "counta_cells",
@@ -119,6 +121,61 @@ def average_cells(*args: CellValue) -> float | XlError:
     if count == 0:
         return XlError.DIV
     return float(total / count)
+
+
+def averagea_cells(*args: CellValue) -> float | XlError:
+    """Return the arithmetic mean including text and logicals (Excel `AVERAGEA`).
+
+    Range and cell-reference arguments count numbers and date/time values at
+    their Excel numeric/serial value, `TRUE` as `1`, `FALSE` as `0`, and text
+    (including `""`) as `0`; empty cells are ignored and errors propagate.
+    Direct scalar arguments coerce via `to_number`. Applies Excel KB 78113
+    close-to-zero snapping to the running total before dividing by the count:
+    numeric/date addends, reference `TRUE` cells, and coerced direct arguments
+    update the last-addition reference total, whereas reference `FALSE` and
+    text cells increment the count without performing a trailing `+ 0.0`
+    addition (matching live Excel). Returns `#DIV/0!` when no values are
+    counted.
+    """
+    total = 0.0
+    prev = 0.0
+    count = 0
+    for arg in args:
+        grid = Grid.wrap(arg)
+        if grid is not None:
+            for cell in grid.iter_raw():
+                if isinstance(cell, XlError):
+                    return cell
+                if cell is None:
+                    continue
+                if isinstance(cell, bool):
+                    if cell:
+                        prev = total
+                        total += 1.0
+                    count += 1
+                elif isinstance(cell, str):
+                    count += 1
+                elif isinstance(cell, numbers.Real):
+                    prev = total
+                    total += float(cell)
+                    count += 1
+                elif isinstance(cell, (date, time)):
+                    number = to_number(cell)
+                    if isinstance(number, XlError):
+                        return number
+                    prev = total
+                    total += float(number)
+                    count += 1
+            continue
+        number = to_number(arg)
+        if isinstance(number, XlError):
+            return number
+        prev = total
+        total += float(number)
+        count += 1
+    if count == 0:
+        return XlError.DIV
+    return float(snap_close_to_zero(total, prev) / count)
 
 
 def min_cells(*args: CellValue) -> float | XlError:

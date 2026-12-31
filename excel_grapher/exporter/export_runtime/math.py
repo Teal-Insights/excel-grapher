@@ -6,6 +6,7 @@ from excel_grapher.core import CellValue
 from excel_grapher.core.math_funcs import (
     abs_number,
     average_cells,
+    averagea_cells,
     averageif_cells,
     countif_cells,
     exp_number,
@@ -28,6 +29,7 @@ from .errors import raise_if_sentinel_float, raise_if_sentinel_int
 __all__ = [
     "xl_abs",
     "xl_average",
+    "xl_averagea",
     "xl_averageif",
     "xl_countif",
     "xl_exp",
@@ -54,6 +56,11 @@ def xl_sum(*args: CellValue) -> float:
 def xl_average(*args: CellValue) -> float:
     """Return the average of numeric cells, raising on Excel errors."""
     return raise_if_sentinel_float(average_cells(*args))
+
+
+def xl_averagea(*args: CellValue) -> float:
+    """Return the arithmetic mean including text and logicals (Excel `AVERAGEA`), raising on errors."""
+    return raise_if_sentinel_float(averagea_cells(*args))
 
 
 def xl_min(*args: CellValue) -> float:

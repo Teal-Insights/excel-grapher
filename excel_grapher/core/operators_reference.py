@@ -29,9 +29,9 @@ def snap_close_to_zero(result: float, reference: float) -> float:
     """Snap floating-point cancellation residue to exact 0.0 (Excel KB 78113).
 
     When an eligible addition or subtraction (top-level unparenthesized `+`/`-`
-    or the final numeric addition in `SUM`/`AVERAGE`) leaves a non-zero residue
-    whose binary exponent is at least 50 below the prior operand's binary
-    exponent, Excel replaces the residue with exact `0.0`.
+    or the final numeric addition in `SUM`/`AVERAGE`/`AVERAGEA`) leaves a
+    non-zero residue whose binary exponent is at least 50 below the prior
+    operand's binary exponent, Excel replaces the residue with exact `0.0`.
     """
     if result == 0.0:
         return 0.0
