@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v26.0.0 (2026-12-31)
+
+### Bug Fixes
+
+- **grapher**: Verify gzip EOF, serialize temporal node values, normalize cache params, and catch
+  ImportError ([#1190](https://github.com/Teal-Insights/excel-grapher/pull/1190),
+  [`da4e2c1`](https://github.com/Teal-Insights/excel-grapher/commit/da4e2c17cdd669305962659a4721854575480971))
+
+### Features
+
+- **grapher**: Split graph serialization from caching
+  ([#1190](https://github.com/Teal-Insights/excel-grapher/pull/1190),
+  [`da4e2c1`](https://github.com/Teal-Insights/excel-grapher/commit/da4e2c17cdd669305962659a4721854575480971))
+
+
 ## v25.11.2 (2026-12-31)
 
 ### Bug Fixes
