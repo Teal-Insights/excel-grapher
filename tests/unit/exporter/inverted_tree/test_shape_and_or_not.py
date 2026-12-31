@@ -33,24 +33,18 @@ def _scalar_bindings() -> dict[str, Any]:
     )
 
 
-def _package_matches_output(
-    tmp_path: Path,
-    workbook: Path,
-    document: dict[str, Any],
-    name: str,
-    cell: str,
-) -> None:
+def _check_outputs(pkg: Any, workbook: Path, document: dict[str, Any], *cells: str) -> None:
     catalog, _deps, graph = inverted_graph_parts(workbook, document)
-    pkg = load_package(generate_inverted(workbook, document), tmp_path, name=name)
-    expected = FormulaEvaluator(graph).evaluate([cell])[cell]
-    series_id = catalog.series_id_for(cell)
-    assert series_id is not None
+    with FormulaEvaluator(graph) as evaluator:
+        expected = evaluator.evaluate(list(cells))
     kwargs = {
         series.series_id: getattr(pkg.data, series.series_id.upper() + "_DEFAULT")
         for series in catalog.input_series()
     }
-    got = call_compute(pkg, series_id, kwargs)
-    assert _scalar(got) == expected
+    for cell in cells:
+        series_id = catalog.series_id_for(cell)
+        assert series_id is not None
+        assert _scalar(call_compute(pkg, series_id, kwargs)) == expected[cell]
 
 
 def test_if_and_true_false_matches_mcve(tmp_path: Path) -> None:
@@ -63,7 +57,7 @@ def test_if_and_true_false_matches_mcve(tmp_path: Path) -> None:
     assert "def xl_and" in modules["excel.py"]
     pkg = load_package(modules, tmp_path, name="and_mcve")
     assert invoke_public_compute(pkg, pkg.compute_out, {}) == pytest.approx(20.0)
-    _package_matches_output(tmp_path, workbook, _scalar_bindings(), "and_mcve_eval", "Engine!A1")
+    _check_outputs(pkg, workbook, _scalar_bindings(), "Engine!A1")
 
 
 def test_if_or_and_not_scalars_match_evaluator(tmp_path: Path) -> None:
@@ -91,8 +85,7 @@ def test_if_or_and_not_scalars_match_evaluator(tmp_path: Path) -> None:
     assert invoke_public_compute(pkg, pkg.compute_or_out, {}) == pytest.approx(10.0)
     assert invoke_public_compute(pkg, pkg.compute_not_true, {}) == pytest.approx(20.0)
     assert invoke_public_compute(pkg, pkg.compute_not_false, {}) == pytest.approx(10.0)
-    for cell in ("Engine!A1", "Engine!A2", "Engine!A3"):
-        _package_matches_output(tmp_path, workbook, document, f"or_not_{cell[-2:]}", cell)
+    _check_outputs(pkg, workbook, document, "Engine!A1", "Engine!A2", "Engine!A3")
 
 
 def test_and_or_over_bound_series_match_evaluator(tmp_path: Path) -> None:
@@ -128,8 +121,7 @@ def test_and_or_over_bound_series_match_evaluator(tmp_path: Path) -> None:
     assert (
         invoke_public_compute(pkg, pkg.compute_or_out, dict(flags=pkg.data.FLAGS_DEFAULT)) is True
     )
-    _package_matches_output(tmp_path, workbook, document, "and_range_eval", "Outputs!Z1")
-    _package_matches_output(tmp_path, workbook, document, "or_range_eval", "Outputs!Z2")
+    _check_outputs(pkg, workbook, document, "Outputs!Z1", "Outputs!Z2")
 
 
 def test_and_range_window_takes_only_the_range(tmp_path: Path) -> None:
@@ -163,7 +155,7 @@ def test_and_range_window_takes_only_the_range(tmp_path: Path) -> None:
     assert "2026" not in modules["internals.py"]
     pkg = load_package(modules, tmp_path, name="and_window")
     assert invoke_public_compute(pkg, pkg.compute_out, dict(flags=pkg.data.FLAGS_DEFAULT)) is True
-    _package_matches_output(tmp_path, workbook, document, "and_window_eval", "Outputs!Z1")
+    _check_outputs(pkg, workbook, document, "Outputs!Z1")
 
 
 def test_and_mixed_range_and_scalar_matches_evaluator(tmp_path: Path) -> None:
@@ -187,4 +179,4 @@ def test_and_mixed_range_and_scalar_matches_evaluator(tmp_path: Path) -> None:
     )
     pkg = load_package(generate_inverted(workbook, document), tmp_path, name="and_mixed")
     assert invoke_public_compute(pkg, pkg.compute_out, dict(flags=pkg.data.FLAGS_DEFAULT)) is True
-    _package_matches_output(tmp_path, workbook, document, "and_mixed_eval", "Outputs!Z1")
+    _check_outputs(pkg, workbook, document, "Outputs!Z1")

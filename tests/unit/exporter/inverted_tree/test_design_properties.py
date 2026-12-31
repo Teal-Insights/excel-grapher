@@ -592,29 +592,7 @@ def test_lexically_misordered_string_keys_match_evaluator(tmp_path: Path) -> Non
     assert [result[year] for year in ("Y9", "Y10", "Y11")] == pytest.approx((100.0, 101.0, 102.0))
 
 
-def test_leaf_closure_signatures_use_inspect(tmp_path: Path) -> None:
-    pkg = load_package(
-        generate_inverted(_a1_workbook(tmp_path), _a1_bindings()), tmp_path, name="sig_a1"
-    )
-    path_sig = inspect.signature(pkg.compute_output_path)
-    year_sig = inspect.signature(pkg.compute_output_year1)
-    assert list(path_sig.parameters) == ["inputs"]
-    assert list(year_sig.parameters) == ["inputs"]
-    assert set(input_field_names(pkg, pkg.compute_output_path)) == {
-        "initial_debt",
-        "growth",
-        "interest",
-    }
-    assert "unused_flag" not in path_sig.parameters
-    assert "ctx" not in path_sig.parameters
-    assert "unused_flag" not in year_sig.parameters
-    assert "ctx" not in year_sig.parameters
-    assert pkg.compute_output_path.__constants__ == ()
-    assert pkg.compute_output_year1.__constants__ == ()
-    public = [name for name in dir(pkg) if inspect.isfunction(getattr(pkg, name, None))]
-    assert not any(name.startswith("set_") for name in public)
-    assert "make_context" not in public
-
+def test_constant_series_excluded_from_input_signatures(tmp_path: Path) -> None:
     pkg5 = load_package(
         generate_inverted(_a5_workbook(tmp_path), _a5_bindings()), tmp_path, name="sig_a5"
     )

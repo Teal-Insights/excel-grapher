@@ -89,38 +89,20 @@ def _a1_bindings() -> dict:
     )
 
 
-def test_leaf_closure_excludes_unused_flag_and_ctx(tmp_path: Path) -> None:
+def test_leaf_closure_and_public_api(tmp_path: Path) -> None:
     workbook = _a1_workbook(tmp_path)
     pkg = load_package(generate_inverted(workbook, _a1_bindings()), tmp_path, name="a1_pkg")
-    required = input_field_names(pkg, pkg.compute_output_path)
-    names = input_field_names(pkg, pkg.compute_output_path)
-    assert set(required) == {"initial_debt", "growth", "interest"}
-    assert "unused_flag" not in names
-    assert "ctx" not in names
-    year1_required = input_field_names(pkg, pkg.compute_output_year1)
-    year1_names = input_field_names(pkg, pkg.compute_output_year1)
-    assert "unused_flag" not in year1_names
-    assert "ctx" not in year1_names
-    assert "initial_debt" in year1_required
-    assert "growth" in year1_required
-    assert "interest" in year1_required
-
-
-def test_no_setters_or_make_context(tmp_path: Path) -> None:
-    workbook = _a1_workbook(tmp_path)
-    modules = generate_inverted(workbook, _a1_bindings())
-    pkg = load_package(modules, tmp_path, name="a1_api")
+    for compute in (pkg.compute_output_path, pkg.compute_output_year1):
+        assert list(inspect.signature(compute).parameters) == ["inputs"]
+        assert set(input_field_names(pkg, compute)) == {"initial_debt", "growth", "interest"}
+        assert compute.__constants__ == ()
     assert not hasattr(pkg, "make_context")
     assert not hasattr(pkg, "set_growth")
     assert not hasattr(pkg, "set_initial_debt")
-    public = inspect.signature(pkg.compute_output_path).parameters
-    assert "ctx" not in public
+    assert not any(
+        name.startswith("set_") and inspect.isfunction(getattr(pkg, name)) for name in dir(pkg)
+    )
 
-
-def test_numeric_matches_formula_evaluator(tmp_path: Path) -> None:
-    workbook = _a1_workbook(tmp_path)
-    bindings = _a1_bindings()
-    pkg = load_package(generate_inverted(workbook, bindings), tmp_path, name="a1_num")
     graph = create_dependency_graph(
         workbook,
         ["Outputs!A1", "Outputs!B1"],

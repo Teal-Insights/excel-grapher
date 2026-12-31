@@ -58,11 +58,14 @@ def test_large_string_criteria_sumproduct_evaluates_each_range_cell_once(
     }
 
 
-def test_large_string_criteria_sumproduct_10k_eval_codegen_parity(tmp_path: Path) -> None:
-    """Evaluator and export agree on 10K string-criteria ``SUMPRODUCT``."""
+@pytest.mark.parametrize(
+    "rows", [2_000, pytest.param(LARGE_CRITERIA_ROWS, marks=[pytest.mark.slow, pytest.mark.stress])]
+)
+def test_large_string_criteria_sumproduct_eval_codegen_parity(tmp_path: Path, rows: int) -> None:
+    """Evaluator and export agree on large string-criteria ``SUMPRODUCT``."""
     workbook = write_large_string_criteria_sumproduct(
-        tmp_path / "criteria_10k_parity.xlsx",
-        rows=LARGE_CRITERIA_ROWS,
+        tmp_path / "criteria_parity.xlsx",
+        rows=rows,
     )
     graph = create_dependency_graph(
         workbook,
@@ -72,7 +75,7 @@ def test_large_string_criteria_sumproduct_10k_eval_codegen_parity(tmp_path: Path
         max_range_cells=LARGE_GRAPH_MAX_RANGE_CELLS,
     )
     results = evaluate_targets(graph, ["Data!C1"])
-    expected = (LARGE_CRITERIA_ROWS // 2) * 500.0
+    expected = (rows // 2) * 500.0
     assert results["Data!C1"] == pytest.approx(expected)
 
 

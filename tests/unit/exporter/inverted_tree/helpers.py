@@ -306,6 +306,39 @@ def generate_inverted(
     )
 
 
+def compute_scalar_cases(
+    tmp_path: Path,
+    cells: dict[str, object],
+    formulas: Sequence[str],
+    *,
+    row: int = 9,
+) -> dict[str, object]:
+    """Export independent scalar formulas over the same constants in one package.
+
+    Keep outputs on one row for ROW() tests, beyond the input columns A:G.
+    Only plain results escape this helper, never imported package state.
+    """
+    outputs = {f"{get_column_letter(i)}{row}": formula for i, formula in enumerate(formulas, 8)}
+    assert not cells.keys() & outputs.keys()
+    workbook = write_workbook(tmp_path / "cases.xlsx", {"Engine": {**cells, **outputs}})
+    document = bindings_document(
+        *(
+            series_entry(f"value_{i}", f"Engine!{cell}", direction="constant")
+            for i, cell in enumerate(cells)
+        ),
+        *(
+            series_entry(f"result_{i}", f"Engine!{cell}", direction="output")
+            for i, cell in enumerate(outputs)
+        ),
+    )
+    name = "scalar_cases"
+    try:
+        pkg = load_package(generate_inverted(workbook, document), tmp_path, name=name)
+        return {formula: call_compute(pkg, f"result_{i}", {}) for i, formula in enumerate(formulas)}
+    finally:
+        unload_package(name)
+
+
 def unload_package(name: str, tmp_path: Path | None = None) -> None:
     """Drop `name` from `sys.modules` and remove `tmp_path` from `sys.path`."""
     for key in list(sys.modules):
@@ -679,8 +712,11 @@ def assert_package_matches_evaluator(
     catalog, deps, graph = inverted_graph_parts(
         workbook, document, dynamic_refs=dynamic_refs, blank_ranges=blank_ranges
     )
-    modules = generate_inverted(
-        workbook, document, dynamic_refs=dynamic_refs, blank_ranges=blank_ranges
+    modules = generate_inverted_tree_modules(
+        graph,
+        series_bindings=validate_bindings_document(document),
+        bindings_workbook=workbook,
+        blank_ranges=blank_ranges,
     )
     pkg = load_package(modules, tmp_path, name=name)
     kwargs = named_input_kwargs(pkg, catalog, graph)

@@ -3,13 +3,10 @@
 # ruff: noqa: E402
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
 np = pytest.importorskip("numpy")
 
-from excel_grapher import create_dependency_graph
 from excel_grapher.core.operators import xl_eq
 from excel_grapher.core.types import XlError
 from tests.bench.operators_bench import (
@@ -22,14 +19,12 @@ from tests.bench.operators_bench import (
     numeric_string_column,
     whitespace_numeric_string_column,
 )
-from tests.integration.utils.parity_harness import evaluate_targets
 from tests.unit.core.operators_test_helpers import (
     COMPARE_OPS,
     array_tolist,
     assert_compare_matches_reference,
 )
 from tests.unit.core.test_operators_baseline import BASELINE_PATH
-from tests.unit.gaps.workbook_helpers import write_large_string_criteria_sumproduct
 
 LARGE_SHAPE = (10_000, 1)
 MEDIUM_SHAPE = (1_000, 1)
@@ -130,22 +125,6 @@ def test_compare_fastpath_matches_reference_on_15_sig_digit_floats(op: str) -> N
 
     assert try_fastpath_compare_array(op, left, right) is not None
     assert_compare_matches_reference(op, left, right)
-
-
-def test_large_string_criteria_sumproduct_eval_codegen_parity(tmp_path: Path) -> None:
-    """Evaluator and export agree on large ``SUMPRODUCT`` with string criteria."""
-    workbook = write_large_string_criteria_sumproduct(
-        tmp_path / "large_string_sumproduct.xlsx",
-        rows=2_000,
-    )
-    graph = create_dependency_graph(
-        workbook,
-        ["Data!C1"],
-        load_values=True,
-        use_cached_dynamic_refs=True,
-    )
-    results = evaluate_targets(graph, ["Data!C1"])
-    assert results["Data!C1"] == pytest.approx(500_000.0)
 
 
 @pytest.mark.slow

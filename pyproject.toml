@@ -169,10 +169,12 @@ unresolved-reference = "ignore"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-addopts = ["--import-mode=importlib", "-m", "not slow and not local_corpus"]
+addopts = ["--import-mode=importlib", "-m", "not slow and not local_corpus and not diagnostics"]
 xfail_strict = true
 markers = [
     "slow: opt-in tests that are long-running (deselected by default)",
+    "stress: larger correctness cases also marked slow, run explicitly in CI",
+    "diagnostics: opt-in process and generated support code checks run in CI",
     "local_corpus: opt-in tests against the uncommitted local workbook pool",
 ]
 

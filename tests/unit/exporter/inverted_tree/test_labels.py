@@ -10,11 +10,11 @@ from typing import Any
 import pytest
 
 from excel_grapher.exporter.export_runtime.tensor import Axis, Domain, define_series
+from excel_grapher.exporter.inverted_tree import standalone
 from excel_grapher.exporter.inverted_tree.catalog import build_catalog
 from excel_grapher.exporter.inverted_tree.deps import collect_all_deps
 from excel_grapher.exporter.inverted_tree.errors import InvertedTreeExportError
 from excel_grapher.exporter.inverted_tree.labels import emit_labels_module, plan_labels
-from excel_grapher.exporter.inverted_tree.standalone import build_runtime_modules
 from excel_grapher.grapher import create_dependency_graph
 from excel_grapher.grapher.dynamic_refs import DynamicRefConfig
 from tests.unit.exporter.inverted_tree.helpers import (
@@ -64,7 +64,7 @@ def _load_labels_pkg(
     inverted_dir = (
         Path(__file__).resolve().parents[4] / "excel_grapher" / "exporter" / "inverted_tree"
     )
-    runtime_modules = build_runtime_modules(
+    runtime_modules = standalone.build_runtime_modules(
         (inverted_dir / "runtime.py").read_text(encoding="utf-8"),
         (inverted_dir / "excel.py").read_text(encoding="utf-8"),
     )

@@ -6,6 +6,13 @@ on:
     branches:
       - main
   workflow_call:
+  schedule:
+    - cron: '31 4 * * 1'
+
+env:
+  # PRs can narrow known changes. Exercise the original builder weekly.
+  PYTEST_ADDOPTS: ${{ github.event_name == 'pull_request' && format('--changed-since={0}', github.event.pull_request.base.sha) || github.event_name == 'schedule' && '--no-runtime-cache' || '' }}
+  CI_TESTS: "not local_corpus and (not slow or stress)"
 
 jobs:
   test:
@@ -40,8 +47,8 @@ jobs:
       - name: Run type check
         run: uv run ty check
 
-      - name: Run tests
-        run: uv run pytest
+      - name: Run correctness, stress, and diagnostic tests
+        run: uv run pytest -m "$CI_TESTS"
 
   test-no-numpy:
     name: Test without NumPy (default install)
@@ -72,4 +79,4 @@ jobs:
         run: uv run --no-sync python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('numpy') is None else 1)"
 
       - name: Run correctness suite without NumPy
-        run: uv run --no-sync pytest
+        run: uv run --no-sync pytest -m "$CI_TESTS"

@@ -6,6 +6,7 @@ import pytest
 
 from tests.unit.exporter.inverted_tree.helpers import (
     bindings_document,
+    compute_scalar_cases,
     generate_inverted,
     invoke_public_compute,
     load_package,
@@ -13,51 +14,52 @@ from tests.unit.exporter.inverted_tree.helpers import (
     write_workbook,
 )
 
+_CASES = [
+    ("=NPV(0.1,A1:A3)", 4.815927873779113),
+    ("=RANK(A2,A1:A3)", 2.0),
+    ("=LARGE(A1:A3,2)", 2.0),
+    ("=STDEV(A1:A3)", 1.0),
+    ("=COUNT(A1:A3)", 3.0),
+    ('=COUNTIF(A1:A3,">1")', 2.0),
+    ("=ROUND(1.25,1)", 1.3),
+    ("=ROUNDDOWN(-1.29,1)", -1.2),
+    ('=NUMBERVALUE("1,234.5",".",",")', 1234.5),
+    ('=LEFT("abc",2)', "ab"),
+    ("=HLOOKUP(1,A1:A3,2,FALSE())", 2.0),
+    ("=LOOKUP(2,A1:A3,C1:C3)", 20.0),
+    ("=XLOOKUP(2,A1:A3,C1:C3)", 20.0),
+    ("=IFERROR(1/0,7)", 7.0),
+    ("=IFERROR(2,1/0)", 2.0),
+    ("=IFNA(NA(),7)", 7.0),
+    ("=IFNA(1/0,7)", "#DIV/0!"),
+    ("=ISERROR(1/0)", 1.0),
+    ("=ISNA(NA())", 1.0),
+    ("=ISNA(1/0)", 0.0),
+    ("=ISBLANK(A1)", 0.0),
+    ("=ISNUMBER(1/0)", 0.0),
+    ("=NA()", "#N/A"),
+    ("=ROW()", 5.0),
+    ("=ROW(A1)", 1.0),
+    ("=COLUMNS(A1:C3)", 3.0),
+]
+
+
+@pytest.fixture(scope="module")
+def scalar_results(tmp_path_factory: pytest.TempPathFactory) -> dict[str, object]:
+    cells = {"A1": 1, "A2": 2, "A3": 3, "C1": 10, "C2": 20, "C3": 30}
+    return compute_scalar_cases(
+        tmp_path_factory.mktemp("shared_function"), cells, [formula for formula, _ in _CASES], row=5
+    )
+
 
 @pytest.mark.parametrize(
-    "formula, expected",
-    [
-        ("=NPV(0.1,A1:A3)", 4.815927873779113),
-        ("=RANK(A2,A1:A3)", 2.0),
-        ("=LARGE(A1:A3,2)", 2.0),
-        ("=STDEV(A1:A3)", 1.0),
-        ("=COUNT(A1:A3)", 3.0),
-        ('=COUNTIF(A1:A3,">1")', 2.0),
-        ("=ROUND(1.25,1)", 1.3),
-        ("=ROUNDDOWN(-1.29,1)", -1.2),
-        ('=NUMBERVALUE("1,234.5",".",",")', 1234.5),
-        ('=LEFT("abc",2)', "ab"),
-        ("=HLOOKUP(1,A1:A3,2,FALSE())", 2.0),
-        ("=LOOKUP(2,A1:A3,C1:C3)", 20.0),
-        ("=XLOOKUP(2,A1:A3,C1:C3)", 20.0),
-        ("=IFERROR(1/0,7)", 7.0),
-        ("=IFERROR(2,1/0)", 2.0),
-        ("=IFNA(NA(),7)", 7.0),
-        ("=IFNA(1/0,7)", "#DIV/0!"),
-        ("=ISERROR(1/0)", 1.0),
-        ("=ISNA(NA())", 1.0),
-        ("=ISNA(1/0)", 0.0),
-        ("=ISBLANK(A1)", 0.0),
-        ("=ISNUMBER(1/0)", 0.0),
-        ("=NA()", "#N/A"),
-        ("=ROW()", 5.0),
-        ("=ROW(A1)", 1.0),
-        ("=COLUMNS(A1:C3)", 3.0),
-    ],
+    ("formula", "expected"),
+    _CASES,
 )
-def test_shared_function_export(tmp_path: Path, formula: str, expected: float | str) -> None:
-    cells = {"A1": 1, "A2": 2, "A3": 3, "C1": 10, "C2": 20, "C3": 30, "B5": formula}
-    workbook = write_workbook(tmp_path / "functions.xlsx", {"Engine": cells})
-    document = bindings_document(
-        *(
-            series_entry(f"value_{i}", f"Engine!{cell}", direction="constant")
-            for i, cell in enumerate(cells)
-            if cell != "B5"
-        ),
-        series_entry("result", "Engine!B5", direction="output"),
-    )
-    package = load_package(generate_inverted(workbook, document), tmp_path)
-    result = invoke_public_compute(package, package.compute_result, {})
+def test_shared_function_export(
+    scalar_results: dict[str, object], formula: str, expected: float | str
+) -> None:
+    result = scalar_results[formula]
     assert result == (pytest.approx(expected) if isinstance(expected, float) else expected)
 
 

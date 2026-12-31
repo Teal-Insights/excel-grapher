@@ -9,6 +9,7 @@ import pytest
 from excel_grapher.exporter.inverted_tree.errors import InvertedTreeExportError
 from tests.unit.exporter.inverted_tree.helpers import (
     bindings_document,
+    compute_scalar_cases,
     generate_inverted,
     invoke_public_compute,
     load_package,
@@ -52,20 +53,40 @@ def _compute(
     return invoke_public_compute(package, package.compute_result, {})
 
 
+_CASES = [
+    ("=SUMIF(A1:A4,2,C1:C4)", 25.0),
+    ('=SUMIF(A1:A4,">1",C1:C4)', 25.0),
+    ('=SUMIF(A1:A3,">1")', 4.0),
+    ('=SUMIF(A1:A4,"B",C1:C4)', 7.0),
+    ('=SUMIF(A1:A4,"<>2",C1:C4)', 17.0),
+    ("=SUMIF(A1:A4,E1,C1:C4)", 25.0),
+    ("=SUMIF(A1:A4,99,C1:C4)", 0.0),
+]
+
+_RESIZED_CASES = [
+    ("=SUMIF(A1:A4,2,C1)", 25.0),
+    ("=SUMIF(A1:A4,2,C1:C2)", 25.0),
+    ("=SUMIF(A1:A4,2,C1:F1)", 25.0),
+    ("=SUMIF(A1:A2,2,C1:C4)", 20.0),
+    ("=SUMIF(A1:A4,2,C:C)", 25.0),
+]
+
+
+@pytest.fixture(scope="module")
+def scalar_results(tmp_path_factory: pytest.TempPathFactory) -> dict[str, object]:
+    return compute_scalar_cases(
+        tmp_path_factory.mktemp("sumif"),
+        _CELLS,
+        [formula for formula, _ in _CASES + _RESIZED_CASES],
+    )
+
+
 @pytest.mark.parametrize(
-    "formula, expected",
-    [
-        ("=SUMIF(A1:A4,2,C1:C4)", 25.0),
-        ('=SUMIF(A1:A4,">1",C1:C4)', 25.0),
-        ('=SUMIF(A1:A3,">1")', 4.0),
-        ('=SUMIF(A1:A4,"B",C1:C4)', 7.0),
-        ('=SUMIF(A1:A4,"<>2",C1:C4)', 17.0),
-        ("=SUMIF(A1:A4,E1,C1:C4)", 25.0),
-        ("=SUMIF(A1:A4,99,C1:C4)", 0.0),
-    ],
+    ("formula", "expected"),
+    _CASES,
 )
-def test_sumif_export(tmp_path: Path, formula: str, expected: float) -> None:
-    assert _compute(tmp_path, _CELLS, formula) == pytest.approx(expected)
+def test_sumif_export(scalar_results: dict[str, object], formula: str, expected: float) -> None:
+    assert scalar_results[formula] == pytest.approx(expected)
 
 
 def test_blank_range_cells_keep_rows_paired(tmp_path: Path) -> None:
@@ -77,18 +98,14 @@ def test_blank_range_cells_keep_rows_paired(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("formula", "expected"),
-    [
-        ("=SUMIF(A1:A4,2,C1)", 25.0),
-        ("=SUMIF(A1:A4,2,C1:C2)", 25.0),
-        ("=SUMIF(A1:A4,2,C1:F1)", 25.0),
-        ("=SUMIF(A1:A2,2,C1:C4)", 20.0),
-        ("=SUMIF(A1:A4,2,C:C)", 25.0),
-    ],
+    _RESIZED_CASES,
     ids=["anchor_only", "truncated", "transposed", "oversized", "whole_col_target"],
 )
-def test_resized_sum_range_export(tmp_path: Path, formula: str, expected: float) -> None:
+def test_resized_sum_range_export(
+    scalar_results: dict[str, object], formula: str, expected: float
+) -> None:
     """Mismatched static `sum_range` resizes from its top-left cell to `range`'s shape."""
-    assert _compute(tmp_path, _CELLS, formula) == pytest.approx(expected)
+    assert scalar_results[formula] == pytest.approx(expected)
 
 
 def test_resized_anchor_covers_bound_series_view(tmp_path: Path) -> None:

@@ -208,42 +208,50 @@ class TestErrorConsumers:
         assert exc_info.value.code is XlError.REF
 
 
+_ERROR_CASES = [
+    ("=1/0", XlError.DIV),
+    ("=#N/A", XlError.NA),
+    ("=NA()", XlError.NA),
+    ('=NA()+"x"', XlError.NA),
+    ('="abc"+1', XlError.VALUE),
+    ("=INDEX(S!B1:S!B2, 5)", XlError.REF),
+    ("=MATCH(9, S!B1:S!B2, 0)", XlError.NA),
+    ("=SUM(S!B1:S!B3)", XlError.DIV),
+    ("=CHOOSE(9, 1, 2)", XlError.VALUE),
+    ('=IF("nope", 1, 2)', XlError.VALUE),
+    ("=IFERROR(1/0, NA())", XlError.NA),
+    ("=IFNA(NA(), 1/0)", XlError.DIV),
+    ("=CHOOSE(2, S!B2, S!B3)", XlError.DIV),
+    ("=IF(TRUE(), S!B3, S!B2)", XlError.DIV),
+    ("=INDEX(S!B1:S!B3, 3)", XlError.DIV),
+    ("=INDEX(S!B1:S!B2, S!B3)", XlError.DIV),
+    ("=IF(S!B3, 1, 2)", XlError.DIV),
+    ("=VLOOKUP(1, S!A3:S!B3, 2, FALSE())", XlError.DIV),
+]
+
+
+@pytest.fixture(scope="module")
+def error_results() -> dict[str, object]:
+    outputs = {f"S!D{i}": formula for i, (formula, _) in enumerate(_ERROR_CASES, 1)}
+    graph = _make_graph(
+        _make_node("S!A3", None, 1),
+        _make_node("S!B1", None, 1),
+        _make_node("S!B2", None, 2),
+        _make_node("S!B3", "=1/0", None),
+        *(_make_node(address, formula, None) for address, formula in outputs.items()),
+    )
+    results = evaluate_targets(graph, list(outputs))
+    return {formula: results[address] for address, formula in outputs.items()}
+
+
 class TestErrorCodeParity:
     """Evaluator returns Excel error sentinels for these formulas."""
 
-    @pytest.mark.parametrize(
-        ("formula", "expected"),
-        [
-            ("=1/0", XlError.DIV),
-            ("=#N/A", XlError.NA),
-            ("=NA()", XlError.NA),
-            ('=NA()+"x"', XlError.NA),
-            ('="abc"+1', XlError.VALUE),
-            ("=INDEX(S!B1:S!B2, 5)", XlError.REF),
-            ("=MATCH(9, S!B1:S!B2, 0)", XlError.NA),
-            ("=SUM(S!B1:S!B3)", XlError.DIV),
-            ("=CHOOSE(9, 1, 2)", XlError.VALUE),
-            ('=IF("nope", 1, 2)', XlError.VALUE),
-            ("=IFERROR(1/0, NA())", XlError.NA),
-            ("=IFNA(NA(), 1/0)", XlError.DIV),
-            ("=CHOOSE(2, S!B2, S!B3)", XlError.DIV),
-            ("=IF(TRUE(), S!B3, S!B2)", XlError.DIV),
-            ("=INDEX(S!B1:S!B3, 3)", XlError.DIV),
-            ("=INDEX(S!B1:S!B2, S!B3)", XlError.DIV),
-            ("=IF(S!B3, 1, 2)", XlError.DIV),
-            ("=VLOOKUP(1, S!A3:S!B3, 2, FALSE())", XlError.DIV),
-        ],
-    )
-    def test_error_code_parity(self, formula: str, expected: XlError) -> None:
-        graph = _make_graph(
-            _make_node("S!A3", None, 1),
-            _make_node("S!B1", None, 1),
-            _make_node("S!B2", None, 2),
-            _make_node("S!B3", "=1/0", None),
-            _make_node("S!A1", formula, None),
-        )
-        results = evaluate_targets(graph, ["S!A1"])
-        assert results["S!A1"] == expected
+    @pytest.mark.parametrize(("formula", "expected"), _ERROR_CASES)
+    def test_error_code_parity(
+        self, error_results: dict[str, object], formula: str, expected: XlError
+    ) -> None:
+        assert error_results[formula] == expected
 
     def test_match_skips_error_cells_before_match(self) -> None:
         graph = _make_graph(

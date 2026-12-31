@@ -163,6 +163,7 @@ def test_generated_validation_rebinds_coerced_inputs_without_ty_errors(tmp_path:
 _SHIPPED_SUPPORT_MODULES = ("excel.py", "runtime.py", "tensor.py", "provenance.py")
 
 
+@pytest.mark.diagnostics
 def test_shipped_support_modules_pass_ty_and_pyright(tmp_path: Path) -> None:
     """Support modules copied into every package type-check under ty and pyright."""
     # `excel.py` imports NumPy for its fast paths; resolving it needs the package.

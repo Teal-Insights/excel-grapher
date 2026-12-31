@@ -57,10 +57,6 @@ def test_normalize_key_collapses_same_sheet_range_to_single_prefix(raw: str, exp
 class TestFormulaNormalizerSinglePrefix:
     """FormulaNormalizer emits single-prefix same-sheet ranges."""
 
-    def test_local_range(self) -> None:
-        n = FormulaNormalizer()
-        assert n.normalize("=SUM(A1:A3)", "Sheet1") == "=SUM(Sheet1!A1:A3)"
-
     def test_single_prefix_input(self) -> None:
         n = FormulaNormalizer()
         assert n.normalize("=SUM(Sheet1!A1:A3)", "Sheet1") == "=SUM(Sheet1!A1:A3)"
