@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from datetime import date, datetime, time
 from typing import cast
 
 import pytest
@@ -51,6 +52,22 @@ class TestAverageaSemantics:
     def test_nested_list_and_tuple_ranges_match_lazy_range(self) -> None:
         assert averagea_cells([[4], ["100"], [True], [False], [None], [""]]) == 1.0
         assert averagea_cells(("100",), (True,)) == 0.5
+
+    def test_date_datetime_and_time_cells_in_ranges_count_as_excel_serials(self) -> None:
+        # 2028-08-15 is Excel serial 46980; 12:00:00 is 0.5.
+        dt = datetime(2028, 8, 15)
+        d = date(2028, 8, 15)
+        t = time(12, 0, 0)
+
+        assert averagea_cells(_col_range(dt)) == 46980.0
+        assert averagea_cells(_col_range(d)) == 46980.0
+        assert averagea_cells(_col_range(t)) == 0.5
+        assert averagea_cells(_col_range(dt, 1)) == 23490.5
+        assert averagea_cells(_col_range(dt), 1) == 23490.5
+        assert averagea_cells(_col_range(dt, "text", False, True, None)) == (46980.0 + 1.0) / 4.0
+        assert averagea_cells((dt,), (1,)) == 23490.5
+        assert runtime_xl_averagea(_col_range(dt, 1)) == 23490.5
+        assert export_xl_averagea(_col_range(dt, 1)) == 23490.5
 
     def test_direct_scalar_arguments_coerce_per_excel_rules(self) -> None:
         assert averagea_cells(4, "100", True) == 35.0

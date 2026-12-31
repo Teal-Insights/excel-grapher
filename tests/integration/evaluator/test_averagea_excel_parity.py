@@ -8,6 +8,7 @@ when Excel automation is unavailable.
 
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -33,6 +34,8 @@ def test_averagea_excel_parity_range_and_direct_args(tmp_path: Path) -> None:
             C("A9", value=10),
             C("A10", formula="=NA()"),
             C("A11", formula="=1/0"),
+            C("A12", value=date(2028, 8, 15)),
+            C("A13", value=1),
             # Range and single-cell reference semantics
             C("C1", formula="=AVERAGEA(A1:A9)"),
             C("C2", formula="=AVERAGEA(A1)"),
@@ -60,6 +63,11 @@ def test_averagea_excel_parity_range_and_direct_args(tmp_path: Path) -> None:
             C("C23", formula="=AVERAGEA(1,,3)"),
             C("C24", formula="=AVERAGEA(1,3,)"),
             C("C25", formula="=AVERAGEA(A1:A9,1/0)"),
+            # Date cells in ranges and single-cell references
+            C("C26", formula="=AVERAGEA(A12:A13)"),
+            C("C27", formula="=AVERAGEA(A12)"),
+            C("C28", formula="=AVERAGEA(A12,1)"),
+            C("C29", formula="=AVERAGEA(A12:A13,A7)"),
         ),
         workbook_stem="averagea_mixed",
         fail_fast=False,

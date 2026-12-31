@@ -59,7 +59,7 @@ def xl_average(*args: CellValue) -> float:
 
 
 def xl_averagea(*args: CellValue) -> float:
-    """Return the average of non-empty cells (Excel `AVERAGEA`), raising on errors."""
+    """Return the arithmetic mean including text and logicals (Excel `AVERAGEA`), raising on errors."""
     return raise_if_sentinel_float(averagea_cells(*args))
 
 

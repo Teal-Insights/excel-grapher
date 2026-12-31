@@ -6,6 +6,7 @@ run-if-available).
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 
 import fastpyxl
@@ -328,3 +329,123 @@ def test_averagea_in_compiled_labels_module(tmp_path: Path) -> None:
     assert labels_mod.evaluate_axes(
         {"a1": 0.1, "a2": 0.2, "a3": -0.3, "a4": "100", "a5": True}, (axis_id,)
     )[axis_id] == labels_mod.Axis("LBL", expected_keys, str)
+
+
+def test_averagea_date_cells_in_ranges_evaluator_shapes_export_and_labels_parity(
+    tmp_path: Path,
+) -> None:
+    """Date cells stored as `datetime` count as Excel serials inside AVERAGEA ranges."""
+    path = tmp_path / "averagea_dates.xlsx"
+    wb = fastpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "S"
+    ws["A1"] = datetime(2028, 8, 15)  # Excel serial 46980
+    ws["A2"] = 1
+    ws["A3"] = "note"
+    # A4 left blank intentionally.
+
+    ws["B1"] = "=AVERAGEA(A1:A2)"
+    ws["B2"] = "=AVERAGEA(A1)"
+    ws["B3"] = "=AVERAGEA(A1,1)"
+    ws["B4"] = "=AVERAGEA(A1:A4)"
+    wb.save(path)
+
+    targets = ["S!B1", "S!B2", "S!B3", "S!B4"]
+    expected = {
+        "S!B1": 23490.5,
+        "S!B2": 46980.0,
+        "S!B3": 23490.5,
+        "S!B4": (46980.0 + 1.0) / 3.0,
+    }
+
+    graph = create_dependency_graph(path, targets)
+    with FormulaEvaluator(graph) as ev:
+        eval_results = ev.evaluate(targets)
+    for addr, want in expected.items():
+        assert eval_results[addr] == want, f"{addr}: evaluator {eval_results[addr]!r} != {want!r}"
+
+    graph.formula_shapes = warm_formula_shapes(graph)
+    with FormulaEvaluator(graph) as ev_shaped:
+        shaped = ev_shaped.evaluate(targets)
+    for addr, want in expected.items():
+        assert shaped[addr] == want, f"{addr} (shaped): {shaped[addr]!r} != {want!r}"
+
+    doc = bindings_document(
+        series_entry("as_of", "S!A1", layout="scalar", direction="input", dtype="datetime"),
+        series_entry("num", "S!A2", layout="scalar", direction="input", dtype="number"),
+        series_entry("txt", "S!A3", layout="scalar", direction="input", dtype="string"),
+        series_entry("blank_cell", "S!A4", layout="scalar", direction="input", dtype="number"),
+        series_entry("b1", "S!B1", layout="scalar", direction="output"),
+        series_entry("b2", "S!B2", layout="scalar", direction="output"),
+        series_entry("b3", "S!B3", layout="scalar", direction="output"),
+        series_entry("b4", "S!B4", layout="scalar", direction="output"),
+    )
+    bindings = validate_bindings_document(doc)
+    modules = generate_inverted_tree_modules(
+        graph, series_bindings=bindings, bindings_workbook=path
+    )
+    pkg_name = "averagea_dates_parity_pkg"
+    pkg = load_package(modules, tmp_path / "pkg_dates", name=pkg_name)
+    try:
+        defaults = {
+            "as_of": datetime(2028, 8, 15),
+            "num": 1.0,
+            "txt": "note",
+            "blank_cell": None,
+        }
+        for i in range(1, 5):
+            got = invoke_public_compute(pkg, getattr(pkg, f"compute_b{i}"), defaults)
+            assert got == expected[f"S!B{i}"], f"export B{i}: {got!r}"
+    finally:
+        unload_package(pkg_name)
+
+    # Also verify compiled labels.py with a datetime input cell reference.
+    label_formulas = {
+        "B1": '="d1_"&AVERAGEA(A1)',
+        "C1": '="d2_"&AVERAGEA(A1:A2)',
+        "D1": '="d3_"&AVERAGEA(A1,1)',
+    }
+    label_wb = write_workbook(
+        tmp_path / "averagea_dates_labels.xlsx",
+        {
+            "Inputs": {
+                "A1": datetime(2028, 8, 15),
+                "A2": 1.0,
+                **label_formulas,
+                "B2": 1.0,
+                "C2": 2.0,
+                "D2": 3.0,
+            },
+            "Outputs": {"A1": "=SUM(Inputs!B2:D2)"},
+        },
+        cached_values={
+            "Inputs": {
+                "B1": "d1_46980",
+                "C1": "d2_23490.5",
+                "D1": "d3_23490.5",
+            }
+        },
+    )
+    label_doc = bindings_document(
+        series_entry("as_of", "Inputs!A1", layout="scalar", direction="input", dtype="datetime"),
+        series_entry("num", "Inputs!A2", layout="scalar", direction="input"),
+        series_entry(
+            "vals",
+            "Inputs!B2:D2",
+            layout="series",
+            direction="input",
+            header_row=1,
+            key_concept="LBL",
+            key_read="string",
+        ),
+        series_entry("out", "Outputs!A1", layout="scalar", direction="output"),
+    )
+    label_doc["concept_scheme"]["concepts"].append({"id": "LBL", "dtype": "string"})
+    catalog, _deps, _graph, plan = _build_plan(label_wb, label_doc, targets=["Outputs!A1"])
+    labels_mod = _load_labels_pkg(tmp_path, "lbl_averagea_dates", emit_labels_module(plan, catalog))
+    axis_id = plan.series["vals"].dynamic_axes["LBL"]
+    expected_labels = ("d1_46980", "d2_23490.5", "d3_23490.5")
+    assert labels_mod.evaluate_axes({"as_of": datetime(2028, 8, 15), "num": 1.0}, (axis_id,))[
+        axis_id
+    ] == labels_mod.Axis("LBL", expected_labels, str)
