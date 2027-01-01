@@ -76,10 +76,37 @@ def test_map_compare_and_concat_over_nested_lists() -> None:
     assert map_concat([["x"], ["y"]], "!") == [["x!"], ["y!"]]
 
 
+def test_map_compare_preserves_embedded_cell_errors() -> None:
+    """Element-wise compare keeps per-element errors with left-operand precedence (#285)."""
+    left = [[1.0, XlError.DIV], [XlError.REF, "alpha"]]
+    right = [[1.0, 2.0], [XlError.NA, "ALPHA"]]
+    assert map_compare("=", left, right) == [[True, XlError.DIV], [XlError.REF, True]]
+    assert map_compare("<>", left, right) == [[False, XlError.DIV], [XlError.REF, False]]
+    assert map_compare("<", [[1.0], [XlError.NA], [3.0]], 2.0) == [[True], [XlError.NA], [False]]
+    assert map_compare("=", [[XlError.REF], [1.0]], XlError.DIV) == [[XlError.REF], [XlError.DIV]]
+
+
+def test_map_concat_preserves_embedded_cell_errors() -> None:
+    """Element-wise concat propagates per-cell errors instead of stringifying them (#285)."""
+    left = [["a", XlError.DIV], [XlError.REF, "b"]]
+    right = [["1", "2"], [XlError.NA, XlError.VALUE]]
+    assert map_concat(left, right) == [["a1", XlError.DIV], [XlError.REF, XlError.VALUE]]
+    assert map_concat([[XlError.NA], ["ok"]], "!") == [[XlError.NA], ["ok!"]]
+    assert map_concat([[XlError.REF], ["ok"]], XlError.DIV) == [[XlError.REF], [XlError.DIV]]
+
+
 def test_map_unary_over_lazy_range() -> None:
     rng = Range("S", 1, 1, 2, 1, lambda a: {"S!A1": 4, "S!A2": -6}[a])
     assert map_unary("-", rng) == [[-4], [6]]
     assert map_unary("%", [[50], [25]]) == [[0.5], [0.25]]
+
+
+def test_map_unary_preserves_embedded_cell_errors() -> None:
+    """Element-wise unary ops keep per-element errors and coercion failures (#285)."""
+    values = [[10, XlError.DIV], ["abc", -5]]
+    assert map_unary("-", values) == [[-10.0, XlError.DIV], [XlError.VALUE, 5.0]]
+    assert map_unary("+", values) == [[10.0, XlError.DIV], [XlError.VALUE, -5.0]]
+    assert map_unary("%", values) == [[0.1, XlError.DIV], [XlError.VALUE, -0.05]]
 
 
 def test_large_range_fastpath_miss_materializes_cells_only_once(

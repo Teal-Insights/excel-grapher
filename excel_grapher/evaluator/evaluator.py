@@ -974,12 +974,6 @@ class FormulaEvaluator:
         *,
         snap_near_zero: bool = False,
     ) -> FormulaValue:
-        # Propagate errors
-        if isinstance(left, XlError):
-            return left
-        if isinstance(right, XlError):
-            return right
-
         # String concatenation
         if op == "&":
             return xl_concat(left, right)

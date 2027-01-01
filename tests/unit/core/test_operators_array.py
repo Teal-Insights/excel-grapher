@@ -31,10 +31,10 @@ def test_xl_pow_shape_mismatch_returns_value() -> None:
     assert xl_pow(left, right) == XlError.VALUE
 
 
-def test_xl_pow_propagates_top_level_errors() -> None:
-    left = np.array([[2.0]], dtype=object)
-    assert xl_pow(XlError.DIV, left) == XlError.DIV
-    assert xl_pow(left, XlError.NA) == XlError.NA
+def test_xl_pow_broadcasts_scalar_errors_per_cell() -> None:
+    left = np.array([[2.0, XlError.REF]], dtype=object)
+    assert array_tolist(xl_pow(XlError.DIV, left)) == [[XlError.DIV, XlError.DIV]]
+    assert array_tolist(xl_pow(left, XlError.NA)) == [[XlError.NA, XlError.REF]]
 
 
 def test_xl_pow_invalid_power_returns_num() -> None:
@@ -68,10 +68,10 @@ def test_xl_concat_shape_mismatch_returns_value() -> None:
     assert xl_concat(left, right) == XlError.VALUE
 
 
-def test_xl_concat_propagates_top_level_errors() -> None:
-    left = np.array([["a"]], dtype=object)
-    assert xl_concat(XlError.REF, left) == XlError.REF
-    assert xl_concat(left, XlError.VALUE) == XlError.VALUE
+def test_xl_concat_broadcasts_scalar_errors_per_cell() -> None:
+    left = np.array([["a", XlError.DIV]], dtype=object)
+    assert array_tolist(xl_concat(XlError.REF, left)) == [[XlError.REF, XlError.REF]]
+    assert array_tolist(xl_concat(left, XlError.VALUE)) == [[XlError.VALUE, XlError.DIV]]
 
 
 def test_xl_pow_scalar_path_unchanged() -> None:

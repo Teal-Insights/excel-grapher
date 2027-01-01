@@ -92,7 +92,21 @@ def test_compare_fastpath_falls_back_on_non_numeric_string_with_number() -> None
 def test_compare_fastpath_left_error_wins_over_right_error_per_cell() -> None:
     left = np.array([[XlError.REF, XlError.NA]], dtype=object)
     right = np.array([[XlError.NA, XlError.REF]], dtype=object)
-    assert xl_eq(left, right) == XlError.REF
+    assert array_tolist(xl_eq(left, right)) == [[XlError.REF, XlError.NA]]
+
+
+@pytest.mark.parametrize("op", COMPARE_OPS)
+def test_compare_fastpath_preserves_embedded_errors_at_scale(op: str) -> None:
+    from excel_grapher.core.operator_thresholds import MIN_OPERATOR_FASTPATH_CELLS
+
+    nrows = MIN_OPERATOR_FASTPATH_CELLS * 2
+    left = np.array([[float(i)] for i in range(nrows)], dtype=object)
+    right = np.array([[float(i)] for i in range(nrows)], dtype=object)
+    left[3, 0] = XlError.DIV
+    right[7, 0] = XlError.NA
+    left[11, 0] = XlError.REF
+    right[11, 0] = XlError.VALUE
+    assert_compare_matches_reference(op, left, right)
 
 
 @pytest.mark.parametrize("op", COMPARE_OPS)

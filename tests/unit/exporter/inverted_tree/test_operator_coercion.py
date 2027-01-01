@@ -146,3 +146,108 @@ def test_text_cell_arithmetic_matches_formula_evaluator(tmp_path: Path) -> None:
     )
     assert tuple(got[year] for year in (1, 2, 3)) == tuple(expected[cell] for cell in cells)
     assert dict(got.items()) == {(1,): "#VALUE!", (2,): "#VALUE!", (3,): 8.0}
+
+
+def test_series_with_stored_errors_in_elementwise_operators_matches_evaluator(
+    tmp_path: Path,
+) -> None:
+    """Stored error-code strings in bound series stay per-cell errors across operators (#285)."""
+    workbook = write_workbook(
+        tmp_path / "series_error_arrays.xlsx",
+        {
+            "M": {
+                "A1": "alpha",
+                "A2": "=1/0",
+                "A3": "beta",
+                "A4": "=NA()",
+                "A5": "alpha",
+                "B1": 10.0,
+                "B2": 20.0,
+                "B3": 30.0,
+                "B4": 40.0,
+                "B5": 50.0,
+                "C1": "x",
+                "C2": "y",
+                "C3": "z",
+                "C4": "w",
+                "C5": "v",
+                "D1": 1,
+                "D2": 2,
+                "D3": 3,
+                "D4": 4,
+                "D5": 5,
+                # Outputs exercising compare, unary, and concat over a series with stored errors.
+                "E1": '=LOOKUP(2,1/(A1:A5="alpha"),B1:B5)',
+                "E2": '=INDEX(A1:A5="alpha",2)',
+                "E3": '=MATCH("betaz",A1:A5&C1:C5,0)',
+                "E4": '=MATCH("#DIV/0!y",A1:A5&C1:C5,0)',
+                "E5": '=INDEX(A1:A5&"!",2)',
+                "E6": '=INDEX(--(A1:A5="alpha"),1)',
+                "E7": '=INDEX(--(A1:A5="alpha"),2)',
+                "E8": '=SUMPRODUCT(--(A1:A5="alpha"),B1:B5)',
+            }
+        },
+    )
+    document = bindings_document(
+        series_entry(
+            "labels",
+            "M!A1:A5",
+            layout="series",
+            direction="internal",
+            dtype="string",
+            label_column="D",
+        ),
+        series_entry(
+            "amounts",
+            "M!B1:B5",
+            layout="series",
+            direction="input",
+            label_column="D",
+        ),
+        series_entry(
+            "tags",
+            "M!C1:C5",
+            layout="series",
+            direction="input",
+            dtype="string",
+            label_column="D",
+        ),
+        series_entry("lookup_val", "M!E1", layout="scalar", direction="output"),
+        series_entry("cmp_err", "M!E2", layout="scalar", direction="output"),
+        series_entry("concat_match", "M!E3", layout="scalar", direction="output"),
+        series_entry("concat_no_false_match", "M!E4", layout="scalar", direction="output"),
+        series_entry("concat_err", "M!E5", layout="scalar", direction="output", dtype="string"),
+        series_entry("unary_ok", "M!E6", layout="scalar", direction="output"),
+        series_entry("unary_err", "M!E7", layout="scalar", direction="output"),
+        series_entry("sumprod_err", "M!E8", layout="scalar", direction="output"),
+    )
+    targets = [f"M!E{i}" for i in range(1, 9)]
+    graph = create_dependency_graph(workbook, targets, load_values=True)
+    expected = FormulaEvaluator(graph).evaluate(targets)
+
+    pkg = load_package(generate_inverted(workbook, document), tmp_path, name="series_err_ops")
+    defaults = {"amounts": pkg.data.AMOUNTS, "tags": pkg.data.TAGS}
+
+    assert invoke_public_compute(pkg, pkg.compute_lookup_val, defaults) == pytest.approx(50.0)
+    assert expected["M!E1"] == pytest.approx(50.0)
+
+    assert invoke_public_compute(pkg, pkg.compute_cmp_err, defaults) == "#DIV/0!"
+    assert str(expected["M!E2"]) == "#DIV/0!"
+
+    assert invoke_public_compute(pkg, pkg.compute_concat_match, defaults) == pytest.approx(3.0)
+    assert expected["M!E3"] == 3
+
+    assert invoke_public_compute(pkg, pkg.compute_concat_no_false_match, defaults) == "#N/A"
+    assert str(expected["M!E4"]) == "#N/A"
+
+    assert invoke_public_compute(pkg, pkg.compute_concat_err, defaults) == "#DIV/0!"
+    assert str(expected["M!E5"]) == "#DIV/0!"
+
+    assert invoke_public_compute(pkg, pkg.compute_unary_ok, defaults) == pytest.approx(1.0)
+    assert expected["M!E6"] == pytest.approx(1.0)
+
+    assert invoke_public_compute(pkg, pkg.compute_unary_err, defaults) == "#DIV/0!"
+    assert str(expected["M!E7"]) == "#DIV/0!"
+
+    assert invoke_public_compute(pkg, pkg.compute_sumprod_err, defaults) == "#DIV/0!"
+    assert str(expected["M!E8"]) == "#DIV/0!"

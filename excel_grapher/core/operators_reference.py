@@ -1,8 +1,9 @@
 """Reference (per-cell loop) array implementations for Excel binary operators.
 
 These functions are the golden reference for vectorized fast paths.
-Comparisons fail-fast on the first embedded error; arithmetic embeds
-per-element errors in the result array (Excel array arithmetic).
+Comparisons, arithmetic, and concatenation all embed per-element `XlError`
+values in the result array (left operand wins on same-cell collisions), matching
+Excel array semantics.
 
 Array helpers lazily import NumPy so the default (no-`fast`) install can load
 this module without the accelerator. Scalar helpers stay NumPy-free and are
@@ -114,7 +115,12 @@ def compare_scalars(op: str, left: FormulaValue, right: FormulaValue) -> bool | 
     return _apply_cmp(op, cmp)
 
 
-def concat_scalars(left: CellValue, right: CellValue) -> str:
+def concat_scalars(left: CellValue, right: CellValue) -> str | XlError:
+    """Concatenate two scalar cell values, propagating `XlError` left-to-right."""
+    if isinstance(left, XlError):
+        return left
+    if isinstance(right, XlError):
+        return right
     return to_string(left) + to_string(right)
 
 
@@ -153,16 +159,17 @@ def reference_compare_array(
     op: str,
     arr_left: Any,
     arr_right: Any,
-) -> Any | XlError:
-    """Element-wise comparison over broadcast object ndarrays (C-order, fail-fast)."""
+) -> Any:
+    """Element-wise comparison over broadcast object ndarrays.
+
+    Per-element `XlError` values are embedded in the result array (left operand
+    wins on same-cell collisions), matching Excel array semantics.
+    """
     import numpy as np
 
     result = np.empty(arr_left.shape, dtype=object)
     for indices in np.ndindex(arr_left.shape):
-        cell = compare_scalars(op, arr_left[indices], arr_right[indices])
-        if isinstance(cell, XlError):
-            return cell
-        result[indices] = cell
+        result[indices] = compare_scalars(op, arr_left[indices], arr_right[indices])
     return result
 
 

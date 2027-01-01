@@ -77,10 +77,6 @@ def broadcast_pair(
     right: CellValue,
 ) -> tuple[Any, Any] | XlError:
     """Broadcast scalar/array operands to matching object ndarrays."""
-    if isinstance(left, XlError):
-        return left
-    if isinstance(right, XlError):
-        return right
     if isinstance(left, np.ndarray) and isinstance(right, np.ndarray):
         if left.shape != right.shape:
             return XlError.VALUE

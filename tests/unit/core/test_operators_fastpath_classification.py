@@ -27,27 +27,37 @@ def _string_column(size: int, value: str = "Software") -> np.ndarray:
     return np.array([[value] for _ in range(size)], dtype=object)
 
 
-def test_error_inside_an_otherwise_all_string_column_wins_over_string_compare() -> None:
-    """`XlError` is a `str` subclass; it must fail fast, not casefold-compare."""
+def test_error_inside_an_otherwise_all_string_column_preserves_per_cell_error() -> None:
+    """`XlError` is a `str` subclass; it must stay an error per cell, not casefold-compare."""
     left = _string_column(LARGE)
     left[LARGE // 2, 0] = XlError.NA
     right = _string_column(LARGE)
-    assert xl_eq(left, right) == XlError.NA
+    expected: list[list[object]] = [[True] for _ in range(LARGE)]
+    expected[LARGE // 2] = [XlError.NA]
+    assert array_tolist(xl_eq(left, right)) == expected
 
 
-def test_error_inside_a_numeric_string_column_wins_over_numeric_compare() -> None:
+def test_error_inside_a_numeric_string_column_preserves_per_cell_error() -> None:
     left = np.array([[str(i)] for i in range(LARGE)], dtype=object)
     left[7, 0] = XlError.DIV
     right = np.array([[float(i)] for i in range(LARGE)], dtype=object)
-    assert xl_eq(left, right) == XlError.DIV
+    expected: list[list[object]] = [[False] for _ in range(LARGE)]
+    expected[7] = [XlError.DIV]
+    assert array_tolist(xl_eq(left, right)) == expected
 
 
-def test_first_error_in_c_order_still_wins_across_both_operands() -> None:
+def test_left_error_wins_per_cell_across_both_operands_at_scale() -> None:
     left = _string_column(LARGE)
     right = _string_column(LARGE)
     left[9, 0] = XlError.REF
     right[4, 0] = XlError.VALUE
-    assert xl_eq(left, right) == XlError.VALUE
+    left[12, 0] = XlError.REF
+    right[12, 0] = XlError.NA
+    expected: list[list[object]] = [[True] for _ in range(LARGE)]
+    expected[4] = [XlError.VALUE]
+    expected[9] = [XlError.REF]
+    expected[12] = [XlError.REF]
+    assert array_tolist(xl_eq(left, right)) == expected
 
 
 def test_numpy_string_cells_still_compare_case_insensitively() -> None:

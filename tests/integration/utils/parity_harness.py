@@ -558,7 +558,7 @@ def _dtype_for_ast(ast: AstNode) -> str:
             if len(kinds) == 1:
                 return next(iter(kinds))
     if isinstance(ast, UnaryOpNode):
-        return _dtype_for_ast(ast.operand)
+        return "float"
     return "float"
 
 

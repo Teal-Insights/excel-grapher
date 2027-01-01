@@ -226,19 +226,27 @@ def _as_formula(value: object) -> FormulaValue:
     return cast(FormulaValue, value)
 
 
-def _arith_operand(value: object) -> FormulaValue:
-    """Prepare an arithmetic operand for `core`.
+def _operator_operand(value: object) -> FormulaValue:
+    """Prepare an operator operand for `core.operators`.
 
-    Blank cells (`None`) stay `None` so `to_number` coerces them to `0`. Empty
-    text (`""`) is left as text so arithmetic raises `#VALUE!` (Excel / #420).
+    Scalar stored error-code strings raise `XlError` (preserving the export
+    raise channel). `Range` and sequence operands lazily convert embedded
+    stored error codes (and raised `XlError` cells) into `CoreXlError`
+    sentinels so element-wise operators preserve per-cell errors. Blank cells
+    (`None`) stay `None` and empty text (`""`) stays text.
     """
-    _raise_stored_error(value)
+    if isinstance(value, str):
+        if is_error(value):
+            raise XlError(value)
+        return value
+    if isinstance(value, (Range, Sequence)):
+        return cast(FormulaValue, _shared_operand(value))
     return _as_formula(value)
 
 
 def _as_number(value: object) -> float:
     """Coerce `value` via core `to_number`, re-raising stored error codes."""
-    number = to_number(_arith_operand(value))
+    number = to_number(_operator_operand(value))
     if isinstance(number, CoreXlError):
         raise XlError(number.value)
     return float(number)
@@ -247,89 +255,75 @@ def _as_number(value: object) -> float:
 def xl_add(left: object, right: object, *, snap_near_zero: bool = False) -> object:
     """Excel `+` via `core.operators.xl_add`."""
     return _adapt_core(
-        _core_add(_arith_operand(left), _arith_operand(right), snap_near_zero=snap_near_zero)
+        _core_add(_operator_operand(left), _operator_operand(right), snap_near_zero=snap_near_zero)
     )
 
 
 def xl_concat(left: object, right: object) -> object:
     """Excel `&` with shared blank, boolean, number, and error semantics."""
-    _raise_stored_error(left)
-    _raise_stored_error(right)
-    return _adapt_core(_core_concat(_as_formula(left), _as_formula(right)))
+    return _adapt_core(_core_concat(_operator_operand(left), _operator_operand(right)))
 
 
 def xl_sub(left: object, right: object, *, snap_near_zero: bool = False) -> object:
     """Excel `-` via `core.operators.xl_sub`."""
     return _adapt_core(
-        _core_sub(_arith_operand(left), _arith_operand(right), snap_near_zero=snap_near_zero)
+        _core_sub(_operator_operand(left), _operator_operand(right), snap_near_zero=snap_near_zero)
     )
 
 
 def xl_mul(left: object, right: object) -> object:
     """Excel `*` via `core.operators.xl_mul`."""
-    return _adapt_core(_core_mul(_arith_operand(left), _arith_operand(right)))
+    return _adapt_core(_core_mul(_operator_operand(left), _operator_operand(right)))
 
 
 def xl_div(numerator: object, denominator: object) -> object:
     """Excel `/` via `core.operators.xl_div`."""
-    return _adapt_core(_core_div(_arith_operand(numerator), _arith_operand(denominator)))
+    return _adapt_core(_core_div(_operator_operand(numerator), _operator_operand(denominator)))
 
 
 def xl_pow(left: object, right: object) -> object:
     """Excel `^` via `core.operators.xl_pow`."""
-    return _adapt_core(_core_pow(_arith_operand(left), _arith_operand(right)))
+    return _adapt_core(_core_pow(_operator_operand(left), _operator_operand(right)))
 
 
 def xl_neg(value: object) -> object:
     """Excel unary `-` via `core.operators.xl_neg`."""
-    return _adapt_core(_core_neg(_arith_operand(value)))
+    return _adapt_core(_core_neg(_operator_operand(value)))
 
 
 def xl_pos(value: object) -> object:
     """Excel unary `+` via `core.operators.xl_pos`."""
-    return _adapt_core(_core_pos(_arith_operand(value)))
+    return _adapt_core(_core_pos(_operator_operand(value)))
 
 
 def xl_eq(left: object, right: object) -> object:
     """Excel `=` via `core.operators.xl_eq`."""
-    _raise_stored_error(left)
-    _raise_stored_error(right)
-    return _adapt_core(_core_eq(_as_formula(left), _as_formula(right)))
+    return _adapt_core(_core_eq(_operator_operand(left), _operator_operand(right)))
 
 
 def xl_ne(left: object, right: object) -> object:
     """Excel `<>` via `core.operators.xl_ne`."""
-    _raise_stored_error(left)
-    _raise_stored_error(right)
-    return _adapt_core(_core_ne(_as_formula(left), _as_formula(right)))
+    return _adapt_core(_core_ne(_operator_operand(left), _operator_operand(right)))
 
 
 def xl_lt(left: object, right: object) -> object:
     """Excel `<` via `core.operators.xl_lt`."""
-    _raise_stored_error(left)
-    _raise_stored_error(right)
-    return _adapt_core(_core_lt(_as_formula(left), _as_formula(right)))
+    return _adapt_core(_core_lt(_operator_operand(left), _operator_operand(right)))
 
 
 def xl_gt(left: object, right: object) -> object:
     """Excel `>` via `core.operators.xl_gt`."""
-    _raise_stored_error(left)
-    _raise_stored_error(right)
-    return _adapt_core(_core_gt(_as_formula(left), _as_formula(right)))
+    return _adapt_core(_core_gt(_operator_operand(left), _operator_operand(right)))
 
 
 def xl_le(left: object, right: object) -> object:
     """Excel `<=` via `core.operators.xl_le`."""
-    _raise_stored_error(left)
-    _raise_stored_error(right)
-    return _adapt_core(_core_le(_as_formula(left), _as_formula(right)))
+    return _adapt_core(_core_le(_operator_operand(left), _operator_operand(right)))
 
 
 def xl_ge(left: object, right: object) -> object:
     """Excel `>=` via `core.operators.xl_ge`."""
-    _raise_stored_error(left)
-    _raise_stored_error(right)
-    return _adapt_core(_core_ge(_as_formula(left), _as_formula(right)))
+    return _adapt_core(_core_ge(_operator_operand(left), _operator_operand(right)))
 
 
 OPERATOR_TABLE = {

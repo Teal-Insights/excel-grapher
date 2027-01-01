@@ -150,11 +150,6 @@ def _compare_scalars(op: str, left: FormulaValue, right: FormulaValue) -> bool |
 
 
 def _xl_compare(op: str, left: FormulaValue, right: FormulaValue) -> FormulaValue:
-    if isinstance(left, XlError):
-        return left
-    if isinstance(right, XlError):
-        return right
-
     left_grid = Grid.wrap(left)
     right_grid = Grid.wrap(right)
     if left_grid is not None or right_grid is not None:
@@ -173,11 +168,6 @@ def _xl_arithmetic(
     *,
     snap_near_zero: bool = False,
 ) -> FormulaValue:
-    if isinstance(left, XlError):
-        return left
-    if isinstance(right, XlError):
-        return right
-
     left_grid = Grid.wrap(left)
     right_grid = Grid.wrap(right)
     if left_grid is not None or right_grid is not None:
@@ -194,6 +184,10 @@ def _xl_arithmetic(
             return large
         return cast(FormulaValue, map_arithmetic(op, left, right, snap_near_zero=snap_near_zero))
 
+    if isinstance(left, XlError):
+        return left
+    if isinstance(right, XlError):
+        return right
     ln = to_number(left)
     rn = to_number(right)
     if isinstance(ln, XlError):
@@ -203,16 +197,11 @@ def _xl_arithmetic(
     return apply_arithmetic(op, ln, rn, snap_near_zero=snap_near_zero)
 
 
-def _concat_scalars(left: CellValue, right: CellValue) -> str:
+def _concat_scalars(left: CellValue, right: CellValue) -> str | XlError:
     return concat_scalars(left, right)
 
 
 def _xl_concat(left: FormulaValue, right: FormulaValue) -> FormulaValue:
-    if isinstance(left, XlError):
-        return left
-    if isinstance(right, XlError):
-        return right
-
     left_grid = Grid.wrap(left)
     right_grid = Grid.wrap(right)
     if left_grid is not None or right_grid is not None:

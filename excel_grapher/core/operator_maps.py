@@ -112,7 +112,11 @@ def map_arithmetic(
 
 
 def map_compare(op: str, left: object, right: object) -> object:
-    """Element-wise comparison over scalar or broadcast array operands."""
+    """Element-wise comparison over scalar or broadcast array operands.
+
+    Array results embed per-element `XlError` values (left operand wins on
+    same-cell collisions) rather than collapsing the whole operation.
+    """
     pair = _broadcast_grids(left, right)
     if isinstance(pair, XlError):
         return pair
@@ -124,28 +128,27 @@ def map_compare(op: str, left: object, right: object) -> object:
     for row0 in range(arr_left.nrows):
         out_row: list[CellValue] = []
         for col0 in range(arr_left.ncols):
-            cell = compare_scalars(
-                op,
-                cast(CellValue, arr_left.at(row0, col0)),
-                cast(CellValue, arr_right.at(row0, col0)),
+            out_row.append(
+                compare_scalars(
+                    op,
+                    cast(CellValue, arr_left.at(row0, col0)),
+                    cast(CellValue, arr_right.at(row0, col0)),
+                )
             )
-            if isinstance(cell, XlError):
-                return cell
-            out_row.append(cell)
         result.append(out_row)
     return result
 
 
 def map_concat(left: object, right: object) -> object:
-    """Element-wise string concatenation over scalar or broadcast array operands."""
+    """Element-wise string concatenation over scalar or broadcast array operands.
+
+    Array results embed per-element `XlError` values (left operand wins on
+    same-cell collisions) rather than stringifying errors.
+    """
     pair = _broadcast_grids(left, right)
     if isinstance(pair, XlError):
         return pair
     if pair is None:
-        if isinstance(left, XlError):
-            return left
-        if isinstance(right, XlError):
-            return right
         return concat_scalars(cast(CellValue, left), cast(CellValue, right))
 
     arr_left, arr_right = pair
@@ -160,40 +163,35 @@ def map_concat(left: object, right: object) -> object:
     return result
 
 
+def _apply_unary_cell(op: str, value: Scalar) -> CellValue:
+    if isinstance(value, XlError):
+        return value
+    number = to_number(cast(CellValue, value))
+    if isinstance(number, XlError):
+        return number
+    if op == "-":
+        return -number
+    if op == "+":
+        return +number
+    if op == "%":
+        return number / 100.0
+    raise ValueError(f"Unknown unary operator: {op}")
+
+
 def map_unary(op: str, value: object) -> object:
-    """Apply a unary Excel operator over scalar or array operands."""
+    """Apply a unary Excel operator over scalar or array operands.
+
+    Array results embed per-element `XlError` values and coercion failures
+    rather than collapsing the whole operation.
+    """
     grid = Grid.wrap(value)
     if grid is None:
-        if isinstance(value, XlError):
-            return value
-        number = to_number(cast(CellValue, value))
-        if isinstance(number, XlError):
-            return number
-        if op == "-":
-            return -number
-        if op == "+":
-            return +number
-        if op == "%":
-            return number / 100.0
-        raise ValueError(f"Unknown unary operator: {op}")
+        return _apply_unary_cell(op, cast(Scalar, value))
 
     result: list[list[CellValue]] = []
     for row0 in range(grid.nrows):
         out_row: list[CellValue] = []
         for col0 in range(grid.ncols):
-            cell = grid.at(row0, col0)
-            if isinstance(cell, XlError):
-                return cell
-            number = to_number(cast(CellValue, cell))
-            if isinstance(number, XlError):
-                return number
-            if op == "-":
-                out_row.append(-number)
-            elif op == "+":
-                out_row.append(+number)
-            elif op == "%":
-                out_row.append(number / 100.0)
-            else:
-                raise ValueError(f"Unknown unary operator: {op}")
+            out_row.append(_apply_unary_cell(op, grid.at(row0, col0)))
         result.append(out_row)
     return result

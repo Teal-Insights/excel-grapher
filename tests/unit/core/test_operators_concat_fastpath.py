@@ -58,10 +58,26 @@ def test_concat_fastpath_falls_back_on_mixed_type_column() -> None:
     assert_concat_matches_reference(left, right)
 
 
-def test_concat_fastpath_embedded_error_becomes_string() -> None:
+def test_concat_fastpath_preserves_embedded_errors_per_cell() -> None:
     left = np.array([[XlError.NA, "a"]], dtype=object)
     right = np.array([["!", "b"]], dtype=object)
-    assert array_tolist(xl_concat(left, right)) == [["#N/A!", "ab"]]
+    assert array_tolist(xl_concat(left, right)) == [[XlError.NA, "ab"]]
+
+
+def test_concat_fastpath_preserves_embedded_errors_at_scale() -> None:
+    from excel_grapher.core.operator_thresholds import MIN_OPERATOR_FASTPATH_CELLS
+
+    nrows = MIN_OPERATOR_FASTPATH_CELLS * 2
+    left = np.array([["a"] for _ in range(nrows)], dtype=object)
+    right = np.array([["b"] for _ in range(nrows)], dtype=object)
+    left[2, 0] = XlError.DIV
+    right[5, 0] = XlError.NA
+    left[9, 0] = XlError.REF
+    right[9, 0] = XlError.VALUE
+    assert_concat_matches_reference(left, right)
+    # Homogeneous error column must also preserve XlError rather than stringify.
+    all_errors = np.array([[XlError.NA] for _ in range(nrows)], dtype=object)
+    assert array_tolist(xl_concat(all_errors, "!")) == [[XlError.NA]] * nrows
 
 
 def test_concat_scalar_path_unchanged() -> None:
