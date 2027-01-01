@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- version list -->
 
+## v26.1.1 (2027-01-01)
+
+### Bug Fixes
+
+- **core,exporter**: Preserve error sentinels in large broadcasts and intermediate arrays
+  ([#1191](https://github.com/Teal-Insights/excel-grapher/pull/1191),
+  [`f18739d`](https://github.com/Teal-Insights/excel-grapher/commit/f18739dd2496b87aed5defeb2447fb791b4f65a6))
+
+- **core,exporter**: Preserve per-cell error arrays in element-wise operators
+  ([#1191](https://github.com/Teal-Insights/excel-grapher/pull/1191),
+  [`f18739d`](https://github.com/Teal-Insights/excel-grapher/commit/f18739dd2496b87aed5defeb2447fb791b4f65a6))
+
+
 ## v26.1.0 (2026-12-31)
 
 ### Bug Fixes
