@@ -80,6 +80,18 @@ def _materialize_grid(grid: Grid) -> Any:
     )
 
 
+def _full_object_array(shape: tuple[int, ...], value: object) -> Any:
+    """Create an object ndarray filled with *value*, preserving `StrEnum` sentinels.
+
+    `np.full(..., dtype=object)` coerces `StrEnum` values like `XlError` into
+    plain `str` via `np.asarray`; `np.empty` + `.fill()` keeps the exact object.
+    """
+    assert np is not None
+    arr = np.empty(shape, dtype=object)
+    arr.fill(value)
+    return arr
+
+
 def _apply_large_grid_binary(
     op: str | None,
     left: object,
@@ -116,13 +128,13 @@ def _apply_large_grid_binary(
         if left_grid.size < MIN_OPERATOR_FASTPATH_CELLS:
             return None
         arr_left = _materialize_grid(left_grid)
-        arr_right = np.full(arr_left.shape, right, dtype=object)
+        arr_right = _full_object_array(arr_left.shape, right)
     else:
         assert right_grid is not None
         if right_grid.size < MIN_OPERATOR_FASTPATH_CELLS:
             return None
         arr_right = _materialize_grid(right_grid)
-        arr_left = np.full(arr_right.shape, left, dtype=object)
+        arr_left = _full_object_array(arr_right.shape, left)
 
     if kind == "compare":
         assert op is not None

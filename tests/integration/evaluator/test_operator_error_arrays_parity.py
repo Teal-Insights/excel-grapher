@@ -42,6 +42,11 @@ def _build_error_array_workbook(path: Path) -> Path:
                 "E2": "=NA()",
                 "F1": "=NA()",
                 "F2": "=1/0",
+                "G1": "=1/0",
+                "K1": "#N",
+                "K2": "ok",
+                "L1": "/A",
+                "L2": "!",
                 # Compare with embedded errors.
                 "H1": '=INDEX(A1:A5="alpha",1)',
                 "H2": '=INDEX(A1:A5="alpha",2)',
@@ -58,6 +63,15 @@ def _build_error_array_workbook(path: Path) -> Path:
                 "H13": '=MATCH(TRUE,A1:A5="beta",0)',
                 "H14": '=SUMPRODUCT(--(A1:A5="alpha"),B1:B5)',
                 "H15": '=SUMPRODUCT(--(D1:D5="z"),B1:B5)',
+                # Scalar error broadcasts (bound cell and inline raising expressions).
+                "H16": "=INDEX(A1:A5=G1,1)",
+                "H17": "=INDEX(E1:E2=G1,1)",
+                "H18": "=INDEX(E1:E2=G1,2)",
+                "H19": "=INDEX(G1=E1:E2,1)",
+                "H20": "=INDEX(E1:E2=(1/0),1)",
+                "H21": "=INDEX((1/0)=E1:E2,1)",
+                "H22": "=INDEX(E1:E2+G1,1)",
+                "H23": "=INDEX(E1:E2+(1/0),1)",
                 # Unary with embedded errors and non-numeric text.
                 "I1": "=INDEX(-C1:C5,1)",
                 "I2": "=INDEX(-C1:C5,2)",
@@ -84,6 +98,15 @@ def _build_error_array_workbook(path: Path) -> Path:
                 "J8": "=INDEX(E1:E2&F1:F2,2)",
                 "J9": '=MATCH("betaz",A1:A5&D1:D5,0)',
                 "J10": '=MATCH("#DIV/0!y",A1:A5&D1:D5,0)',
+                # Scalar error broadcasts for concat (bound cell and inline raising expr).
+                "J11": "=INDEX(A1:A5&G1,1)",
+                "J12": "=INDEX(G1&A1:A5,1)",
+                "J13": "=INDEX(E1:E2&G1,1)",
+                "J14": "=INDEX(E1:E2&NA(),1)",
+                # Computed intermediate string "#N/A" must not be misread as an error.
+                "J15": '=INDEX((K1:K2&L1:L2)&"!",1)',
+                "J16": "=INDEX(K1:K2&L1:L2,1)",
+                "J17": "=SUMPRODUCT(K1:K2&L1:L2,B1:B2)",
             }
         },
     )
@@ -92,9 +115,9 @@ def _build_error_array_workbook(path: Path) -> Path:
 def test_operator_error_arrays_evaluator_export_parity(tmp_path: Path) -> None:
     workbook = _build_error_array_workbook(tmp_path / "operator_error_arrays.xlsx")
     targets = [
-        *(f"S!H{i}" for i in range(1, 16)),
+        *(f"S!H{i}" for i in range(1, 24)),
         *(f"S!I{i}" for i in range(1, 15)),
-        *(f"S!J{i}" for i in range(1, 11)),
+        *(f"S!J{i}" for i in range(1, 18)),
     ]
     graph = create_dependency_graph(
         workbook,
@@ -120,6 +143,14 @@ def test_operator_error_arrays_evaluator_export_parity(tmp_path: Path) -> None:
     assert results["S!H13"] == 3
     assert results["S!H14"] == XlError.DIV
     assert results["S!H15"] == pytest.approx(30.0)
+    assert results["S!H16"] == XlError.DIV
+    assert results["S!H17"] == XlError.REF
+    assert results["S!H18"] == XlError.NA
+    assert results["S!H19"] == XlError.DIV
+    assert results["S!H20"] == XlError.REF
+    assert results["S!H21"] == XlError.DIV
+    assert results["S!H22"] == XlError.REF
+    assert results["S!H23"] == XlError.REF
 
     # Unary
     assert results["S!I1"] == pytest.approx(-10.0)
@@ -148,3 +179,34 @@ def test_operator_error_arrays_evaluator_export_parity(tmp_path: Path) -> None:
     assert results["S!J8"] == XlError.NA
     assert results["S!J9"] == 3
     assert results["S!J10"] == XlError.NA
+    assert results["S!J11"] == XlError.DIV
+    assert results["S!J12"] == XlError.DIV
+    assert results["S!J13"] == XlError.REF
+    assert results["S!J14"] == XlError.REF
+    assert results["S!J15"] == "#N/A!"
+    assert results["S!J16"] == "#N/A"
+    assert not isinstance(results["S!J16"], XlError)
+    assert results["S!J17"] == pytest.approx(0.0)
+
+
+def test_large_range_scalar_error_broadcast_parity(tmp_path: Path) -> None:
+    """64-cell range (at NumPy fastpath threshold) broadcasts scalar errors without stringifying."""
+    cells: dict[str, object] = {f"A{row}": row for row in range(1, 65)}
+    cells["B1"] = "=1/0"
+    cells["C1"] = "=INDEX(A1:A64=B1,1)"
+    cells["C2"] = "=INDEX(A1:A64&B1,1)"
+    cells["C3"] = "=INDEX(A1:A64+B1,1)"
+    cells["C4"] = "=INDEX(B1=A1:A64,1)"
+    cells["C5"] = "=INDEX(B1&A1:A64,1)"
+    cells["C6"] = "=INDEX(B1+A1:A64,1)"
+    workbook = write_workbook(tmp_path / "large_scalar_error_broadcast.xlsx", {"S": cells})
+    targets = [f"S!C{i}" for i in range(1, 7)]
+    graph = create_dependency_graph(
+        workbook,
+        targets,
+        load_values=True,
+        use_cached_dynamic_refs=True,
+    )
+    results = evaluate_targets(graph, targets)
+    for target in targets:
+        assert results[target] is XlError.DIV

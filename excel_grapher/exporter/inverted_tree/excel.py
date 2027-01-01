@@ -229,19 +229,28 @@ def _as_formula(value: object) -> FormulaValue:
 def _operator_operand(value: object) -> FormulaValue:
     """Prepare an operator operand for `core.operators`.
 
-    Scalar stored error-code strings raise `XlError` (preserving the export
-    raise channel). `Range` and sequence operands lazily convert embedded
-    stored error codes (and raised `XlError` cells) into `CoreXlError`
-    sentinels so element-wise operators preserve per-cell errors. Blank cells
-    (`None`) stay `None` and empty text (`""`) stays text.
+    Worksheet `Range` operands lazily adapt stored error codes (and raised
+    `XlError` cells) to `CoreXlError` sentinels at the range boundary.
+    Intermediate `list` arrays already distinguish `CoreXlError` sentinels from
+    computed strings and pass through unchanged. Scalar stored error strings
+    become `CoreXlError` sentinels so element-wise broadcasts establish
+    per-cell left-before-right precedence before `_adapt_core` restores the
+    exception channel on scalar results.
     """
-    if isinstance(value, str):
-        if is_error(value):
-            raise XlError(value)
-        return value
-    if isinstance(value, (Range, Sequence)):
-        return cast(FormulaValue, _shared_operand(value))
-    return _as_formula(value)
+    return cast(FormulaValue, _shared_operand(value))
+
+
+def xl_try(thunk: Callable[[], object]) -> object:
+    """Evaluate a scalar operand expression, capturing `XlError` as a sentinel.
+
+    Used by emitted element-wise binary operations so a raising scalar operand
+    participates in per-cell left-before-right precedence instead of aborting
+    before entering the operator.
+    """
+    try:
+        return thunk()
+    except XlError as exc:
+        return CoreXlError(exc.code)
 
 
 def _as_number(value: object) -> float:
@@ -393,30 +402,22 @@ def xl_value(*args: object) -> object:
 
 def xl_sum(*args: object) -> object:
     """Excel `SUM` via `core.math_funcs.sum_cells`."""
-    for arg in args:
-        _raise_stored_errors_in(arg)
-    return _adapt_core(sum_cells(*(_as_core_cells(arg) for arg in args)))
+    return _adapt_core(sum_cells(*(cast(CellValue, _shared_operand(arg)) for arg in args)))
 
 
 def xl_average(*args: object) -> object:
     """Excel `AVERAGE` via `core.math_funcs.average_cells`."""
-    for arg in args:
-        _raise_stored_errors_in(arg)
-    return _adapt_core(average_cells(*(_as_core_cells(arg) for arg in args)))
+    return _adapt_core(average_cells(*(cast(CellValue, _shared_operand(arg)) for arg in args)))
 
 
 def xl_min(*args: object) -> object:
     """Excel `MIN` via `core.math_funcs.min_cells`."""
-    for arg in args:
-        _raise_stored_errors_in(arg)
-    return _adapt_core(min_cells(*(_as_core_cells(arg) for arg in args)))
+    return _adapt_core(min_cells(*(cast(CellValue, _shared_operand(arg)) for arg in args)))
 
 
 def xl_max(*args: object) -> object:
     """Excel `MAX` via `core.math_funcs.max_cells`."""
-    for arg in args:
-        _raise_stored_errors_in(arg)
-    return _adapt_core(max_cells(*(_as_core_cells(arg) for arg in args)))
+    return _adapt_core(max_cells(*(cast(CellValue, _shared_operand(arg)) for arg in args)))
 
 
 def _core_error_condition(value: object) -> object:
@@ -459,9 +460,7 @@ def xl_not(arg: object) -> object:
 
 def xl_sumproduct(*args: object) -> object:
     """Excel `SUMPRODUCT` via `core.sumproduct.sumproduct_cells`."""
-    for arg in args:
-        _raise_stored_errors_in(arg)
-    return _adapt_core(sumproduct_cells(*(_as_core_cells(arg) for arg in args)))
+    return _adapt_core(sumproduct_cells(*(cast(CellValue, _shared_operand(arg)) for arg in args)))
 
 
 def xl_choose(index: object, *choices: _SelectedT) -> _SelectedT:
@@ -553,7 +552,7 @@ def xl_index(array: object, row_num: object = None, col_num: object = None) -> o
         _raise_stored_error(row_num)
     if col_num is not None:
         _raise_stored_error(col_num)
-    return _raise_stored_error(index_cells(array, row_num, col_num))
+    return _adapt_core(index_cells(_shared_operand(array), row_num, col_num))
 
 
 def xl_match(lookup: object, lookup_array: object, match_type: object = 1) -> int:
@@ -594,21 +593,40 @@ def _shared_value(function: Callable[..., object], *args: object) -> object:
     return _call_shared(function, *(_shared_operand(arg) for arg in args))
 
 
+def _range_with_core_errors(value: Range) -> Range:
+    """Adapt a worksheet `Range` so stored or raised errors become `CoreXlError`."""
+    nrows, ncols = value.shape
+
+    def resolve(row: int, col: int) -> FormulaValue:
+        try:
+            cell = value.value_at(row, col)
+        except XlError as exc:
+            return CoreXlError(exc.code)
+        if isinstance(cell, CoreXlError):
+            return cell
+        if isinstance(cell, str) and is_error(cell):
+            return CoreXlError(cell)
+        return cast(FormulaValue, cell)
+
+    return Range("", 1, 1, nrows, ncols, lambda _address: None, _coord_resolver=resolve)
+
+
 def _shared_operand(value: object) -> object:
-    """Preserve error cells for each shared function to consume or propagate."""
+    """Preserve error cells for each shared function to consume or propagate.
+
+    Worksheet `Range` values adapt stored error-code strings to `CoreXlError`
+    at the range boundary. Intermediate `list` arrays returned by element-wise
+    operators already distinguish `CoreXlError` sentinels from computed text
+    strings and are passed through unchanged.
+    """
+    if isinstance(value, CoreXlError):
+        return value
     if isinstance(value, str):
         return CoreXlError(value) if is_error(value) else value
     if isinstance(value, Range):
-        nrows, ncols = value.shape
-
-        def resolve(row: int, col: int) -> FormulaValue:
-            try:
-                cell = value.value_at(row, col)
-            except XlError as exc:
-                return CoreXlError(exc.code)
-            return cast(FormulaValue, _shared_operand(cell))
-
-        return Range("", 1, 1, nrows, ncols, lambda _address: None, _coord_resolver=resolve)
+        return _range_with_core_errors(value)
+    if isinstance(value, list):
+        return value
     if isinstance(value, Sequence):
         return tuple(_shared_operand(item) for item in value)
     return value

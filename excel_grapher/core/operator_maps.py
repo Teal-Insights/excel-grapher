@@ -166,13 +166,13 @@ def map_concat(left: object, right: object) -> object:
 def _apply_unary_cell(op: str, value: Scalar) -> CellValue:
     if isinstance(value, XlError):
         return value
+    if op == "+":
+        return cast(CellValue, value)
     number = to_number(cast(CellValue, value))
     if isinstance(number, XlError):
         return number
     if op == "-":
         return -number
-    if op == "+":
-        return +number
     if op == "%":
         return number / 100.0
     raise ValueError(f"Unknown unary operator: {op}")

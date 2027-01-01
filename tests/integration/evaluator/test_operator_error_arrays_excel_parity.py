@@ -51,6 +51,10 @@ _DATA = (
     C("F1", formula="=NA()"),
     C("F2", formula="=1/0"),
     C("G1", formula="=1/0"),
+    C("K1", value="#N"),
+    C("K2", value="ok"),
+    C("L1", value="/A"),
+    C("L2", value="!"),
 )
 
 
@@ -118,6 +122,8 @@ def test_unary_per_cell_error_arrays_excel_parity(tmp_path: Path) -> None:
             C("H15", formula='=INDEX(--(A1:A5="alpha"),5)', array=True),
             # Downstream LOOKUP skipping unary errors.
             C("H16", formula="=LOOKUP(2,1/((-C1:C5)>0),B1:B5)", array=True),
+            # Unary plus preserves text elements rather than coercing to #VALUE!.
+            C("H17", formula="=INDEX(+C1:C5,3)", array=True),
         ),
         workbook_stem="unary_error_arrays",
         fail_fast=False,
@@ -149,6 +155,9 @@ def test_concat_per_cell_error_arrays_excel_parity(tmp_path: Path) -> None:
             C("H11", formula="=INDEX(A1:A5&G1,1)", array=True),
             C("H12", formula="=INDEX(G1&A1:A5,1)", array=True),
             C("H13", formula="=INDEX(E1:E2&G1,1)", array=True),
+            # Computed intermediate text "#N/A" is not an error.
+            C("H14", formula='=INDEX((K1:K2&L1:L2)&"!",1)', array=True),
+            C("H15", formula="=ISERROR(INDEX(K1:K2&L1:L2,1))", array=True),
         ),
         workbook_stem="concat_error_arrays",
         fail_fast=False,

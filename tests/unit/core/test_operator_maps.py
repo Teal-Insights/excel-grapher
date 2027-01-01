@@ -105,7 +105,7 @@ def test_map_unary_preserves_embedded_cell_errors() -> None:
     """Element-wise unary ops keep per-element errors and coercion failures (#285)."""
     values = [[10, XlError.DIV], ["abc", -5]]
     assert map_unary("-", values) == [[-10.0, XlError.DIV], [XlError.VALUE, 5.0]]
-    assert map_unary("+", values) == [[10.0, XlError.DIV], [XlError.VALUE, -5.0]]
+    assert map_unary("+", values) == [[10, XlError.DIV], ["abc", -5]]
     assert map_unary("%", values) == [[0.1, XlError.DIV], [XlError.VALUE, -0.05]]
 
 

@@ -76,3 +76,32 @@ def test_xl_concat_broadcasts_scalar_errors_per_cell() -> None:
 
 def test_xl_pow_scalar_path_unchanged() -> None:
     assert xl_pow(2.0, 3.0) == 8.0
+
+
+@pytest.mark.parametrize("nrows", [63, 64])
+def test_scalar_error_broadcast_preserves_sentinel_across_fastpath_threshold(nrows: int) -> None:
+    """`np.full` must not coerce scalar `XlError` (`StrEnum`) into plain `str` at >=64 cells."""
+    from excel_grapher.core.operators import xl_add, xl_div, xl_gt, xl_mul, xl_ne, xl_sub
+
+    nums = np.array([[float(i + 1)] for i in range(nrows)], dtype=object)
+    with_ref = np.array([[float(i + 1)] for i in range(nrows)], dtype=object)
+    with_ref[0, 0] = XlError.REF
+
+    for fn in (xl_eq, xl_ne, xl_gt, xl_concat, xl_add, xl_sub, xl_mul, xl_div, xl_pow):
+        right_err = array_tolist(fn(nums, XlError.DIV))
+        assert right_err[0][0] is XlError.DIV
+        assert right_err[-1][0] is XlError.DIV
+
+        left_err = array_tolist(fn(XlError.DIV, nums))
+        assert left_err[0][0] is XlError.DIV
+        assert left_err[-1][0] is XlError.DIV
+
+        # Left array error wins over broadcast scalar right error at row 0.
+        left_wins = array_tolist(fn(with_ref, XlError.DIV))
+        assert left_wins[0][0] is XlError.REF
+        assert left_wins[1][0] is XlError.DIV
+
+        # Broadcast scalar left error wins over right array error at row 0.
+        scalar_left_wins = array_tolist(fn(XlError.DIV, with_ref))
+        assert scalar_left_wins[0][0] is XlError.DIV
+        assert scalar_left_wins[1][0] is XlError.DIV
