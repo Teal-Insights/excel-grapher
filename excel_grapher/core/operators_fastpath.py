@@ -36,9 +36,9 @@ def _object_cell_types(arr: np.ndarray) -> frozenset[type] | None:
     return frozenset(map(type, arr.ravel()))
 
 
-def _may_hold_error(cell_types: frozenset[type] | None) -> bool:
-    """Whether an operand can contain an embedded ``XlError``."""
-    return cell_types is None or any(issubclass(kind, XlError) for kind in cell_types)
+def _holds_error(cell_types: frozenset[type] | None) -> bool:
+    """Whether a classified object ndarray contains an embedded `XlError`."""
+    return cell_types is not None and any(issubclass(kind, XlError) for kind in cell_types)
 
 
 def _is_number_type(kind: type) -> bool:
@@ -253,19 +253,6 @@ def _float_result_as_object(values: np.ndarray) -> np.ndarray:
     return values.astype(object)
 
 
-def _first_paired_error_c_order(
-    arr_left: np.ndarray,
-    arr_right: np.ndarray,
-) -> XlError | None:
-    """Return the first embedded ``XlError`` in C-order (left operand wins per cell)."""
-    for left_value, right_value in zip(arr_left.ravel(), arr_right.ravel(), strict=True):
-        if isinstance(left_value, XlError):
-            return left_value
-        if isinstance(right_value, XlError):
-            return right_value
-    return None
-
-
 @dataclass(frozen=True)
 class _StringArrayMeta:
     """Summary of a homogeneous string ndarray gathered in one C-order scan."""
@@ -431,10 +418,11 @@ def try_fastpath_compare_array(
     Both operands are classified once with `_object_cell_types`; each tier below
     is entered only when that classification says it can apply.
 
-    Dispatch tiers (arrays with at least ``MIN_OPERATOR_FASTPATH_CELLS`` elements):
+    Dispatch tiers (arrays with at least `MIN_OPERATOR_FASTPATH_CELLS` elements):
 
-    1. Fail-fast scan for embedded ``XlError`` values (C-order, left wins per cell).
-    2. String path when both sides are plain ``str`` cells (scalar-broadcast aware).
+    1. Fall back to the reference loop when either operand holds an `XlError`
+       so per-element errors stay embedded in the result array.
+    2. String path when both sides are plain `str` cells (scalar-broadcast aware).
     3. Numeric path when both sides are numbers or blanks (no text/logical coerce).
 
     Smaller arrays and mixed-type cells fall through to the per-cell reference loop.
@@ -445,10 +433,8 @@ def try_fastpath_compare_array(
     left_types = _object_cell_types(arr_left)
     right_types = _object_cell_types(arr_right)
 
-    if _may_hold_error(left_types) or _may_hold_error(right_types):
-        error = _first_paired_error_c_order(arr_left, arr_right)
-        if error is not None:
-            return error
+    if _holds_error(left_types) or _holds_error(right_types):
+        return None
 
     if _all_plain_strings(left_types) and _all_plain_strings(right_types):
         string_result = _try_string_compare_fastpath(op, arr_left, arr_right)
@@ -498,13 +484,15 @@ def try_fastpath_arithmetic_array(
 
 
 def _detect_concat_column_kind(arr: np.ndarray) -> str | None:
-    """Return a homogeneous column kind tag, or None when cells are mixed."""
+    """Return a homogeneous column kind tag, or None for mixed or error cells."""
     flat = arr.ravel()
     if flat.size == 0:
         return "string"
 
     kind: str | None = None
     for value in flat:
+        if isinstance(value, XlError):
+            return None
         if isinstance(value, str):
             current = "string"
         elif isinstance(value, bool):
@@ -515,8 +503,6 @@ def _detect_concat_column_kind(arr: np.ndarray) -> str | None:
             current = "float"
         elif value is None:
             current = "none"
-        elif isinstance(value, XlError):
-            current = "xl_error"
         else:
             return None
         if kind is None:
@@ -527,7 +513,7 @@ def _detect_concat_column_kind(arr: np.ndarray) -> str | None:
 
 
 def _format_concat_column(arr: np.ndarray, kind: str) -> np.ndarray:
-    """Format a homogeneous object column with Excel ``to_string`` rules."""
+    """Format a homogeneous object column with Excel `to_string` rules."""
     if kind == "string":
         return _as_unicode_strings(arr)
     if kind == "integer":
@@ -542,12 +528,6 @@ def _format_concat_column(arr: np.ndarray, kind: str) -> np.ndarray:
         return formatted.reshape(arr.shape)
     if kind == "none":
         return np.full(arr.shape, "", dtype=np.str_)
-    if kind == "xl_error":
-        flat = arr.ravel()
-        formatted = np.empty(flat.size, dtype=np.str_)
-        for index, value in enumerate(flat):
-            formatted[index] = value.value
-        return formatted.reshape(arr.shape)
     raise ValueError(f"Unknown concat column kind: {kind}")
 
 
@@ -562,8 +542,10 @@ def try_fastpath_concat_array(
 ) -> np.ndarray | None:
     """Apply a vectorized concat fast path, or return None to use the reference loop.
 
-    Handles homogeneous string, integer, float, bool, null, and ``XlError`` columns by
-    batch-formatting each side with ``to_string`` rules, then ``np.char.add``.
+    Handles homogeneous string, integer, float, bool, and null columns by
+    batch-formatting each side with `to_string` rules, then `np.char.add`.
+    Columns containing `XlError` fall back to `reference_concat_array` so
+    per-element errors stay embedded rather than being stringified.
     """
     if arr_left.size < MIN_OPERATOR_FASTPATH_CELLS:
         return None

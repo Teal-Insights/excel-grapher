@@ -77,18 +77,18 @@ def broadcast_pair(
     right: CellValue,
 ) -> tuple[Any, Any] | XlError:
     """Broadcast scalar/array operands to matching object ndarrays."""
-    if isinstance(left, XlError):
-        return left
-    if isinstance(right, XlError):
-        return right
     if isinstance(left, np.ndarray) and isinstance(right, np.ndarray):
         if left.shape != right.shape:
             return XlError.VALUE
         return left, right
     if isinstance(left, np.ndarray):
-        return left, np.full(left.shape, right, dtype=object)
+        filled = np.empty(left.shape, dtype=object)
+        filled.fill(right)
+        return left, filled
     if isinstance(right, np.ndarray):
-        return np.full(right.shape, left, dtype=object), right
+        filled = np.empty(right.shape, dtype=object)
+        filled.fill(left)
+        return filled, right
     raise TypeError("expected at least one ndarray operand")
 
 

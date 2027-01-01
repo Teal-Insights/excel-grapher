@@ -5,17 +5,17 @@ and checked-in throughput numbers that later sprints must beat while preserving
 Excel coercion and error behavior.
 Semantics contract (array paths):
 
-- **Comparisons**: fail-fast in C-order — the first embedded ``XlError`` during
-  row-major ``np.ndindex`` iteration wins; no partial result array is returned.
-  Numeric coercion via ``to_number``; when either side fails, fall back to
-  casefolded string comparison of ``to_string`` values.
+- **Comparisons**: preserve per-element ``XlError`` values in the result array
+  (left operand wins on same-cell collisions), using Excel's type-rank ordering
+  (number < text < logical) and blank-to-partner coercion.
 - **Arithmetic**: preserve per-element errors in the result array (operand
   sentinels, coercion failures, ``/`` ``DIV`` on zero divisor, ``^`` ``NUM`` on
-  invalid or complex results). Top-level scalar operand errors still propagate.
-- **Concat**: per-cell ``to_string``; top-level operand errors propagate before
-  the array loop.
-- **Broadcasting**: shape mismatch returns ``VALUE``; scalars broadcast with
-  ``np.full(..., dtype=object)``.
+  invalid or complex results). Scalar error operands broadcast per cell with
+  left-operand precedence.
+- **Concat**: preserve per-element ``XlError`` values (left operand wins on
+  same-cell collisions); non-error cells format via ``to_string``.
+- **Broadcasting**: shape mismatch returns ``VALUE``; scalars (including scalar
+  ``XlError``) broadcast across the partner's shape.
 
 Fast-path work should target **>=10x** ``cells_per_sec`` on 10K-cell compare and
 multiply workloads while keeping gap-sized (~15 cell) paths within ~5% of this
@@ -93,9 +93,12 @@ def test_reference_concat_matches_public_concat() -> None:
     assert_cellvalue_equal(xl_concat(left, right), reference_concat(left, right))
 
 
-def test_array_compare_fail_fast_returns_first_error_in_c_order() -> None:
+def test_array_compare_preserves_embedded_errors_per_element() -> None:
     left = np.array([[1.0, XlError.DIV], [XlError.NA, 3.0]], dtype=object)
-    assert xl_eq(left, 1.0) == XlError.DIV
+    assert array_tolist(xl_eq(left, 1.0)) == [
+        [True, XlError.DIV],
+        [XlError.NA, False],
+    ]
 
 
 def test_array_arithmetic_preserves_embedded_errors_per_element() -> None:
@@ -121,10 +124,10 @@ def test_array_shape_mismatch_returns_value_for_compare() -> None:
     assert xl_eq(left, right) == XlError.VALUE
 
 
-def test_top_level_error_propagates_before_array_compare() -> None:
-    left = np.array([[1.0]], dtype=object)
-    assert xl_eq(XlError.REF, left) == XlError.REF
-    assert xl_eq(left, XlError.VALUE) == XlError.VALUE
+def test_scalar_error_broadcasts_per_cell_with_left_precedence_for_compare() -> None:
+    left = np.array([[1.0, XlError.REF]], dtype=object)
+    assert array_tolist(xl_eq(XlError.NA, left)) == [[XlError.NA, XlError.NA]]
+    assert array_tolist(xl_eq(left, XlError.VALUE)) == [[XlError.VALUE, XlError.REF]]
 
 
 def test_string_compare_uses_type_rank_against_logicals() -> None:

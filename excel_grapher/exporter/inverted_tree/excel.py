@@ -227,19 +227,36 @@ def _as_formula(value: object) -> FormulaValue:
     return cast(FormulaValue, value)
 
 
-def _arith_operand(value: object) -> FormulaValue:
-    """Prepare an arithmetic operand for `core`.
+def _operator_operand(value: object) -> FormulaValue:
+    """Prepare an operator operand for `core.operators`.
 
-    Blank cells (`None`) stay `None` so `to_number` coerces them to `0`. Empty
-    text (`""`) is left as text so arithmetic raises `#VALUE!` (Excel / #420).
+    Worksheet `Range` operands lazily adapt stored error codes (and raised
+    `XlError` cells) to `CoreXlError` sentinels at the range boundary.
+    Intermediate `list` arrays already distinguish `CoreXlError` sentinels from
+    computed strings and pass through unchanged. Scalar stored error strings
+    become `CoreXlError` sentinels so element-wise broadcasts establish
+    per-cell left-before-right precedence before `_adapt_core` restores the
+    exception channel on scalar results.
     """
-    _raise_stored_error(value)
-    return _as_formula(value)
+    return cast(FormulaValue, _shared_operand(value))
+
+
+def xl_try(thunk: Callable[[], object]) -> object:
+    """Evaluate a scalar operand expression, capturing `XlError` as a sentinel.
+
+    Used by emitted element-wise binary operations so a raising scalar operand
+    participates in per-cell left-before-right precedence instead of aborting
+    before entering the operator.
+    """
+    try:
+        return thunk()
+    except XlError as exc:
+        return CoreXlError(exc.code)
 
 
 def _as_number(value: object) -> float:
     """Coerce `value` via core `to_number`, re-raising stored error codes."""
-    number = to_number(_arith_operand(value))
+    number = to_number(_operator_operand(value))
     if isinstance(number, CoreXlError):
         raise XlError(number.value)
     return float(number)
@@ -248,89 +265,75 @@ def _as_number(value: object) -> float:
 def xl_add(left: object, right: object, *, snap_near_zero: bool = False) -> object:
     """Excel `+` via `core.operators.xl_add`."""
     return _adapt_core(
-        _core_add(_arith_operand(left), _arith_operand(right), snap_near_zero=snap_near_zero)
+        _core_add(_operator_operand(left), _operator_operand(right), snap_near_zero=snap_near_zero)
     )
 
 
 def xl_concat(left: object, right: object) -> object:
     """Excel `&` with shared blank, boolean, number, and error semantics."""
-    _raise_stored_error(left)
-    _raise_stored_error(right)
-    return _adapt_core(_core_concat(_as_formula(left), _as_formula(right)))
+    return _adapt_core(_core_concat(_operator_operand(left), _operator_operand(right)))
 
 
 def xl_sub(left: object, right: object, *, snap_near_zero: bool = False) -> object:
     """Excel `-` via `core.operators.xl_sub`."""
     return _adapt_core(
-        _core_sub(_arith_operand(left), _arith_operand(right), snap_near_zero=snap_near_zero)
+        _core_sub(_operator_operand(left), _operator_operand(right), snap_near_zero=snap_near_zero)
     )
 
 
 def xl_mul(left: object, right: object) -> object:
     """Excel `*` via `core.operators.xl_mul`."""
-    return _adapt_core(_core_mul(_arith_operand(left), _arith_operand(right)))
+    return _adapt_core(_core_mul(_operator_operand(left), _operator_operand(right)))
 
 
 def xl_div(numerator: object, denominator: object) -> object:
     """Excel `/` via `core.operators.xl_div`."""
-    return _adapt_core(_core_div(_arith_operand(numerator), _arith_operand(denominator)))
+    return _adapt_core(_core_div(_operator_operand(numerator), _operator_operand(denominator)))
 
 
 def xl_pow(left: object, right: object) -> object:
     """Excel `^` via `core.operators.xl_pow`."""
-    return _adapt_core(_core_pow(_arith_operand(left), _arith_operand(right)))
+    return _adapt_core(_core_pow(_operator_operand(left), _operator_operand(right)))
 
 
 def xl_neg(value: object) -> object:
     """Excel unary `-` via `core.operators.xl_neg`."""
-    return _adapt_core(_core_neg(_arith_operand(value)))
+    return _adapt_core(_core_neg(_operator_operand(value)))
 
 
 def xl_pos(value: object) -> object:
     """Excel unary `+` via `core.operators.xl_pos`."""
-    return _adapt_core(_core_pos(_arith_operand(value)))
+    return _adapt_core(_core_pos(_operator_operand(value)))
 
 
 def xl_eq(left: object, right: object) -> object:
     """Excel `=` via `core.operators.xl_eq`."""
-    _raise_stored_error(left)
-    _raise_stored_error(right)
-    return _adapt_core(_core_eq(_as_formula(left), _as_formula(right)))
+    return _adapt_core(_core_eq(_operator_operand(left), _operator_operand(right)))
 
 
 def xl_ne(left: object, right: object) -> object:
     """Excel `<>` via `core.operators.xl_ne`."""
-    _raise_stored_error(left)
-    _raise_stored_error(right)
-    return _adapt_core(_core_ne(_as_formula(left), _as_formula(right)))
+    return _adapt_core(_core_ne(_operator_operand(left), _operator_operand(right)))
 
 
 def xl_lt(left: object, right: object) -> object:
     """Excel `<` via `core.operators.xl_lt`."""
-    _raise_stored_error(left)
-    _raise_stored_error(right)
-    return _adapt_core(_core_lt(_as_formula(left), _as_formula(right)))
+    return _adapt_core(_core_lt(_operator_operand(left), _operator_operand(right)))
 
 
 def xl_gt(left: object, right: object) -> object:
     """Excel `>` via `core.operators.xl_gt`."""
-    _raise_stored_error(left)
-    _raise_stored_error(right)
-    return _adapt_core(_core_gt(_as_formula(left), _as_formula(right)))
+    return _adapt_core(_core_gt(_operator_operand(left), _operator_operand(right)))
 
 
 def xl_le(left: object, right: object) -> object:
     """Excel `<=` via `core.operators.xl_le`."""
-    _raise_stored_error(left)
-    _raise_stored_error(right)
-    return _adapt_core(_core_le(_as_formula(left), _as_formula(right)))
+    return _adapt_core(_core_le(_operator_operand(left), _operator_operand(right)))
 
 
 def xl_ge(left: object, right: object) -> object:
     """Excel `>=` via `core.operators.xl_ge`."""
-    _raise_stored_error(left)
-    _raise_stored_error(right)
-    return _adapt_core(_core_ge(_as_formula(left), _as_formula(right)))
+    return _adapt_core(_core_ge(_operator_operand(left), _operator_operand(right)))
 
 
 OPERATOR_TABLE = {
@@ -400,16 +403,12 @@ def xl_value(*args: object) -> object:
 
 def xl_sum(*args: object) -> object:
     """Excel `SUM` via `core.math_funcs.sum_cells`."""
-    for arg in args:
-        _raise_stored_errors_in(arg)
-    return _adapt_core(sum_cells(*(_as_core_cells(arg) for arg in args)))
+    return _adapt_core(sum_cells(*(cast(CellValue, _shared_operand(arg)) for arg in args)))
 
 
 def xl_average(*args: object) -> object:
     """Excel `AVERAGE` via `core.math_funcs.average_cells`."""
-    for arg in args:
-        _raise_stored_errors_in(arg)
-    return _adapt_core(average_cells(*(_as_core_cells(arg) for arg in args)))
+    return _adapt_core(average_cells(*(cast(CellValue, _shared_operand(arg)) for arg in args)))
 
 
 def xl_averagea(*args: object) -> object:
@@ -421,16 +420,12 @@ def xl_averagea(*args: object) -> object:
 
 def xl_min(*args: object) -> object:
     """Excel `MIN` via `core.math_funcs.min_cells`."""
-    for arg in args:
-        _raise_stored_errors_in(arg)
-    return _adapt_core(min_cells(*(_as_core_cells(arg) for arg in args)))
+    return _adapt_core(min_cells(*(cast(CellValue, _shared_operand(arg)) for arg in args)))
 
 
 def xl_max(*args: object) -> object:
     """Excel `MAX` via `core.math_funcs.max_cells`."""
-    for arg in args:
-        _raise_stored_errors_in(arg)
-    return _adapt_core(max_cells(*(_as_core_cells(arg) for arg in args)))
+    return _adapt_core(max_cells(*(cast(CellValue, _shared_operand(arg)) for arg in args)))
 
 
 def _core_error_condition(value: object) -> object:
@@ -473,9 +468,7 @@ def xl_not(arg: object) -> object:
 
 def xl_sumproduct(*args: object) -> object:
     """Excel `SUMPRODUCT` via `core.sumproduct.sumproduct_cells`."""
-    for arg in args:
-        _raise_stored_errors_in(arg)
-    return _adapt_core(sumproduct_cells(*(_as_core_cells(arg) for arg in args)))
+    return _adapt_core(sumproduct_cells(*(cast(CellValue, _shared_operand(arg)) for arg in args)))
 
 
 def xl_choose(index: object, *choices: _SelectedT) -> _SelectedT:
@@ -567,7 +560,7 @@ def xl_index(array: object, row_num: object = None, col_num: object = None) -> o
         _raise_stored_error(row_num)
     if col_num is not None:
         _raise_stored_error(col_num)
-    return _raise_stored_error(index_cells(array, row_num, col_num))
+    return _adapt_core(index_cells(_shared_operand(array), row_num, col_num))
 
 
 def xl_match(lookup: object, lookup_array: object, match_type: object = 1) -> int:
@@ -608,21 +601,40 @@ def _shared_value(function: Callable[..., object], *args: object) -> object:
     return _call_shared(function, *(_shared_operand(arg) for arg in args))
 
 
+def _range_with_core_errors(value: Range) -> Range:
+    """Adapt a worksheet `Range` so stored or raised errors become `CoreXlError`."""
+    nrows, ncols = value.shape
+
+    def resolve(row: int, col: int) -> FormulaValue:
+        try:
+            cell = value.value_at(row, col)
+        except XlError as exc:
+            return CoreXlError(exc.code)
+        if isinstance(cell, CoreXlError):
+            return cell
+        if isinstance(cell, str) and is_error(cell):
+            return CoreXlError(cell)
+        return cast(FormulaValue, cell)
+
+    return Range("", 1, 1, nrows, ncols, lambda _address: None, _coord_resolver=resolve)
+
+
 def _shared_operand(value: object) -> object:
-    """Preserve error cells for each shared function to consume or propagate."""
+    """Preserve error cells for each shared function to consume or propagate.
+
+    Worksheet `Range` values adapt stored error-code strings to `CoreXlError`
+    at the range boundary. Intermediate `list` arrays returned by element-wise
+    operators already distinguish `CoreXlError` sentinels from computed text
+    strings and are passed through unchanged.
+    """
+    if isinstance(value, CoreXlError):
+        return value
     if isinstance(value, str):
         return CoreXlError(value) if is_error(value) else value
     if isinstance(value, Range):
-        nrows, ncols = value.shape
-
-        def resolve(row: int, col: int) -> FormulaValue:
-            try:
-                cell = value.value_at(row, col)
-            except XlError as exc:
-                return CoreXlError(exc.code)
-            return cast(FormulaValue, _shared_operand(cell))
-
-        return Range("", 1, 1, nrows, ncols, lambda _address: None, _coord_resolver=resolve)
+        return _range_with_core_errors(value)
+    if isinstance(value, list):
+        return value
     if isinstance(value, Sequence):
         return tuple(_shared_operand(item) for item in value)
     return value

@@ -823,21 +823,49 @@ def _emit_value_or_range(node: AstNode, ctx: EmitContext) -> str:
     return emit_expr(node, ctx)
 
 
+def _expr_may_be_array(node: AstNode) -> bool:
+    """Return True when *node* may evaluate to a range or array value."""
+    match node:
+        case RangeNode() | WholeColumnNode() | WholeRowNode():
+            return True
+        case UnaryOpNode(operand=operand):
+            return _expr_may_be_array(operand)
+        case BinaryOpNode(left=left, right=right):
+            return _expr_may_be_array(left) or _expr_may_be_array(right)
+        case FunctionCallNode(name=name, args=args):
+            upper = normalize_excel_function_name(name)
+            if upper in {"OFFSET", "INDEX"}:
+                return True
+            if upper == "IF":
+                return any(_expr_may_be_array(arg) for arg in args)
+            return False
+        case _:
+            return False
+
+
+def _expr_may_raise_scalar(node: AstNode) -> bool:
+    """Return True when *node* is a non-literal scalar expression that could raise `XlError`."""
+    if isinstance(node, (NumberNode, StringNode, BoolNode, EmptyArgNode)):
+        return False
+    return not _expr_may_be_array(node)
+
+
 def _emit_binary(node: BinaryOpNode, ctx: EmitContext, *, is_root: bool = False) -> str:
     op = node.op
-    if op == "&":
-        emit = _emit_value_or_range if ctx.preserve_1x1_ranges else emit_expr
-        left = emit(node.left, ctx)
-        right = emit(node.right, ctx)
-        return f"{ctx.use('xl_concat')}({left}, {right})"
-    helper = _ARITHMETIC_HELPERS.get(op) or _COMPARE_HELPERS.get(op)
-    if helper is not None:
-        left = _emit_value_or_range(node.left, ctx)
-        right = _emit_value_or_range(node.right, ctx)
-        if is_root and op in ("+", "-") and not node.parenthesized:
-            return f"{ctx.use(helper)}({left}, {right}, snap_near_zero=True)"
-        return f"{ctx.use(helper)}({left}, {right})"
-    raise InvertedTreeExportError(f"series {ctx.host.series_id!r}: unsupported operator {op!r}")
+    helper = "xl_concat" if op == "&" else (_ARITHMETIC_HELPERS.get(op) or _COMPARE_HELPERS.get(op))
+    if helper is None:
+        raise InvertedTreeExportError(f"series {ctx.host.series_id!r}: unsupported operator {op!r}")
+    left = _emit_value_or_range(node.left, ctx)
+    right = _emit_value_or_range(node.right, ctx)
+    left_is_array = _expr_may_be_array(node.left)
+    right_is_array = _expr_may_be_array(node.right)
+    if left_is_array and _expr_may_raise_scalar(node.right):
+        right = f"{ctx.use('xl_try')}(lambda: {right})"
+    if right_is_array and _expr_may_raise_scalar(node.left):
+        left = f"{ctx.use('xl_try')}(lambda: {left})"
+    if is_root and op in ("+", "-") and not node.parenthesized:
+        return f"{ctx.use(helper)}({left}, {right}, snap_near_zero=True)"
+    return f"{ctx.use(helper)}({left}, {right})"
 
 
 def _emit_unary(node: UnaryOpNode, ctx: EmitContext) -> str:

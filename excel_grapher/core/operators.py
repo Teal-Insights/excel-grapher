@@ -80,6 +80,18 @@ def _materialize_grid(grid: Grid) -> Any:
     )
 
 
+def _full_object_array(shape: tuple[int, ...], value: object) -> Any:
+    """Create an object ndarray filled with *value*, preserving `StrEnum` sentinels.
+
+    `np.full(..., dtype=object)` coerces `StrEnum` values like `XlError` into
+    plain `str` via `np.asarray`; `np.empty` + `.fill()` keeps the exact object.
+    """
+    assert np is not None
+    arr = np.empty(shape, dtype=object)
+    arr.fill(value)
+    return arr
+
+
 def _apply_large_grid_binary(
     op: str | None,
     left: object,
@@ -116,13 +128,13 @@ def _apply_large_grid_binary(
         if left_grid.size < MIN_OPERATOR_FASTPATH_CELLS:
             return None
         arr_left = _materialize_grid(left_grid)
-        arr_right = np.full(arr_left.shape, right, dtype=object)
+        arr_right = _full_object_array(arr_left.shape, right)
     else:
         assert right_grid is not None
         if right_grid.size < MIN_OPERATOR_FASTPATH_CELLS:
             return None
         arr_right = _materialize_grid(right_grid)
-        arr_left = np.full(arr_right.shape, left, dtype=object)
+        arr_left = _full_object_array(arr_right.shape, left)
 
     if kind == "compare":
         assert op is not None
@@ -150,11 +162,6 @@ def _compare_scalars(op: str, left: FormulaValue, right: FormulaValue) -> bool |
 
 
 def _xl_compare(op: str, left: FormulaValue, right: FormulaValue) -> FormulaValue:
-    if isinstance(left, XlError):
-        return left
-    if isinstance(right, XlError):
-        return right
-
     left_grid = Grid.wrap(left)
     right_grid = Grid.wrap(right)
     if left_grid is not None or right_grid is not None:
@@ -173,11 +180,6 @@ def _xl_arithmetic(
     *,
     snap_near_zero: bool = False,
 ) -> FormulaValue:
-    if isinstance(left, XlError):
-        return left
-    if isinstance(right, XlError):
-        return right
-
     left_grid = Grid.wrap(left)
     right_grid = Grid.wrap(right)
     if left_grid is not None or right_grid is not None:
@@ -194,6 +196,10 @@ def _xl_arithmetic(
             return large
         return cast(FormulaValue, map_arithmetic(op, left, right, snap_near_zero=snap_near_zero))
 
+    if isinstance(left, XlError):
+        return left
+    if isinstance(right, XlError):
+        return right
     ln = to_number(left)
     rn = to_number(right)
     if isinstance(ln, XlError):
@@ -203,16 +209,11 @@ def _xl_arithmetic(
     return apply_arithmetic(op, ln, rn, snap_near_zero=snap_near_zero)
 
 
-def _concat_scalars(left: CellValue, right: CellValue) -> str:
+def _concat_scalars(left: CellValue, right: CellValue) -> str | XlError:
     return concat_scalars(left, right)
 
 
 def _xl_concat(left: FormulaValue, right: FormulaValue) -> FormulaValue:
-    if isinstance(left, XlError):
-        return left
-    if isinstance(right, XlError):
-        return right
-
     left_grid = Grid.wrap(left)
     right_grid = Grid.wrap(right)
     if left_grid is not None or right_grid is not None:
